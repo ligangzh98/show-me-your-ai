@@ -13,9 +13,8 @@
 //!   [`connect_memory`]。
 //! - **[`connect_memory`]（薄包装直调 [`engine::Engine`] API）**：挂载席位会话
 //!   （[`engine::Engine::attach_session`]）；[`Connection::recv_obs`] 按 tick
-//!   拉占位观察帧——引擎侧暂无真观察源（Task 18 接过滤管线后改拉
-//!   [`engine::Engine::push_observation`] 产出的帧），M0 占位
-//!   `Observation{tick, you, entities: [], economy: 0}`；[`Connection::send`]
+//!   调 [`engine::Engine::observation`] 拉**过滤后真观察帧**（Task 18 过滤
+//!   管线：参赛/旁观分级同引擎，替换 M0 占位帧）；[`Connection::send`]
 //!   只入本地 FIFO，宿主侧 [`Connection::flush_to`] 逐条
 //!   [`engine::Engine::submit`]（会话校验与 TCP 宿主侧同径）。
 
@@ -25,9 +24,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 
 use engine::{Engine, Session, SubmitError};
-use protocol::{
-    verify_handshake, EconomySummary, Handshake, HandshakeError, Observation, PlayerCommand,
-};
+use protocol::{verify_handshake, Handshake, HandshakeError, Observation, PlayerCommand};
 
 /// Bot 连接层错误：IO / 线格式违规 / 握手拒连 / 提交被拒 / 对端关闭。
 #[derive(Debug)]
@@ -85,12 +82,11 @@ enum Inner {
 }
 
 struct MemoryConn {
-    /// 挂载到引擎的席位会话（`flush_to` 提交时携带，校验同 TCP 宿主侧）。
+    /// 挂载到引擎的席位会话（`flush_to` 提交时携带，校验同 TCP 宿主侧；
+    /// `recv_obs` 按 `session.slot`/`session.role` 构建观察帧）。
     session: Session,
     /// bot 已 [`Connection::send`]、待宿主提交的指令（FIFO）。
     sent: VecDeque<PlayerCommand>,
-    /// 下一帧占位观察的 tick（按 tick 拉取；Task 18 接真观察源）。
-    next_tick: u64,
 }
 
 /// 真实 TCP 连接（**仅手动冒烟**；集成测试不起真实 TCP）：
@@ -115,21 +111,21 @@ pub fn connect(addr: &str, hs: &Handshake) -> Result<Connection, BotError> {
 
 /// 内存直连（**集成测试主路径**，薄包装直调 [`engine::Engine`] API）：
 /// 为 `session` 席位挂载会话（[`engine::Engine::attach_session`]）并返回连接。
-/// [`Connection::recv_obs`] 按 tick 拉占位观察帧（[`Observation{tick, you,
-/// entities: [], economy: 0}`]——引擎侧暂无真观察源，Task 18 填实）；
+/// [`Connection::recv_obs`] 按 tick 调 [`engine::Engine::observation`] 拉
+/// **过滤后真观察帧**（Task 18 过滤管线，替换 M0 占位帧）；
 /// [`Connection::send`] 入本地 FIFO，宿主侧 [`Connection::flush_to`] 提交。
 pub fn connect_memory(engine: &mut Engine, session: Session) -> Result<Connection, BotError> {
-    let next_tick = engine.world().tick;
     engine.attach_session(session.clone());
-    Ok(Connection {
-        inner: Inner::Memory(MemoryConn { session, sent: VecDeque::new(), next_tick }),
-    })
+    Ok(Connection { inner: Inner::Memory(MemoryConn { session, sent: VecDeque::new() }) })
 }
 
 impl Connection {
-    /// 收一帧观察。TCP：阻塞读一行 NDJSON 并解析；内存：按 tick 拉占位帧
-    /// （tick 逐帧递增、`you` = 席位号；Task 18 接真观察源后填实）。
-    pub fn recv_obs(&mut self) -> Result<Observation, BotError> {
+    /// 收一帧观察。TCP：阻塞读一行 NDJSON 并解析（`engine` 传 `None`——帧来自
+    /// 远端宿主，宿主侧由 [`engine::Engine::observation`] 构建）；内存：按 tick
+    /// 调 [`engine::Engine::observation`] 拉**过滤后真观察帧**（Task 18 过滤
+    /// 管线：参赛/旁观分级同引擎；`engine` 必须传 `Some`，缺引擎报
+    /// [`BotError::Unsupported`]）。
+    pub fn recv_obs(&mut self, engine: Option<&Engine>) -> Result<Observation, BotError> {
         match &mut self.inner {
             Inner::Tcp { reader, .. } => {
                 let mut line = String::new();
@@ -139,14 +135,10 @@ impl Connection {
                 decode_line(&line)
             }
             Inner::Memory(m) => {
-                let obs = Observation {
-                    tick: m.next_tick,
-                    you: m.session.slot,
-                    entities: Vec::new(),
-                    economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
-                };
-                m.next_tick += 1;
-                Ok(obs)
+                let engine = engine.ok_or(BotError::Unsupported(
+                    "内存模式 recv_obs 需要引擎（按 tick 调 Engine::observation）",
+                ))?;
+                Ok(engine.observation(m.session.slot, m.session.role.clone()))
             }
         }
     }

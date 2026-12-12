@@ -63,13 +63,14 @@ fn seat(e: &mut Engine, slot: u8) -> Session {
     s
 }
 
-/// 观察帧夹具（空壳字段；观察内容语义属 Task 15 过滤管线）。
+/// 观察帧夹具（背压队列测试用；观察内容语义属 Task 18 过滤管线）。
 fn obs(tick: u64) -> Observation {
     Observation {
         tick,
         you: 0,
         entities: vec![],
         economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+        spectator_economy: None,
     }
 }
 

@@ -10,8 +10,9 @@
 //!   每席位「收观察 → bot 出指令 → [`Engine::submit`] 入队」（N = 1，下一
 //!   `step()` 应用阶段生效）→ `step()` → 账本 [`CommandLog::append_tick`] 落盘
 //!   → 记录状态哈希。
-//! - **观察为 M0 占位帧**（[`Observation{tick, you, entities: [], economy: 0}`]）：
-//!   引擎侧暂无真观察源，Task 18 接过滤管线后换真帧。
+//! - **观察为真帧**（[`Engine::observation`]，Task 18 过滤管线）：每席位按
+//!   tick 拉取**过滤后**观察（参赛走同一过滤 API + 己方经济；旁观 = 角色权限
+//!   上帝全图 + 全部经济），替换 Task 7 的 M0 占位帧。
 //! - **提交失败处置**：丢弃类（TooLate/OverCap/DuplicateSeq）不中止——引擎已
 //!   记空操作进权威日志（丢弃集合确定性由 [`crate::intake`] 保证）；
 //!   [`SubmitError::WrongRole`] = 协议违规（装配错误），立即
@@ -23,7 +24,7 @@
 use std::fmt;
 use std::path::Path;
 
-use protocol::{EconomySummary, Observation, PlayerCommand, PlayerId};
+use protocol::{Observation, PlayerCommand, PlayerId};
 
 use crate::engine::{Engine, EngineConfig, InitError};
 use crate::intake::SubmitError;
@@ -207,14 +208,10 @@ pub fn run_headless(
     for t in 0..ticks {
         // 逻辑时钟（宿主注入；引擎自身绝不读墙钟）：tick T 起点 = T * tick_len。
         engine.inject_now(t * tick_len_ms);
-        // 收观察（M0 占位帧）→ bot 出指令 → 提交入队（N = 1）。
+        // 收观察（[`Engine::observation`] 过滤管线，按 tick 构建）→ bot 出指令 →
+        // 提交入队（N = 1）。
         for (session, brain) in seats.iter_mut() {
-            let obs = Observation {
-                tick: t,
-                you: session.slot,
-                entities: Vec::new(),
-                economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
-            };
+            let obs = engine.observation(session.slot, session.role.clone());
             if let Some(cmd) = brain.on_observation(&obs) {
                 match engine.submit(session, cmd) {
                     Ok(()) => {}

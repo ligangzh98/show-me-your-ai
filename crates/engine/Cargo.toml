@@ -65,6 +65,10 @@ name = "integration_headless"
 path = "tests/integration/headless.rs"
 
 [[test]]
+name = "integration_endgame_cases"
+path = "tests/integration/endgame_cases.rs"
+
+[[test]]
 name = "regression_m0_smoke"
 path = "tests/regression/m0_smoke.rs"
 

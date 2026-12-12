@@ -6,8 +6,9 @@
 //!   日志落盘 → `replay` 逐 tick 哈希一致（三件套 ② 重放一致），且 echo 指令
 //!   逐 tick 进日志（走通「收观察→发指令→进日志」链路，三件套 ③ 覆盖单测配套）。
 //! - [`test_memory_connection_echo_chain`]：bot_sdk 内存连接（`connect_memory`）
-//!   全链路——占位观察帧 `recv_obs` → echo `send` → `flush_to` 提交 → `step` →
-//!   `append_tick`，日志账本每席位每 tick 恰一条指令，回放哈希逐 tick 一致。
+//!   全链路——`recv_obs` 拉真观察帧（Task 18 过滤管线，`Engine::observation`）
+//!   → echo `send` → `flush_to` 提交 → `step` → `append_tick`，日志账本每席位
+//!   每 tick 恰一条指令，回放哈希逐 tick 一致。
 //!
 //! 全程逻辑时钟、内存接口；不碰墙钟、不起真实 TCP（真实 TCP 仅手动冒烟）。
 
@@ -79,7 +80,8 @@ fn test_m0_headless_engine_echo() {
 }
 
 /// 内存连接全链路（决议 2 集成测试主路径）：`connect_memory` 挂载会话 →
-/// `recv_obs` 按 tick 拉占位观察帧（tick 递增、`you` = 席位号）→ echo `send`
+/// `recv_obs` 按 tick 调 [`Engine::observation`] 拉真观察帧（Task 18 过滤管线；
+/// M0 空图 → 无实体、无席位经济）→ echo `send`
 /// → `flush_to` 提交进引擎（会话校验同 TCP 路径）→ `step` → `append_tick`，
 /// 日志账本每席位每 tick 恰一条指令，且回放哈希逐 tick 一致。
 #[test]
@@ -98,11 +100,11 @@ fn test_memory_connection_echo_chain() {
     let mut log = CommandLog::create(&path, &m0_meta(seed, &cfg)).expect("创建日志不应失败");
     let mut hashes = Vec::new();
     for t in 0..ticks {
-        // 收观察（占位帧：tick 递增、you = 席位号；Task 18 填实真观察源）。
-        let o0 = c0.recv_obs().expect("recv_obs 不应失败");
-        assert_eq!((o0.tick, o0.you), (t, 0), "占位观察 tick 逐帧递增、you = 席位");
-        assert!(o0.entities.is_empty(), "M0 占位帧无实体");
-        let o1 = c1.recv_obs().expect("recv_obs 不应失败");
+        // 收观察（真帧：tick = 世界 tick、you = 席位；M0 空图无实体）。
+        let o0 = c0.recv_obs(Some(&engine)).expect("recv_obs 不应失败");
+        assert_eq!((o0.tick, o0.you), (t, 0), "观察 tick = 世界 tick（逐帧推进）、you = 席位");
+        assert!(o0.entities.is_empty(), "M0 空图观察无实体");
+        let o1 = c1.recv_obs(Some(&engine)).expect("recv_obs 不应失败");
         assert_eq!((o1.tick, o1.you), (t, 1));
 
         // 发指令（echo：无害 Stop，seq 严格递增）。
@@ -136,6 +138,7 @@ fn test_echo_bot_seq_strictly_increasing() {
         you: 3,
         entities: vec![],
         economy: engine::EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+        spectator_economy: None,
     };
     let seqs: Vec<u64> = (0..3)
         .map(|_| {

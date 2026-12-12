@@ -222,6 +222,10 @@ fn test_message_roundtrip_all_core_types() {
             power_supply: 100,
             power_demand: 40,
         },
+        spectator_economy: Some(vec![
+            (0, EconomySummary { funds: 5000, power_supply: 100, power_demand: 40 }),
+            (1, EconomySummary { funds: 700, power_supply: 0, power_demand: 0 }),
+        ]),
     };
     roundtrip(&obs);
 }

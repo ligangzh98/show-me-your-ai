@@ -128,7 +128,7 @@ pub struct EntityView {
     pub hp: i64,
 }
 
-/// 经济摘要（空壳字段，后续任务扩充）。
+/// 经济摘要（**经济类字段只填己方**，见 [`Observation`] 字段级信息分级）。
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 pub struct EconomySummary {
     #[serde(with = "crate::serde_int::strict_int")]
@@ -140,6 +140,18 @@ pub struct EconomySummary {
 }
 
 /// 观察消息。
+///
+/// # 字段级信息分级（Task 18，公平性红线）
+///
+/// - [`Self::entities`]：**战况信息**——可见实体的 id/归属/条目/位置/血量
+///   （[`EntityView`]）；敌方实体的这些字段可见（可被打的都看得见）。
+/// - [`Self::economy`]：**经济信息**——只填**己方**（资金/电力/产量），
+///   **永不**包含敌方资金/电力/产量（设计明文）。
+/// - [`Self::spectator_economy`]：**旁观特权**（角色权限，不是过滤开关的
+///   副作用）——Spectator 上帝视角的全场经济（每席位一份，`PlayerId` 升序）；
+///   参赛席位恒 `None`（`skip_serializing_if`：线上不出现该键）。
+/// - **绝无小地图/空间聚合数据**（设计明文）：本结构只有实体列表 + 经济摘要，
+///   无 occupancy/minimap/grid 等聚合面字段——Bot 想聚合只能自己算。
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 pub struct Observation {
     #[serde(with = "crate::serde_int::strict_int")]
@@ -147,4 +159,9 @@ pub struct Observation {
     pub you: PlayerId,
     pub entities: Vec<EntityView>,
     pub economy: EconomySummary,
+    /// Spectator 全场经济（每席位一份 = `(席位, 该席位经济摘要)`，`PlayerId`
+    /// 升序）；参赛席位恒 `None`。缺省 = `None`（跨语言对手写 JSON 友好；
+    /// `None` 不序列化该键，旧线格式逐字节兼容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectator_economy: Option<Vec<(PlayerId, EconomySummary)>>,
 }

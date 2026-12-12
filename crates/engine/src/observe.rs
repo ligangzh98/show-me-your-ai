@@ -1,0 +1,154 @@
+//! 观察过滤与经济摘要（Task 18，公平性关键）：按 slot 过滤的观察管线。
+//!
+//! # 语义契约（公平性红线，规则变更 = 确定性破坏性变更）
+//!
+//! - **设计反目标落地「禁止仅官方全图」**：官方 Bot 与第三方 Bot 走**同一过滤
+//!   API**（[`visible`] 单一入口 + [`build_observation`]）——不存在任何「官方
+//!   全图、第三方过滤」的旁路。
+//! - **视野过滤 API 第一天就真存在**：第一版雾战极简（[`VisionState::all_visible`]
+//!   全图可见），但参赛 Bot 必须走同一过滤函数；**加真雾战只换
+//!   [`VisionState`] 结构与 [`visible`] 实现，不重写 Bot**（设计明文）。
+//!   过滤入口单一：[`visible`] 是唯一出口，全图实现只是它的一种实现。
+//! - **参赛席位观察**（[`Role::Player`]）：只含**可见实体**（经 [`visible`]）
+//!   + **己方**经济摘要（资金/电力）；**永不包含敌方资金/电力/产量**（设计
+//!   明文）。
+//! - **Spectator**（[`Role::Spectator`]）：上帝全图 + 全部经济——**角色权限，
+//!   不是过滤开关的副作用**（与参赛观察分支分离：旁观走上帝分支，绝不因
+//!   「关掉过滤」而得）。`Observation::economy` 无己方概念（填零），全场
+//!   经济在 `Observation::spectator_economy`（每席位一份、`PlayerId` 升序）。
+//! - **字段级信息分级**：敌方实体的**战况字段**（id/归属/条目/位置/血量）可见
+//!   （[`EntityView`]：可被打的都看得见）；**经济字段**（资金/电力/产量）只填
+//!   己方、绝不外泄。
+//! - **协议绝不输出小地图/空间聚合数据**（设计明文）：[`Observation`] 只有
+//!   实体列表 + 经济摘要，无 occupancy/minimap/grid 之类聚合面——Bot 想聚合
+//!   只能自己算（`tests/integration/endgame_cases.rs` 键集断言钉死）。
+//! - **[`VisionState`] 不落 [`WorldState`]**（Standing 哈希红线）：按 tick 派生
+//!   （[`Engine::observation`] 每次构造），非权威状态、不入状态哈希；
+//!   权威状态禁浮点——观察字段全整数。
+//! - **经济摘要口径**：电力供需与 [`crate::economy::power`] 同源
+//!   （[`crate::economy::power::power_by_player`] 同一核心，建造中实体两侧不计），
+//!   **按当前世界派生**（与 `step()` ⓪ 相位缓存可能差一个 tick 的口径：观察是
+//!   信息快照、非权威状态，确定性不受影响）；资金取
+//!   [`crate::state::PlayerState::funds`]。产量（生产队列进度）暂无独立字段，
+//!   经济类红线按「资金/电力不得外泄」口径执行。
+
+use protocol::{EconomySummary, EntityView, Observation, PlayerId, Role};
+
+use crate::engine::Engine;
+use crate::economy::power::power_by_player;
+use crate::ruleset::Ruleset;
+use crate::state::{Entity, WorldState};
+
+/// 雾战视野状态（第一版 = 全图可见）。
+///
+/// **按 tick 派生、不落 [`WorldState`]、不入状态哈希**（Standing 哈希红线）。
+/// 真雾战只换本结构与 [`visible`] 实现（Bot 侧 API 不变、不重写）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VisionState {
+    /// 第一版无字段：全图可见。
+    _reserved: (),
+}
+
+impl VisionState {
+    /// 第一版视野：全图可见（[`visible`] 的「全图」实现所用）。
+    pub fn all_visible() -> VisionState {
+        VisionState::default()
+    }
+}
+
+/// 视野过滤**单一入口**：返回 `viewer` 在 `vision` 下**可见**的实体
+/// （`EntityId` 升序 = [`WorldState::entities`] 自然键序，确定性）。
+///
+/// 第一版实现 = **全图可见**（[`VisionState::all_visible`]）——这是本入口的
+/// **一种实现**；真雾战只换本函数实现（配合 [`VisionState`] 携带视野数据），
+/// 参赛 Bot（官方与第三方同构）永远只经本函数取实体。
+///
+/// `viewer` 在全图实现下暂不参与判定，签名保留语义位（真雾战按 viewer 的
+/// 视野集过滤）。
+pub fn visible<'a>(
+    world: &'a WorldState,
+    _viewer: PlayerId,
+    _vision: &VisionState,
+) -> Vec<&'a Entity> {
+    world.entities.values().collect()
+}
+
+/// 按 slot 构建观察帧（参赛过滤 / 旁观上帝视角，见模块语义契约）。
+///
+/// - [`Role::Player`]：`entities` = [`visible`] 输出（可见实体战况字段），
+///   `economy` = **己方**经济摘要，`spectator_economy` = `None`。
+/// - [`Role::Spectator`]：`entities` = 全图实体（角色权限，上帝分支），
+///   `economy` = 零（无己方概念），`spectator_economy` = 全场经济
+///   （每席位一份、`PlayerId` 升序）。
+///
+/// `rules` 供条目数值（电力等，经 [`power_by_player`]）；`vision` 第一版传
+/// [`VisionState::all_visible`]。纯读世界、不改状态；全整数（禁浮点）。
+pub fn build_observation(
+    world: &WorldState,
+    rules: &Ruleset,
+    viewer: PlayerId,
+    role: Role,
+    vision: &VisionState,
+) -> Observation {
+    // 电力供需按当前世界派生（与 economy::power 同口径核心；观察是非权威快照）。
+    let power = power_by_player(world, rules);
+    let economy_of = |player: PlayerId| {
+        let p = power.get(&player).copied().unwrap_or_default();
+        EconomySummary {
+            funds: world.players.get(&player).map(|s| s.funds).unwrap_or(0),
+            power_supply: p.supply,
+            power_demand: p.demand,
+        }
+    };
+    match role {
+        Role::Player => Observation {
+            tick: world.tick,
+            you: viewer,
+            entities: visible(world, viewer, vision).into_iter().map(entity_view).collect(),
+            economy: economy_of(viewer),
+            spectator_economy: None,
+        },
+        // 上帝分支 = **角色权限**（不是过滤开关的副作用）：旁观不经参赛过滤
+        // 入口、直接全量可见——加真雾战后旁观仍是全图（参赛 Bot 仍走 visible）。
+        Role::Spectator => Observation {
+            tick: world.tick,
+            you: viewer,
+            entities: world.entities.values().map(entity_view).collect(),
+            economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+            spectator_economy: Some(
+                world.players.keys().map(|&p| (p, economy_of(p))).collect(),
+            ),
+        },
+    }
+}
+
+impl Engine {
+    /// 按 tick 构建该席位的观察帧（Task 18：**替换 M0 占位帧**——`recv_obs`/内存
+    /// 连接按 tick 调本方法）。`viewer` = 席位号、`role` = 席位角色（参赛走同一
+    /// 过滤 API，官方/第三方同构）。[`VisionState`] 按 tick 派生、不落世界状态。
+    ///
+    /// **信任边界**：`role` 由调用方（宿主）按挂载 [`crate::session::Session`]
+    /// 的角色传入——观察分级是**角色权限**，防伪造边界在宿主会话层/进程隔离
+    /// （同 `submit` 的会话校验口径），本函数不重复校验、纯读构建。
+    pub fn observation(&self, viewer: PlayerId, role: Role) -> Observation {
+        build_observation(
+            self.world(),
+            self.rules(),
+            viewer,
+            role,
+            &VisionState::all_visible(),
+        )
+    }
+}
+
+/// 单实体观察（**战况字段**：id/归属/条目/位置/血量；经济类字段不在此、绝不外泄）。
+fn entity_view(e: &Entity) -> EntityView {
+    EntityView {
+        id: e.id,
+        owner: e.owner,
+        kind: e.kind,
+        pos_x: e.pos_x.0,
+        pos_y: e.pos_y.0,
+        hp: e.hp,
+    }
+}

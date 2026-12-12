@@ -27,7 +27,9 @@
 //! - **[`PowerState`] 按 tick 派生、不落 `WorldState`（决议 4）**：结算结果不是
 //!   权威状态、不入状态哈希（哈希编码/扰动/解构三同步红线不触发）；`Engine`
 //!   只持非权威观察缓存（[`crate::engine::Engine::power`]），**权威口径 = 每 tick
-//!   步进前重算**。消费方（生产 Task 12 / 观察 Task 18）读该缓存取当 tick 结算值。
+//!   步进前重算**。消费方（生产 Task 12）读该缓存取当 tick 结算值；观察
+//!   （Task 18）经 [`power_by_player`] 按当前世界派生**同口径**经济摘要快照
+//!   （观察是非权威信息快照，确定性不受影响）。
 //! - **低电惩罚非零下限读规则表 [`Ruleset::low_power_floor_permille`]（默认
 //!   [`PRODUCTION_SPEED_FLOOR_PERMILLE`] = 250 = 1/4，设计写死）**：充足
 //!   （`demand ≤ supply` 或无需求）[`POWER_SUFFICIENT_PERMILLE`] = 1000；
@@ -77,6 +79,13 @@ pub const PRODUCTION_SPEED_FLOOR_PERMILLE: i64 = 250;
 /// 签名取 `&mut` 为 `step()` ⓪ 相位调用口径（与 Task 4 空钩子一致）；本实现
 /// **只读**，测试断言结算前后 `hash_state` 不变。
 pub fn settle_power(world: &mut WorldState, rules: &Ruleset) -> BTreeMap<PlayerId, PowerState> {
+    power_by_player(world, rules)
+}
+
+/// 只读电力结算（[`settle_power`] 的纯读核心；观察管线（Task 18 经济摘要）
+/// 复用**同一口径**——建造中实体两侧不计、按席位归集、正供电/负耗电分侧累计）。
+/// 返回口径与 [`settle_power`] 完全一致（只含拥有实体的席位，键序 `PlayerId` 升序）。
+pub fn power_by_player(world: &WorldState, rules: &Ruleset) -> BTreeMap<PlayerId, PowerState> {
     // 每席位 (供给, 需求) 累计：i128 中间值——单条目 power 为 i64，条目数受内存
     // 约束，累计绝不溢出 i128。
     let mut acc: BTreeMap<PlayerId, (i128, i128)> = BTreeMap::new();

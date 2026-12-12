@@ -53,7 +53,8 @@ fn main() -> ExitCode {
     };
     let mut bot = EchoBot::new(slot);
     loop {
-        match conn.recv_obs() {
+        // TCP 帧来自远端宿主（宿主侧由 `Engine::observation` 构建），无本地引擎。
+        match conn.recv_obs(None) {
             Ok(obs) => {
                 if let Err(e) = conn.send(bot.reply(&obs)) {
                     return fail(&e.to_string());
