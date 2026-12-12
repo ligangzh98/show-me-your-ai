@@ -51,7 +51,8 @@ pub enum CommandKind {
     Train { item: ItemId },
     SetRally { at: GridPos },
     Mine {
-        #[serde(with = "crate::serde_int::strict_int::opt_u64")]
+        // 缺键与显式 null 均为 None（跨语言对手写 JSON 友好，与 serde 标准 Option 语义一致）
+        #[serde(default, with = "crate::serde_int::strict_int::opt_u64")]
         target: Option<EntityId>,
     },
     Resign,

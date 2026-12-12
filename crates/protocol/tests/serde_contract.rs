@@ -123,6 +123,16 @@ fn test_message_roundtrip_all_core_types() {
         roundtrip(kind);
     }
 
+    // 契约钉死：Mine 空目标——缺键与显式 null 都是 None，且可 round-trip
+    let mine_missing: CommandKind =
+        serde_json::from_str(r#"{"Mine":{}}"#).expect("Mine 缺 target 键应解析为 None");
+    assert_eq!(mine_missing, CommandKind::Mine { target: None });
+    roundtrip(&mine_missing);
+    let mine_null: CommandKind = serde_json::from_str(r#"{"Mine":{"target":null}}"#)
+        .expect("Mine 显式 null 应解析为 None");
+    assert_eq!(mine_null, CommandKind::Mine { target: None });
+    roundtrip(&mine_null);
+
     let cmd = PlayerCommand {
         player: 1,
         seq: 42,
