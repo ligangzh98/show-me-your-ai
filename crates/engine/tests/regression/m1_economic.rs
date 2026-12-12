@@ -170,7 +170,7 @@ fn test_m1_replay_economic_log() {
 
     // 三件套②：真经济日志回放逐 tick 哈希全等（seed 取自日志头）。
     let replayed = replay(&log, &EngineConfig::default(), &map(), &rules()).expect("回放不应失败");
-    assert_eq!(replayed, hashes_a, "回放必须逐 tick 哈希全等");
+    assert_eq!(replayed.hashes, hashes_a, "回放必须逐 tick 哈希全等");
 
     let _ = std::fs::remove_file(&path_a);
     let _ = std::fs::remove_file(&path_b);

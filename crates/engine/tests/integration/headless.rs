@@ -71,8 +71,8 @@ fn test_m0_headless_engine_echo() {
     }
 
     // 三件套 ②：重放逐 tick 哈希一致（seed 取自日志头）。
-    let hashes = replay(&log, &cfg, &m0_map(), &m0_rules()).expect("回放不应失败");
-    assert_eq!(hashes, sum_a.hashes, "replay 必须逐 tick 哈希一致");
+    let out = replay(&log, &cfg, &m0_map(), &m0_rules()).expect("回放不应失败");
+    assert_eq!(out.hashes, sum_a.hashes, "replay 必须逐 tick 哈希一致");
 
     let _ = std::fs::remove_file(&path_a);
     let _ = std::fs::remove_file(&path_b);
@@ -122,7 +122,7 @@ fn test_memory_connection_echo_chain() {
     // 回放哈希逐 tick 一致（内存链路产生的日志可复现）。
     let opened = CommandLog::open(&path, &m0_meta(seed, &cfg)).expect("日志应可加载");
     let replayed = replay(&opened, &cfg, &m0_map(), &m0_rules()).expect("回放不应失败");
-    assert_eq!(replayed, hashes, "内存链路日志回放必须逐 tick 哈希一致");
+    assert_eq!(replayed.hashes, hashes, "内存链路日志回放必须逐 tick 哈希一致");
 
     let _ = std::fs::remove_file(&path);
 }

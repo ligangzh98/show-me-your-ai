@@ -27,9 +27,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engine::{
-    evaluate, timeout_score, CommandKind, DeployState, EndState, Engine, EngineConfig, Entity,
-    EntityId, Fixed, ItemId, MapData, MapState, MoveIntegrator, Outcome, PlayerCommand, PlayerId,
-    PlayerResult, PlayerState, Reason, RngState, Ruleset, Session, Verdict, WorldState, COORD_SCALE,
+    evaluate, game_meta, replay, timeout_score, CommandKind, CommandLog, DeployState, EndState,
+    Engine, EngineConfig, Entity, EntityId, Fixed, GridPos, InitialEntity, ItemId, MapData,
+    MapState, MoveIntegrator, Outcome, PlayerCommand, PlayerId, PlayerResult, PlayerState, Reason,
+    RngState, Ruleset, Session, Verdict, WorldState, COORD_SCALE,
 };
 
 /// 真数据表（测试即校验仓库内数据文件可加载且自洽）。
@@ -48,6 +49,17 @@ fn rules() -> Ruleset {
 fn blank_map(w: u32, h: u32) -> MapData {
     let n = (w * h) as usize;
     MapData { w, h, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], initial: Vec::new() }
+}
+
+/// 双 MCV 开局 16×16 图（日志/回放用例：双方都有建造手段、无 rout 干扰；
+/// `Engine::new`/`replay` 的 `MapData` 真源）。
+fn duel_map() -> MapData {
+    let mut m = blank_map(16, 16);
+    m.initial = vec![
+        InitialEntity { owner: 0, item: MCV, at: GridPos { x: 2, y: 2 } },
+        InitialEntity { owner: 1, item: MCV, at: GridPos { x: 8, y: 8 } },
+    ];
+    m
 }
 
 /// 实体构造（`pos` = 占地矩形左上角格；部署态显式传入）。
@@ -474,4 +486,85 @@ fn test_engine_crash_is_not_player_disconnect() {
     let mut one = world(5, vec![mcv(1, 0, 2, 2)], (0, 0));
     one.players.remove(&1);
     assert!(eval(&one, &[], &[0], 10).is_none(), "非 1v1 世界不裁决（不生成席位 result）");
+}
+
+// ===========================================================================
+// 离场事件入指令日志（回放可见——控制器裁定补测）
+// ===========================================================================
+
+/// 设计硬规则「离场事件必须进指令日志/事件流，回放可见」「回放只重放日志」：
+/// `mark_disconnected` 置败因集合**并**记入该 tick 的 [`engine::TickRecord`] 随
+/// `append_tick` 落盘；回放读回事件重建 `disconnected` 集合 → **终局 `EndState`
+/// 完全相等**（含 `reason=disconnect`）；无事件的局回放行为不变。
+/// `disconnected` 是日志/事件流数据、**不入世界哈希**（逐 tick 哈希不变）。
+#[test]
+fn test_disconnect_event_recorded_and_replay_reproduces_endstate() {
+    let r = rules();
+    let map = duel_map();
+    let cfg = EngineConfig::default();
+    let seed = 7u64;
+    let path = std::env::temp_dir()
+        .join(format!("engine_final_verdict_disconnect_{}.jsonl", std::process::id()));
+    let meta = game_meta(seed, &cfg, &map, &r);
+
+    // 原局：tick 0-1 无事件；step 前上报 B 断开 → 事件归入 tick 2 账本、③ 齐套裁决。
+    let mut e = Engine::new(cfg, seed, map.clone(), r.clone()).expect("构造引擎不应失败");
+    let mut log = CommandLog::create(&path, &meta).expect("建日志");
+    let mut hashes = Vec::new();
+    for t in 0..5u64 {
+        if t == 2 {
+            e.mark_disconnected(1);
+        }
+        e.step();
+        let rec = e.applied_log().last().expect("step() 必归档一条 TickRecord");
+        assert_eq!(rec.tick, t);
+        if t == 2 {
+            assert_eq!(
+                rec.disconnected,
+                vec![1],
+                "离场事件必须记入该 tick 的账本（随 append_tick 落盘）"
+            );
+        } else {
+            assert!(rec.disconnected.is_empty(), "无离场的 tick 记空数组（常态）");
+        }
+        log.append_tick(rec).expect("落盘");
+        hashes.push(e.state_hash());
+    }
+    let original = e.end_state().cloned().expect("B 断开应终局");
+    assert_eq!(original.outcome, Outcome::Winner(0), "崩溃/投降永远不能赢——断开是败因");
+    assert_eq!(
+        original.detail[&1],
+        PlayerResult { verdict: Verdict::Lose, reason: Reason::Disconnect },
+        "原局终局 reason = disconnect"
+    );
+    drop(log);
+
+    // 回放：读回离场事件重建败因集合 → 终局 EndState 完全相等（含 reason=disconnect）。
+    let opened = CommandLog::open(&path, &meta).expect("日志应可加载");
+    let out = replay(&opened, &cfg, &map, &r).expect("回放不应失败");
+    assert_eq!(out.hashes, hashes, "disconnected 不入世界哈希——逐 tick 哈希不变");
+    assert_eq!(
+        out.end_state,
+        Some(original),
+        "回放重建 disconnected → 终局 EndState 完全相等（含 reason=disconnect）"
+    );
+
+    // 无事件的局回放行为不变：逐 tick 哈希一致、不生成终局。
+    let mut e = Engine::new(cfg, seed, map.clone(), r.clone()).expect("构造引擎不应失败");
+    let mut log = CommandLog::create(&path, &meta).expect("重建日志");
+    let mut hashes = Vec::new();
+    for _ in 0..5u64 {
+        e.step();
+        let rec = e.applied_log().last().expect("step() 必归档一条 TickRecord");
+        assert!(rec.disconnected.is_empty(), "无事件局账本恒为空数组");
+        log.append_tick(rec).expect("落盘");
+        hashes.push(e.state_hash());
+    }
+    assert!(e.end_state().is_none(), "无败因、未到软超时 → 未终局");
+    drop(log);
+    let opened = CommandLog::open(&path, &meta).expect("日志应可加载");
+    let out = replay(&opened, &cfg, &map, &r).expect("回放不应失败");
+    assert_eq!(out.hashes, hashes, "无事件局回放行为不变（逐 tick 哈希一致）");
+    assert!(out.end_state.is_none(), "无事件局回放不生成终局");
+    let _ = std::fs::remove_file(&path);
 }

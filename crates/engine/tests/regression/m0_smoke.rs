@@ -187,8 +187,8 @@ fn test_m0_replay_empty_log_yield_same_hash() {
 
     let opened = CommandLog::open(&path, &meta()).unwrap();
     let replayed = replay(&opened, &cfg, &map(), &Ruleset::default()).unwrap();
-    assert_eq!(replayed.len(), 5);
-    assert_eq!(replayed, run_hashes, "空操作日志回放的逐 tick 哈希必须 == 原局");
+    assert_eq!(replayed.hashes.len(), 5);
+    assert_eq!(replayed.hashes, run_hashes, "空操作日志回放的逐 tick 哈希必须 == 原局");
     let _ = fs::remove_file(&path);
 }
 
@@ -238,8 +238,18 @@ fn test_log_tick_line_roundtrip_commands() {
         },
         PlayerCommand { player: 1, seq: 2, tick: 1, kind: CommandKind::Resign },
     ];
-    let rec0 = TickRecord { tick: 0, applied: cmds_tick0.clone(), no_ops: Vec::new() };
-    let rec1 = TickRecord { tick: 1, applied: cmds_tick1.clone(), no_ops: Vec::new() };
+    let rec0 = TickRecord {
+        tick: 0,
+        applied: cmds_tick0.clone(),
+        no_ops: Vec::new(),
+        disconnected: Vec::new(),
+    };
+    let rec1 = TickRecord {
+        tick: 1,
+        applied: cmds_tick1.clone(),
+        no_ops: Vec::new(),
+        disconnected: Vec::new(),
+    };
 
     let mut log = CommandLog::create(&path, &meta()).unwrap();
     log.append_tick(&rec0).unwrap();
@@ -321,7 +331,7 @@ fn test_replay_commands_log_reproduce_run() {
         "夹具日志必须含真实指令（非空跑）"
     );
     let replayed = replay(&opened, &cfg, &map, &Ruleset::default()).unwrap();
-    assert_eq!(replayed, run_hashes, "含指令日志回放的逐 tick 哈希必须 == 原局");
+    assert_eq!(replayed.hashes, run_hashes, "含指令日志回放的逐 tick 哈希必须 == 原局");
     let _ = fs::remove_file(&path);
 }
 
@@ -393,11 +403,12 @@ fn test_no_ops_recorded_and_replay_stable() {
 
     // ③ 回放哈希与原局逐 tick 相等（no_ops 不扰动世界）。
     let replayed = replay(&opened, &cfg, &map, &Ruleset::default()).unwrap();
-    assert_eq!(replayed, run_hashes, "含空操作日志回放的逐 tick 哈希必须 == 原局");
+    assert_eq!(replayed.hashes, run_hashes, "含空操作日志回放的逐 tick 哈希必须 == 原局");
     let _ = fs::remove_file(&path);
 }
 
-/// `append_tick` → `open` → 读回 `TickRecord` 与写入相等（含 reason 枚举序列化往返）。
+/// `append_tick` → `open` → 读回 `TickRecord` 与写入相等（含 reason 枚举序列化
+/// 往返；`disconnected` 离场事件往返无损——离场事件必须进日志、回放可见）。
 #[test]
 fn test_log_line_roundtrip_tickrecord() {
     let path = log_path("roundtrip_tickrecord");
@@ -412,8 +423,14 @@ fn test_log_line_roundtrip_tickrecord() {
             NoOpRecord { player: 1, seq: 2, reason: DropReason::OverCap },
             NoOpRecord { player: 2, seq: 2, reason: DropReason::DuplicateSeq },
         ],
+        disconnected: vec![1, 2],
     };
-    let rec1 = TickRecord { tick: 1, applied: Vec::new(), no_ops: Vec::new() };
+    let rec1 = TickRecord {
+        tick: 1,
+        applied: Vec::new(),
+        no_ops: Vec::new(),
+        disconnected: Vec::new(),
+    };
 
     let mut log = CommandLog::create(&path, &meta()).unwrap();
     log.append_tick(&rec0).unwrap();

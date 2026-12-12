@@ -3,8 +3,11 @@
 //! # 语义契约（规则变更 = 确定性破坏性变更）
 //!
 //! - **文件格式（行式 JSON）**：头部一行 meta JSON → 每 tick 一行
-//!   `{"t":..,"cmds":[..],"no_ops":[..],"crc":..}`。头部元数据**先落盘**（[`CommandLog::create`]），
+//!   `{"t":..,"cmds":[..],"no_ops":[..],"disconnected":[..],"crc":..}`（`disconnected`
+//!   = 本 tick 生效的席位离场事件，空数组常态）。头部元数据**先落盘**（[`CommandLog::create`]），
 //!   再逐 tick [`CommandLog::append_tick`] 追加 + `flush`——崩溃/断电最多留残行。
+//!   **格式扩键**（`disconnected`，2026-12 终局裁决修正）：缺键的旧行按
+//!   [`LogError::Truncated`] 拒绝（不「尽力兼容」）。
 //! - **头部 7 字段缺一即拒**（[`LogError::MissingField`]）：`seed` /
 //!   `engine_version` / `ruleset_hash` / `map_hash` / `tick_hz` / `coord_scale` /
 //!   `unit_table_version`（数值换算表版本）。[`CommandLog::open`] 逐字段与期望
@@ -17,15 +20,21 @@
 //!   为 0,1,2,…——「行数与内容不符」）都按截断拒绝。crc 不符 →
 //!   [`LogError::ChecksumMismatch`]。全部在 `open` **全量校验，先拒绝后回放**。
 //! - **回放只重放日志**（[`replay`]）：`seed + 指令日志 → 逐 tick 状态一致`。
-//!   seed 取自日志头；逐 tick「submit → step → 比对生效账本 → 全状态哈希」。
+//!   seed 取自日志头；逐 tick「submit → 离场事件重建 → step → 比对生效账本 →
+//!   全状态哈希」，回放的终局 [`crate::verdict::EndState`] 与原局一致
+//!   （含 `reason=disconnect`）。
 //!   **跨 Hz 回放拒绝**（[`LogError::VersionMismatch`]）——静默错位 = 假绿。
 //! - **日志按生效 tick 记录完整账本**：[`CommandLog::append_tick`] 落盘的是
 //!   [`crate::engine::TickRecord`] 整条最终账本——生效指令（`applied`，`player_id`
 //!   → `seq` 规范序、含 cap 裁决后的最终生效集）**落盘原样** + **显式空操作**
-//!   （`no_ops`，含 `player/seq/reason`，设计：「注入世界的结果必须记入指令日志
-//!   （含显式空操作与离场事件）」）。**no_ops 必须落盘**：日志是对局的完整权威
-//!   记录，不只是回放输入。**回放只消费 `cmds`**（[`replay`]）——空操作不影响
-//!   世界、不参与世界复现；`open` 结构校验（截断/crc/版本）对整行生效。
+//!   （`no_ops`，含 `player/seq/reason`）+ **离场事件**（`disconnected`，设计：
+//!   「注入世界的结果必须记入指令日志（含显式空操作与离场事件）」「离场事件
+//!   必须进指令日志/事件流，回放可见」）。**no_ops/disconnected 必须落盘**：
+//!   日志是对局的完整权威记录，不只是回放输入。**回放消费 `cmds` 与
+//!   `disconnected`**（[`replay`]）——指令重驱世界、离场事件重建席位败因集合
+//!   （终局 `EndState` 与原局一致）；`no_ops` 不影响世界、不参与世界复现；
+//!   `open` 结构校验（截断/crc/版本）对整行生效。**`disconnected` 不入世界哈希**
+//!   （日志/事件流数据，与「日志游标不入哈希」同族）——逐 tick 哈希口径不变。
 //! - **已知边界（写死，勿当 bug）**：① 校验码是行内独立码、非链式（规约如此），
 //!   行边界整行砍掉尾部与「更短的合法日志」不可区分——崩溃/断电截断必留残行，
 //!   残行即拒；② `EngineConfig` 除 `tick_hz`（头部有）外不在头部，回放配置
@@ -40,7 +49,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use protocol::PlayerCommand;
+use protocol::{PlayerCommand, PlayerId};
 
 use crate::engine::{Engine, EngineConfig, TickRecord};
 use crate::intake::NoOpRecord;
@@ -124,7 +133,8 @@ impl CommandLog {
     /// 追加一个 tick 的条目（**生效 tick** 口径）：调用方传
     /// [`crate::engine::TickRecord`] 整条最终账本——`record.tick`（生效 tick）+
     /// `record.applied`（`player_id` → `seq` 规范序、含 cap 裁决）+ `record.no_ops`
-    /// （显式空操作，含丢弃原因），**落盘原样**（设计：指令日志含显式空操作，
+    /// （显式空操作，含丢弃原因）+ `record.disconnected`（离场事件，回放重建
+    /// 席位败因集合），**落盘原样**（设计：指令日志含显式空操作与离场事件，
     /// 是对局的完整权威记录）。
     ///
     /// 每条 `writeln!` + `flush`，行内带 `crc` 完整性标记；`record.tick` 必须从 0
@@ -177,22 +187,35 @@ impl CommandLog {
     }
 }
 
+/// 回放产物：逐 tick 全状态哈希 + 终局裁决（与原局一致的复现结果）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replay {
+    /// 每 tick 步进后的全状态哈希（逐 tick 校验口径不变；`disconnected` 不入哈希）。
+    pub hashes: Vec<[u8; 32]>,
+    /// 终局裁决（[`crate::verdict::EndState`]，含 `reason=disconnect` 的离场终局；
+    /// `None` = 跑完日志仍未终局）。由回放读回的离场事件重建败因集合后经唯一
+    /// 评估点产生——与原局完全相等。
+    pub end_state: Option<crate::EndState>,
+}
+
 /// 回放：`seed + 指令日志 → 逐 tick 状态哈希序列`（每 tick 步进后全状态哈希）。
 ///
 /// 只重放日志、不重驱 Bot；seed 取自日志头。逐 tick 走唯一生效路径
 /// （`submit` → `step`），并**比对生效账本**：提交被拒或账本与日志不符 =
 /// 该 tick 不可复现，[`LogError::ChecksumMismatch`] 中止（语义完整性第二道），
-/// 不静默续跑出假哈希序列。**回放只消费 `cmds`**：`no_ops` 是丢弃占位、不
-/// 影响世界，不参与世界复现（账本比对也只比 `applied`）。**跨 Hz 回放拒绝**
-/// （[`LogError::VersionMismatch`]）——指令会落到不同 tick 序列、逐 tick 校验
-/// 静默错位，必须报警。`cfg` 其余参数（cap 等）须与原局一致，由宿主保证
-/// （不在头部）。
+/// 不静默续跑出假哈希序列。**回放消费 `cmds` 与 `disconnected`**：指令重驱世界；
+/// 离场事件经 [`Engine::mark_disconnected`] 重建席位败因集合（归入本 tick，
+/// 与原局落 tick 同口径）→ 终局 [`Replay::end_state`] 与原局完全相等；
+/// `no_ops` 是丢弃占位、不影响世界，不参与世界复现（账本比对只比 `applied`
+/// 与 `disconnected`）。**跨 Hz 回放拒绝**（[`LogError::VersionMismatch`]）
+/// ——指令会落到不同 tick 序列、逐 tick 校验静默错位，必须报警。`cfg` 其余
+/// 参数（cap 等）须与原局一致，由宿主保证（不在头部）。
 pub fn replay(
     log: &CommandLog,
     cfg: &EngineConfig,
     map: &MapData,
     rules: &Ruleset,
-) -> Result<Vec<[u8; 32]>, LogError> {
+) -> Result<Replay, LogError> {
     if cfg.tick_hz != log.meta.tick_hz {
         return Err(LogError::VersionMismatch);
     }
@@ -212,33 +235,47 @@ pub fn replay(
                 .submit(&Session::bot_player(cmd.player), cmd.clone())
                 .map_err(|_| LogError::ChecksumMismatch)?;
         }
+        // 离场事件重建（与原局同口径：step 前上报 → 本 tick ③ 起生效于裁决、
+        // 事件记入本 tick 账本）。账本比对兜底：伪造/重复/乱序的事件序列必然与
+        // 引擎重建的规范序账本不符 → ChecksumMismatch。
+        for &p in &rec.disconnected {
+            engine.mark_disconnected(p);
+        }
         engine.step();
         let applied = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
-        if applied.tick != rec.tick || applied.applied != rec.applied {
+        if applied.tick != rec.tick
+            || applied.applied != rec.applied
+            || applied.disconnected != rec.disconnected
+        {
             return Err(LogError::ChecksumMismatch);
         }
         hashes.push(engine.state_hash());
     }
-    Ok(hashes)
+    Ok(Replay { hashes, end_state: engine.end_state().cloned() })
 }
 
-/// tick 行内容（校验码覆盖对象）：`{"t":..,"cmds":[..],"no_ops":[..]}`。
+/// tick 行内容（校验码覆盖对象）：
+/// `{"t":..,"cmds":[..],"no_ops":[..],"disconnected":[..]}`。
 /// 字段顺序即规范序序列化键序（写读两侧同一 serde 口径）。
 #[derive(Serialize, Deserialize)]
 struct TickLineBody {
     t: u64,
     cmds: Vec<PlayerCommand>,
     no_ops: Vec<NoOpRecord>,
+    /// 本 tick 生效的席位离场事件（席位号升序、每席位只记首次；空数组常态）。
+    /// **必填键**（缺键 = 旧行格式，按 [`LogError::Truncated`] 拒绝，不尽力兼容）。
+    disconnected: Vec<PlayerId>,
 }
 
-/// 行编码：`body = {"t":..,"cmds":[..],"no_ops":[..]}`，`crc` = body 字节的
-/// blake3 前 8 字节（大端 u64）；整行 = body 原样合入 `crc` 字段（磁盘 body
-/// 前缀 == 规范序列化）。
+/// 行编码：`body = {"t":..,"cmds":[..],"no_ops":[..],"disconnected":[..]}`，
+/// `crc` = body 字节的 blake3 前 8 字节（大端 u64）；整行 = body 原样合入
+/// `crc` 字段（磁盘 body 前缀 == 规范序列化）。
 fn encode_tick_line(record: &TickRecord) -> io::Result<String> {
     let body = serde_json::to_string(&TickLineBody {
         t: record.tick,
         cmds: record.applied.clone(),
         no_ops: record.no_ops.clone(),
+        disconnected: record.disconnected.clone(),
     })
     .map_err(json_io_err)?;
     let crc = crc_of(body.as_bytes());
@@ -251,8 +288,8 @@ fn encode_tick_line(record: &TickRecord) -> io::Result<String> {
 /// [`LogError::ChecksumMismatch`]；行序不连续 → [`LogError::Truncated`]
 /// （「行数与内容不符」）。
 fn decode_tick_line(line: &str, expect_t: u64) -> Result<TickRecord, LogError> {
-    // ① crc 是行内最后一个键（写入序保证；cmds/no_ops 无自由字符串字段
-    //    ——reason 为固定变体名——分隔安全）。
+    // ① crc 是行内最后一个键（写入序保证；cmds/no_ops/disconnected 无自由字符串
+    //    字段——reason 为固定变体名、席位号为整数——分隔安全）。
     let split = line.rfind(",\"crc\":").ok_or(LogError::Truncated)?;
     let suffix = &line[split + ",\"crc\":".len()..];
     let crc_str = suffix.strip_suffix('}').ok_or(LogError::Truncated)?;
@@ -268,7 +305,12 @@ fn decode_tick_line(line: &str, expect_t: u64) -> Result<TickRecord, LogError> {
     if parsed.t != expect_t {
         return Err(LogError::Truncated);
     }
-    Ok(TickRecord { tick: parsed.t, applied: parsed.cmds, no_ops: parsed.no_ops })
+    Ok(TickRecord {
+        tick: parsed.t,
+        applied: parsed.cmds,
+        no_ops: parsed.no_ops,
+        disconnected: parsed.disconnected,
+    })
 }
 
 /// 校验码：内容字节的 blake3 前 8 字节，大端解释为 u64。

@@ -87,7 +87,8 @@ impl std::error::Error for InitError {
 
 /// 一个 tick 的指令应用记录（挂**生效 tick**，不记到达墙钟）。
 /// Task 5 指令日志按 tick 逐条落盘整条记录：[`Self::applied`]（生效指令）+
-/// [`Self::no_ops`]（显式空操作，含丢弃原因）——日志是对局完整权威记录。
+/// [`Self::no_ops`]（显式空操作，含丢弃原因）+ [`Self::disconnected`]（离场事件）
+/// ——日志是对局完整权威记录。
 #[derive(Clone, Debug, PartialEq)]
 pub struct TickRecord {
     pub tick: u64,
@@ -98,6 +99,12 @@ pub struct TickRecord {
     pub applied: Vec<PlayerCommand>,
     /// 同 tick 被丢弃的指令占位（空操作，按 `(player, seq)` 规范序）。
     pub no_ops: Vec<NoOpRecord>,
+    /// **离场事件**（设计：「离场事件必须进指令日志/事件流，回放可见」）：
+    /// 本 tick 账本内生效的席位断开/崩溃（[`Engine::mark_disconnected`] 上报、
+    /// 席位号升序、每席位只记首次）。回放读回重建败因集合 → 终局 `EndState`
+    /// 与原局一致。**不入世界哈希**（日志/事件流数据，世界态由终局裁决语义
+    /// 消费——与「日志游标不入哈希」同族）。
+    pub disconnected: Vec<PlayerId>,
 }
 
 /// 权威引擎：唯一写世界的确定性模拟。
@@ -134,8 +141,12 @@ pub struct Engine {
     /// 终局裁决（[`crate::verdict`]）在 ③ 唯一评估点消费。
     resigned: BTreeSet<PlayerId>,
     /// 席位败因集合：**断开/崩溃**（宿主/Session 经 [`Engine::mark_disconnected`]
-    /// 上报；离场事件的回放复现由日志侧承接）。终局裁决在 ③ 唯一评估点消费。
+    /// 上报；离场事件随 [`TickRecord::disconnected`] 入指令日志、回放重建）。
+    /// 终局裁决在 ③ 唯一评估点消费。
     disconnected: BTreeSet<PlayerId>,
+    /// 待归档离场事件（[`Engine::mark_disconnected`] 上报 → 下一次 `step()` 记入
+    /// 该 tick 的 [`TickRecord::disconnected`]，随 `append_tick` 落盘、回放可见）。
+    pending_disconnected: Vec<PlayerId>,
     /// 终局裁决缓存（③ 唯一评估点产物，[`Engine::end_state`]）：`Some` 即终局
     /// **冻结**（不重裁、不翻案）；`None` = 对局未终。非权威状态（终局事件属
     /// 日志/事件流，不入 [`WorldState`]、不入状态哈希）。
@@ -210,6 +221,7 @@ impl Engine {
             power: None,
             resigned: BTreeSet::new(),
             disconnected: BTreeSet::new(),
+            pending_disconnected: Vec::new(),
             end_state: None,
         })
     }
@@ -282,10 +294,16 @@ impl Engine {
         let mut submit_no_ops = std::mem::take(&mut self.pending_no_ops);
         submit_no_ops.sort_by_key(|n| (n.player, n.seq));
         no_ops.append(&mut submit_no_ops);
+        // 离场事件归档：`mark_disconnected` 上报（两次 step 之间）归入**本 tick**
+        // 账本（席位号升序、每席位只记首次——见 mark_disconnected 的 set 守卫），
+        // 随 `append_tick` 落盘、回放可见（设计：离场事件必须进指令日志）。
+        let mut disconnected = std::mem::take(&mut self.pending_disconnected);
+        disconnected.sort_unstable();
+        disconnected.dedup();
         for cmd in &applied {
             apply_command(&mut self.world, &self.map_data, &self.rules, &mut self.resigned, cmd);
         }
-        self.applied_log.push(TickRecord { tick, applied, no_ops });
+        self.applied_log.push(TickRecord { tick, applied, no_ops, disconnected });
 
         // ② 模拟步进（Task 15 起含战斗；移动 Task 14、施工驱动 Task 13、生产
         //    Task 12、矿车 Task 10 已接）：tick_combat 战斗结算（射程判定/冷却
@@ -379,12 +397,17 @@ impl Engine {
 
     /// 席位**断开/崩溃**上报（宿主/Session 报告离场；设计「离场语义」的入口）。
     ///
-    /// 只记录败因、**不抢跑裁决**：终局在下一个 ③ 唯一评估点与其余败因齐套后
-    /// 一次性判定（离场方最多捞平局，永远不能赢）。上报本身不是评估点。
+    /// 两件事：① 置席位败因集合（**不抢跑裁决**——终局在下一个 ③ 唯一评估点
+    /// 与其余败因齐套后一次性判定，离场方最多捞平局、永远不能赢）；② 记离场
+    /// 事件入下一 tick 的 [`TickRecord::disconnected`]（随 `append_tick` 落盘，
+    /// **回放可见**——「离场事件必须进指令日志/事件流」）。同一席位重复上报
+    /// 幂等（set 守卫，只记首次）。上报本身不是评估点。
     /// ⚠️ 实时局离场落哪个 tick 由墙钟/调度决定（by design：可复现只承诺
-    /// 「日志 → 回放」层）——单测只测回放路径，不断言实时落 tick。
+    /// 「日志 → 回放」层，落 tick 后以日志为准）——单测只测回放路径。
     pub fn mark_disconnected(&mut self, player: PlayerId) {
-        self.disconnected.insert(player);
+        if self.disconnected.insert(player) {
+            self.pending_disconnected.push(player);
+        }
     }
 
     /// 终局裁决（③ 唯一评估点产物缓存；[`crate::verdict::EndState`]）。
