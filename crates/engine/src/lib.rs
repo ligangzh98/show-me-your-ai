@@ -14,6 +14,7 @@ pub mod host;
 pub mod intake;
 pub mod log;
 pub mod map;
+pub mod move_;
 pub mod rng;
 pub mod ruleset;
 pub mod session;
@@ -40,6 +41,7 @@ pub use host::{
 pub use intake::{DropReason, NoOpRecord, SubmitError};
 pub use log::{replay, CommandLog, LogError, LogMeta};
 pub use map::{can_place, validate_map, InitialEntity, MapData, MapError, PlaceError};
+pub use move_::{cell_at, find_path, step_movement};
 pub use protocol::*;
 pub use rng::RngState;
 pub use ruleset::{

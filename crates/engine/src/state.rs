@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use protocol::{CommandKind, EntityId, Fixed, ItemId, PlayerId};
+use protocol::{CommandKind, EntityId, Fixed, GridPos, ItemId, PlayerId};
 
 use crate::rng::RngState;
 use crate::ruleset::ItemCategory;
@@ -60,20 +60,27 @@ pub enum DeployState {
     },
 }
 
-/// 移动积分器：路径参数 + 每 tick 位移积分余数。
+/// 移动积分器：路径参数 + 每 tick 位移积分余数（Task 14 语义写死）。
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct MoveIntegrator {
-    /// 沿路径的进度参数（整数，定点长度单位）。
+    /// 当前 leg（一次 `Move` 设目标 → 到达/换目标）沿路径累计消耗的推进量
+    /// （整数，定点长度单位；每 tick 按实际消费的推进量记账，到达清零）。
     pub path_param: u64,
-    /// 积分余数（[`Fixed`]，可为负）：逐 tick 累积不丢——丢它 = 回放分叉。
+    /// 积分余数（[`Fixed`]）：亚单位（1/1024 定点单位）推进积余——
+    /// 每 tick 结转 `speed × 方向因子` 乘积的截断余数（**小增量吞零**由它
+    /// 累积解决，见 [`crate::move_::integrator`]），到达/换 leg 时**严格保留**
+    /// 、永不重置——丢它 = 回放分叉。速度非负故恒非负；类型取有符号以宽容
+    /// 后续负向语义。
     pub remainder: Fixed,
 }
 
 /// 矿车工作阶段（[`MinerState::phase`]；Task 10）。
 ///
-/// 第一版**不做真移动**（Task 14 接管真实移动与积分器）：往返用「阶段计时」
-/// 表达（`ticks_left` = 占位行程剩余 tick，速度 1 tick/格直线格距），实体位置
-/// 不位移。测度断言状态转移与经济结果，**不断言位移路径**。
+/// 第一版**不做真移动**：往返用「阶段计时」表达（`ticks_left` = 占位行程
+/// 剩余 tick，速度 1 tick/格直线格距），实体位置不位移。**矿车阶段计时仍为
+/// 占位**——Task 14 只接管通用单位移动（[`crate::move_::step_movement`] 纯
+/// 运动学、不触碰 [`MinerState`]），矿车「真实行程」与阶段计时的缝合留后续
+/// 任务。测度断言状态转移与经济结果，**不断言位移路径**。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MinerPhase {
     /// 空闲（无矿可采 / 无精炼可卸 / 被接管后复位）：每 tick 重新评估恢复条件。
@@ -119,6 +126,12 @@ pub struct Entity {
     pub move_int: MoveIntegrator,
     /// 当前指令（None = 无）。
     pub order: Option<CommandKind>,
+    /// 移动目标格（Task 14；权威字段、入状态哈希）：`Move` 指令设之、
+    /// `Stop`/`Attack`/`Mine` 清之（Attack 接敌移动随 Task 15、矿车行程接管
+    /// 随后续任务）；[`crate::move_::step_movement`] 沿 [`crate::move_::find_path`]
+    /// 结果推进、到达目标格锚点即清（「到达停」）。`order` 只记指令原文不动，
+    /// 移动驱动以本字段为唯一权威。
+    pub move_target: Option<GridPos>,
     /// 部署链生命周期状态（见 [`DeployState`]；`None` = 非部署链「其它」类）。
     pub deploy: Option<DeployState>,
     /// 矿车自动采集状态（见 [`MinerState`]；`None` = 非矿车「其它」类）。
@@ -148,10 +161,17 @@ pub struct PlayerState {
     pub funds: i64,
 }
 
-/// 地图权威状态（本任务最小字段）。
+/// 地图权威状态（可走层 + 矿脉储量；`w`/`h`/`cells` 三者自洽）。
 #[derive(Clone, PartialEq, Debug)]
 pub struct MapState {
-    /// 格子数据（每格一字节；取值含义由后续任务定义）。
+    /// 可走层宽（格）。
+    pub w: u32,
+    /// 可走层高（格）。
+    pub h: u32,
+    /// 可走层（每格一字节；行主序，索引 = `y * w + x`；0 = 不可走、1 = 可走，
+    /// 非 0 视同可走）。初值取静态 [`crate::map::MapData::walk`] 副本
+    /// （[`crate::map::MapData::initial_state`]）；**空 `cells` = 无界全可走**
+    /// （测试夹具口径）。寻路（[`crate::move_::find_path`]）只读本层。
     pub cells: Vec<u8>,
     /// 矿脉储量（**权威可变状态**，入哈希；稀疏：只存 > 0 的矿格）。
     ///

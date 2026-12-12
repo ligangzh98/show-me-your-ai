@@ -111,6 +111,11 @@ pub struct ItemDef {
     /// 见 [`crate::deploy::tick_construction`]）。`from_toml` 校验 **≥ 1**
     /// （违例拒载）；非部署链条目该值不参与模拟（仍入 [`Ruleset::hash`]）。
     pub build_time: u64,
+    /// 移动速度（Q10 定点「格/tick」：1024 = 1 格/tick；Task 14）。
+    /// `from_toml` 校验 **0 ≤ speed ≤ 1048576**（0 = 不可动/建筑，上限防定点
+    /// 溢出）；[`crate::move_::step_movement`] 消费。影响胜负的数值 → 参与
+    /// [`Ruleset::hash`]。
+    pub speed: i64,
     /// 武器（无则 None）。
     pub weapon: Option<WeaponDef>,
     /// 精炼/回收建筑：矿车卸货点（`MineOre` 自动循环的返程目标）。
@@ -251,6 +256,8 @@ struct ItemFile {
     produces: Option<ItemCategory>,
     /// 施工完成所需 tick（必填，校验 ≥ 1；见 [`ItemDef::build_time`]）。
     build_time: u64,
+    /// 移动速度（必填，Q10 定点「格/tick」；校验 0..=1048576，见 [`ItemDef::speed`]）。
+    speed: i64,
     #[serde(default)]
     weapon: Option<WeaponFile>,
     #[serde(default)]
@@ -314,6 +321,14 @@ impl Ruleset {
             if it.build_time == 0 {
                 return Err(RulesetError::InvalidDef { item, reason: "build_time 必须 ≥ 1" });
             }
+            // 移动速度取值契约（0..=1048576，Q10 定点格/tick）：0 = 不可动（建筑）；
+            // 上限 = 1024 格/tick，防积分器定点溢出。
+            if it.speed < 0 {
+                return Err(RulesetError::InvalidDef { item, reason: "speed 不得为负" });
+            }
+            if it.speed > 1_048_576 {
+                return Err(RulesetError::InvalidDef { item, reason: "speed 必须 ≤ 1048576（1024 格/tick）" });
+            }
             if let Some(m) = &it.mine_ore {
                 if m.capacity == 0 {
                     return Err(RulesetError::InvalidDef { item, reason: "mine_ore.capacity 必须 > 0" });
@@ -335,6 +350,7 @@ impl Ruleset {
                     category: it.category,
                     produces: it.produces,
                     build_time: it.build_time,
+                    speed: it.speed,
                     weapon: it.weapon.map(|w| WeaponDef {
                         damage: w.damage,
                         range: w.range,
@@ -386,6 +402,7 @@ impl Ruleset {
                 }
             }
             put_u64(&mut out, def.build_time);
+            put_i64(&mut out, def.speed);
             match &def.weapon {
                 None => put_bool(&mut out, false),
                 Some(w) => {
@@ -412,8 +429,8 @@ impl Ruleset {
 /// 域分隔前缀：标识 `ruleset_hash` 编码结构与版本（条目增 `is_refinery`/`mine_ore`
 /// 载荷 → v2；顶层增 `low_power_floor_permille` 低电惩罚下限 → v3；条目增
 /// `category`/`produces` 显式类别 → v4；顶层增 `starting_funds` 开局资金 → v5；
-/// 条目增 `build_time` 施工时长 → v6）。
-const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v6";
+/// 条目增 `build_time` 施工时长 → v6；条目增 `speed` 移动速度 → v7）。
+const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v7";
 
 // ---- 规范化编码：定长大端（与 `hash.rs` 同纪律）----
 

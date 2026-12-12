@@ -87,6 +87,7 @@ fn ent(id: EntityId, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity 
         hp: 500,
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
+        move_target: None,
         deploy: None,
         miner: None,
     }
@@ -114,7 +115,7 @@ fn world(funds: i64, entities: Vec<Entity>) -> WorldState {
         players,
         queues: BTreeMap::new(),
         entities: ents,
-        map: MapState { cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
         pending_placement: Vec::new(),
         next_entity_id: 0,
     }
@@ -230,10 +231,12 @@ cost = 7
 power = 0
 category = "vehicle"
 build_time = 1
+speed = 1
 
 [[items]]
 id = 2
 name = "tiny_building"
+speed = 1
 footprint = [1, 1]
 hp = 100
 cost = 5
@@ -244,6 +247,7 @@ build_time = 1
 [[items]]
 id = 3
 name = "tiny_factory"
+speed = 1
 footprint = [1, 1]
 hp = 100
 cost = 5
@@ -255,6 +259,7 @@ build_time = 1
 [[items]]
 id = 4
 name = "tiny_unit"
+speed = 1
 footprint = [1, 1]
 hp = 50
 cost = 2
@@ -265,6 +270,7 @@ build_time = 1
 [[items]]
 id = 5
 name = "tiny_conyard"
+speed = 1
 footprint = [2, 2]
 hp = 100
 cost = 5

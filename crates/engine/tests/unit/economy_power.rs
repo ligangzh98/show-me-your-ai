@@ -82,6 +82,7 @@ fn ent(
         hp: 600,
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
+        move_target: None,
         deploy,
         miner: None,
     }
@@ -113,7 +114,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
         players: BTreeMap::new(),
         queues: BTreeMap::new(),
         entities: ents,
-        map: MapState { cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
         pending_placement: Vec::new(),
         next_entity_id: 0,
     }

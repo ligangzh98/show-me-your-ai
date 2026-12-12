@@ -40,6 +40,7 @@ fn unit(id: u64, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity {
         hp: 25_600,
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
+        move_target: None,
         // 放置校验与部署态/矿车态无关；该 helper 构造的皆为「其它」类实体。
         deploy: None,
         miner: None,
@@ -57,7 +58,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
         players: BTreeMap::new(),
         queues: BTreeMap::new(),
         entities: ents,
-        map: MapState { cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
         pending_placement: Vec::new(),
         next_entity_id: 0,
     }
@@ -209,6 +210,10 @@ fn test_ruleset_hash_includes_scale_constants() {
     let mut r = base.clone();
     r.items.get_mut(&CONYARD).expect("建造厂条目应存在").build_time += 1;
     assert_ne!(r.hash(), h0, "build_time 必须计入 ruleset_hash");
+
+    let mut r = base.clone();
+    r.items.get_mut(&CONYARD).expect("建造厂条目应存在").speed += 1;
+    assert_ne!(r.hash(), h0, "speed 必须计入 ruleset_hash");
 }
 
 /// 开局资金数据驱动 + 计入 `ruleset_hash`（影响胜负的数值，决议 5/设计
@@ -395,20 +400,46 @@ fn test_ruleset_loads_first_faction_toml() {
     assert_eq!(cy.build_method(), Some(BuildMethod::Conyard));
     assert_eq!(cy.build_time, 100, "建造厂施工时长钉死 100 tick（部署链消费）");
     assert_eq!(mcv.build_time, 1, "非部署链条目 build_time 不消费（数据占位 1）");
+    // 移动速度（Task 14，Q10 定点格/tick）：建筑 0、单位非零，计入 ruleset_hash。
+    assert_eq!(cy.speed, 0, "建筑速度 = 0（不可动）");
+    assert_eq!(mcv.speed, 128, "MCV 速度钉死 0.125 格/tick");
+    assert_eq!(r.items.get(&INFANTRY).unwrap().speed, 102, "步兵速度钉死 0.1 格/tick");
     // build_time 取值契约（必填、≥ 1）：缺字段/违例值一律拒载。
     assert!(
         Ruleset::from_toml(
-            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\n"
+            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nspeed = 1\n"
         )
         .is_err(),
         "build_time 缺字段必须拒载"
     );
     assert!(
         Ruleset::from_toml(
-            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 0\n"
+            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 0\nspeed = 1\n"
         )
         .is_err(),
         "build_time = 0 必须拒载（施工时长 ≥ 1）"
+    );
+    // speed 取值契约（必填、0..=1048576）：缺字段/负值/越上限一律拒载。
+    assert!(
+        Ruleset::from_toml(
+            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\n"
+        )
+        .is_err(),
+        "speed 缺字段必须拒载"
+    );
+    assert!(
+        Ruleset::from_toml(
+            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nspeed = -1\n"
+        )
+        .is_err(),
+        "speed 负值必须拒载"
+    );
+    assert!(
+        Ruleset::from_toml(
+            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nspeed = 1048577\n"
+        )
+        .is_err(),
+        "speed 越上限必须拒载（≤ 1048576）"
     );
     // 非建造手段条目无类别（兵营/车厂类）。
     let infantry = r.items.get(&INFANTRY).expect("步兵条目应存在");

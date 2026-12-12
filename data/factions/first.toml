@@ -17,6 +17,8 @@
 # - build_time = 施工完成所需 tick（必填、≥ 1）：部署链消费（MCV 部署 → 建造厂（在建）
 #   每 tick 进度 +1，达值转「完成」）。非部署链条目该值不参与模拟（仅入 ruleset_hash），
 #   统一给 1。
+# - speed = 移动速度（必填，Q10 定点「格/tick」，1024 = 1 格/tick；0 = 不可动/建筑）：
+#   移动积分器消费（engine::move_::step_movement），计入 ruleset_hash。
 
 # 低电惩罚非零下限（‰）= 250（1/4，设计写死）：断电方生产速度地板，含建筑生产。
 # 影响胜负的数值 → 参与 ruleset_hash（engine::ruleset::Ruleset::hash）。
@@ -30,6 +32,7 @@ starting_funds = 10000
 id = 1
 name = "mcv"
 build_time = 1
+speed = 128
 footprint = [2, 2]
 hp = 1000
 cost = 2000
@@ -43,6 +46,7 @@ is_conyard = false
 id = 2
 name = "conyard"
 build_time = 100
+speed = 0
 footprint = [3, 2]
 hp = 1500
 cost = 2000
@@ -57,6 +61,7 @@ is_conyard = true
 id = 3
 name = "power_plant"
 build_time = 1
+speed = 0
 footprint = [2, 2]
 hp = 750
 cost = 600
@@ -70,6 +75,7 @@ is_conyard = false
 id = 4
 name = "refinery"
 build_time = 1
+speed = 0
 footprint = [3, 2]
 hp = 900
 cost = 2000
@@ -84,6 +90,7 @@ is_refinery = true
 id = 5
 name = "miner"
 build_time = 1
+speed = 128
 footprint = [1, 1]
 hp = 600
 cost = 1400
@@ -98,6 +105,7 @@ mine_ore = { capacity = 500, amount_per_tick = 25 }
 id = 6
 name = "barracks"
 build_time = 1
+speed = 0
 footprint = [2, 2]
 hp = 800
 cost = 500
@@ -112,6 +120,7 @@ is_conyard = false
 id = 7
 name = "war_factory"
 build_time = 1
+speed = 0
 footprint = [3, 2]
 hp = 1000
 cost = 2000
@@ -126,6 +135,7 @@ is_conyard = false
 id = 8
 name = "infantry"
 build_time = 1
+speed = 102
 footprint = [1, 1]
 hp = 125
 cost = 200
@@ -140,6 +150,7 @@ weapon = { damage = 15, range = 4, cooldown_ticks = 24 }
 id = 9
 name = "vehicle"
 build_time = 1
+speed = 205
 footprint = [1, 1]
 hp = 300
 cost = 700

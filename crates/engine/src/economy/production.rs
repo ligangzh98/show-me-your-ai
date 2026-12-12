@@ -111,6 +111,7 @@ fn create_entity(
             hp: def.hp,
             move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
             order: None,
+            move_target: None,
             deploy: initial_deploy_state(item, def),
             miner: initial_miner_state(def),
         },

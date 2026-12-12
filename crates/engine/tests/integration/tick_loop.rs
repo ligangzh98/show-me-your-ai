@@ -472,6 +472,7 @@ fn ent(id: EntityId, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity 
         hp: 500,
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
+        move_target: None,
         deploy: None,
         miner: None,
     }
@@ -494,7 +495,7 @@ fn seeded_world(
         players,
         queues,
         entities: ents,
-        map: MapState { cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
         pending_placement: Vec::new(),
         next_entity_id: 0,
     }

@@ -96,6 +96,7 @@ fn entity_alpha() -> Entity {
         hp: 25_600,
         move_int: MoveIntegrator { path_param: 11, remainder: Fixed(-7) },
         order: Some(CommandKind::Move { units: vec![7, 3], to: GridPos { x: 2, y: 3 } }),
+        move_target: Some(GridPos { x: 2, y: 3 }),
         deploy: Some(DeployState::BuildingComplete { from_item: 2 }),
         // 矿车态代表值（Task 10）：override/载量/目标格/阶段全字段占位。
         miner: Some(MinerState {
@@ -117,6 +118,7 @@ fn entity_beta() -> Entity {
         hp: 12_800,
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
+        move_target: None,
         deploy: Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1 }),
         miner: None,
     }
@@ -151,6 +153,8 @@ fn baseline() -> WorldState {
         queues,
         entities,
         map: MapState {
+            w: 5,
+            h: 1,
             cells: vec![0, 1, 2, 255, 7],
             // 矿脉储量代表值：负坐标覆盖符号位。
             ore_amounts: BTreeMap::from([((-3, 7), 12_345u32), ((4, 5), 1)]),
@@ -195,6 +199,8 @@ fn test_hash_changes_on_any_authoritative_field() {
         queues,
         entities,
         map: MapState {
+            w: 5,
+            h: 1,
             cells: vec![0, 1, 2, 255, 7],
             ore_amounts: BTreeMap::from([((-3, 7), 12_345u32), ((4, 5), 1)]),
         },
@@ -253,6 +259,14 @@ fn test_hash_changes_on_any_authoritative_field() {
     assert_ne!(hash_state(&w), h0, "entity.order 必须进哈希");
 
     let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().move_target = Some(GridPos { x: 9, y: 9 });
+    assert_ne!(hash_state(&w), h0, "entity.move_target 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().move_target = None;
+    assert_ne!(hash_state(&w), h0, "move_target None/Some 区分必须进哈希");
+
+    let mut w = base.clone();
     w.entities.get_mut(&3).unwrap().deploy = Some(DeployState::McvMobile);
     assert_ne!(hash_state(&w), h0, "entity.deploy 必须进哈希");
 
@@ -268,6 +282,14 @@ fn test_hash_changes_on_any_authoritative_field() {
     let mut w = base.clone();
     w.map.cells[0] ^= 1;
     assert_ne!(hash_state(&w), h0, "map.cells 必须进哈希");
+
+    let mut w = base.clone();
+    w.map.w = 6;
+    assert_ne!(hash_state(&w), h0, "map.w 必须进哈希");
+
+    let mut w = base.clone();
+    w.map.h = 2;
+    assert_ne!(hash_state(&w), h0, "map.h 必须进哈希");
 
     let mut w = base.clone();
     w.map.ore_amounts.insert((0, 0), 9);
@@ -544,7 +566,7 @@ fn test_log_cursor_not_in_world_hash() {
     let RngState(_rng_state) = rng;
     let _ = (tick, players, queues, map, pending_placement, next_entity_id);
     let e = entities.get(&3).unwrap();
-    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _, deploy: _, miner: _ } = e;
+    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _, move_target: _, deploy: _, miner: _ } = e;
     let MoveIntegrator { path_param: _, remainder: _ } = move_int;
 
     // 运行期：哈希只依赖世界状态本身
@@ -601,7 +623,7 @@ fn test_forbid_float_in_authoritative_state() {
         assert_no_float(&item);
     }
     for e in entities.values() {
-        let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _, deploy, miner } = e;
+        let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _, move_target, deploy, miner } = e;
         assert_no_float(id);
         assert_no_float(owner);
         assert_no_float(kind);
@@ -611,6 +633,13 @@ fn test_forbid_float_in_authoritative_state() {
         let MoveIntegrator { path_param, remainder } = move_int;
         assert_no_float(path_param);
         assert_no_float(&remainder.0);
+        match move_target {
+            None => {}
+            Some(g) => {
+                assert_no_float(&g.x);
+                assert_no_float(&g.y);
+            }
+        }
         match deploy {
             None | Some(DeployState::McvMobile) => {}
             Some(DeployState::BuildingUnderConstruction { progress, from_item }) => {
@@ -638,7 +667,9 @@ fn test_forbid_float_in_authoritative_state() {
             }
         }
     }
-    let MapState { cells, ore_amounts } = map;
+    let MapState { w, h, cells, ore_amounts } = map;
+    assert_no_float(&w);
+    assert_no_float(&h);
     for c in &cells {
         assert_no_float(c);
     }
@@ -654,6 +685,8 @@ fn test_forbid_float_in_authoritative_state() {
         include_str!("../../src/hash.rs"),
         include_str!("../../src/rng.rs"),
         include_str!("../../src/deploy.rs"),
+        include_str!("../../src/move_/path.rs"),
+        include_str!("../../src/move_/integrator.rs"),
         include_str!("../../src/economy/mining.rs"),
         include_str!("../../src/economy/production.rs"),
         include_str!("../../../protocol/src/types.rs"),
@@ -663,6 +696,272 @@ fn test_forbid_float_in_authoritative_state() {
         assert!(!code.contains("f32"), "权威状态禁 f32（代码含 f32）");
         assert!(!code.contains("f64"), "权威状态禁 f64（代码含 f64）");
     }
+}
+
+// ===========================================================================
+// Task 14：确定性寻路 + 移动积分器
+// ===========================================================================
+
+use engine::{cell_at, find_path, step_movement, Ruleset};
+use protocol::COORD_SCALE;
+
+/// 移动测试规则表：单条目 runner（`speed` = Q10 定点「格/tick」）。
+fn move_rules_with_speed(speed: i64) -> Ruleset {
+    Ruleset::from_toml(&format!(
+        "[[items]]\nid = 1\nname = \"runner\"\nbuild_time = 1\nfootprint = [1, 1]\nhp = 100\ncost = 0\npower = 0\ncategory = \"vehicle\"\nspeed = {speed}\n"
+    ))
+    .expect("移动测试规则表应可加载")
+}
+
+/// 开阔可走图（w×h 全可走）。
+fn open_map(w: u32, h: u32) -> MapState {
+    MapState { w, h, cells: vec![1; (w * h) as usize], ore_amounts: BTreeMap::new() }
+}
+
+/// 带障碍的图：`blocked` 为不可走格列表（其余可走）。
+fn map_with(w: u32, h: u32, blocked: &[(i32, i32)]) -> MapState {
+    let mut m = open_map(w, h);
+    for &(x, y) in blocked {
+        m.cells[(y as u32 * w + x as u32) as usize] = 0;
+    }
+    m
+}
+
+/// 移动测试实体（kind 1 = runner 条目；无部署/矿车态）。
+fn runner(id: u64, x: i64, y: i64, target: Option<GridPos>) -> Entity {
+    Entity {
+        id,
+        owner: 0,
+        kind: 1,
+        pos_x: Fixed(x),
+        pos_y: Fixed(y),
+        hp: 100,
+        move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
+        order: None,
+        deploy: None,
+        miner: None,
+        move_target: target,
+    }
+}
+
+/// 单实体世界（移动积分器测试用最小世界）。
+fn move_world(map: MapState, e: Entity) -> WorldState {
+    let mut entities = BTreeMap::new();
+    entities.insert(e.id, e);
+    WorldState {
+        tick: 0,
+        rng: RngState(0),
+        players: BTreeMap::new(),
+        queues: BTreeMap::new(),
+        entities,
+        map,
+        pending_placement: Vec::new(),
+        next_entity_id: 1,
+    }
+}
+
+/// 路径代价（正交 1024 / 对角 1448，与寻路/积分器同一常量口径）。
+fn path_cost(p: &[GridPos]) -> u64 {
+    p.windows(2)
+        .map(|w| {
+            let dx = (w[1].x - w[0].x).abs();
+            let dy = (w[1].y - w[0].y).abs();
+            if dx == 1 && dy == 1 {
+                1448
+            } else {
+                1024
+            }
+        })
+        .sum()
+}
+
+/// 规约（Task 14 / 设计「确定性寻路」）：对称多解地图 100 次调用路径全等——
+/// 等代价 tie-break（**先方向枚举序**；本任务单实体寻路无跨实体竞争，EntityId 序
+/// 不适用、写死留档）稳定写死，绝不依赖堆序/迭代序/运行；并钉死具体路线
+///（等代价下选哪条 = tie-break 口径，改了必须显式表态）。
+#[test]
+fn test_deterministic_pathfinding_tie_break() {
+    // 对称多解地图：5×5，中央竖墙 x=2（y=1..3），(0,2) → (4,2)：
+    // 上下两条绕行路线严格镜像对称、等代价 → 多解。
+    let m = map_with(5, 5, &[(2, 1), (2, 2), (2, 3)]);
+    let from = GridPos { x: 0, y: 2 };
+    let to = GridPos { x: 4, y: 2 };
+    let p0 = find_path(&m, from.clone(), to.clone()).expect("绕墙路线应可达");
+
+    // 多解证明：镜像是另一条合法路线、与 p0 不同、等代价。
+    let mirrored: Vec<GridPos> = p0.iter().map(|g| GridPos { x: g.x, y: 4 - g.y }).collect();
+    assert_ne!(mirrored, p0, "上下绕行必须是两条不同路线（多解前提）");
+    for g in &mirrored {
+        assert_eq!(m.cells[(g.y as u32 * 5 + g.x as u32) as usize], 1, "镜像路线不得穿墙: {g:?}");
+    }
+    for w in mirrored.windows(2) {
+        let (dx, dy) = ((w[1].x - w[0].x).abs(), (w[1].y - w[0].y).abs());
+        assert!(dx <= 1 && dy <= 1 && dx + dy > 0, "镜像路线必须 8 邻接: {w:?}");
+    }
+    assert_eq!(path_cost(&mirrored), path_cost(&p0), "两条路线必须等代价（多解前提）");
+
+    // 100 次调用路径全等（tie-break 写死，与运行/堆序无关）。
+    for i in 0..100 {
+        let p = find_path(&m, from.clone(), to.clone()).expect("每次调用都应可达");
+        assert_eq!(p, p0, "第 {i} 次调用路径必须全等（tie-break 写死）");
+    }
+
+    // 路径合法 + 最优代价 + **钉死具体路线**（方向枚举序 tie-break 的回归锚）。
+    assert_eq!(p0.first(), Some(&from), "路径含起点");
+    assert_eq!(p0.last(), Some(&to), "路径含终点");
+    for w in p0.windows(2) {
+        let (dx, dy) = ((w[1].x - w[0].x).abs(), (w[1].y - w[0].y).abs());
+        assert!(dx <= 1 && dy <= 1 && dx + dy > 0, "路径必须 8 邻接: {w:?}");
+    }
+    for g in &p0 {
+        assert_eq!(m.cells[(g.y as u32 * 5 + g.x as u32) as usize], 1, "路径不得穿墙: {g:?}");
+    }
+    assert_eq!(path_cost(&p0), 6992, "绕墙最优代价 = 6992（1024/1448 口径）");
+    let expected: Vec<GridPos> = [(0, 2), (1, 1), (1, 0), (2, 0), (3, 0), (3, 1), (4, 2)]
+        .iter()
+        .map(|&(x, y)| GridPos { x, y })
+        .collect();
+    assert_eq!(p0, expected, "等代价路线选择写死（先方向枚举序 tie-break）");
+}
+
+/// 规约（Task 14 边界钉）：0.5 格/tick 速度（512 定点单位/tick）向东 5 格——
+/// 10 tick 恰 5 格；跨格判定 = **`pos.0 / COORD_SCALE` 变化**（`cell_at` 单一
+/// 确定性谓词，禁缓存判定位），跨界 tick 恰为 2/4/6/8/10。
+#[test]
+fn test_move_integrator_cross_grid_deterministic() {
+    let rules = move_rules_with_speed(512); // 0.5 格/tick
+    let map = open_map(8, 8);
+    let mut w = move_world(map, runner(1, 0, 0, Some(GridPos { x: 5, y: 0 })));
+
+    let mut crossings = Vec::new();
+    let mut prev_cell = cell_at(w.entities[&1].pos_x, w.entities[&1].pos_y);
+    for tick in 1..=10 {
+        step_movement(&mut w, &rules);
+        let e = &w.entities[&1];
+        assert_eq!(e.pos_x, Fixed(512 * tick), "tick {tick} 后 pos_x 必须恰为 0.5 格/tick 累积");
+        assert_eq!(e.pos_y, Fixed(0), "向东移动 y 不动");
+        let cell = cell_at(e.pos_x, e.pos_y);
+        if cell != prev_cell {
+            crossings.push(tick);
+        }
+        prev_cell = cell;
+    }
+    assert_eq!(crossings, vec![2, 4, 6, 8, 10], "跨格 tick 必须恰为 2/4/6/8/10（pos/COORD_SCALE 谓词）");
+    let e = &w.entities[&1];
+    assert_eq!(e.pos_x, Fixed(5 * COORD_SCALE), "10 tick 后恰 5 格");
+    assert_eq!(e.move_target, None, "到达即停（目标清空）");
+    assert_eq!(e.move_int.path_param, 0, "到达清 leg 进度");
+    assert_eq!(e.move_int.remainder, Fixed(0), "整格速度无截断积余");
+}
+
+/// 规约（设计红线「小增量吞零」+「对最小可动速度加单测」）：最小速度
+/// （1 定点单位/tick = 1/1024 格）走对角——每轴乘积 `speed·(1/√2)` 每 tick
+/// 截断为 0（**吞零**）；余数累积（`MoveIntegrator.remainder`）保证不吞零：
+/// 每轴累计推进 = `floor(tick·724/1024)`，并在恰当时点精确到达。
+#[test]
+fn test_small_speed_accumulates_without_swallow() {
+    let rules = move_rules_with_speed(1); // 最小可动速度：1 定点单位/tick
+    let map = open_map(4, 4);
+    let mut w = move_world(map, runner(1, 0, 0, Some(GridPos { x: 1, y: 1 })));
+
+    step_movement(&mut w, &rules);
+    let e = &w.entities[&1];
+    assert_eq!(e.pos_x, Fixed(0), "tick 1 每轴 724/1024 截断为 0（吞零 tick）");
+    assert_eq!(e.move_int.remainder, Fixed(724), "截断积余必须入 remainder（不丢）");
+
+    step_movement(&mut w, &rules);
+    let e = &w.entities[&1];
+    assert_eq!(e.pos_x, Fixed(1), "tick 2 积余结转，每轴推进 1");
+    assert_eq!(e.pos_y, Fixed(1), "对角两轴同推进量");
+
+    // 逐 tick 累计 = floor(tick·724/1024)（余数累积、无吞零、无漂移）。
+    for _ in 3..=1448 {
+        step_movement(&mut w, &rules);
+    }
+    let e = &w.entities[&1];
+    assert_eq!(e.pos_x, Fixed(1023), "1448 tick 后每轴 floor(1448·724/1024) = 1023");
+    assert_eq!(e.pos_y, Fixed(1023));
+    assert_ne!(e.move_target, None, "尚未到达");
+
+    step_movement(&mut w, &rules);
+    let e = &w.entities[&1];
+    assert_eq!(e.pos_x, Fixed(1024), "1449 tick 精确到达（钳制落锚点）");
+    assert_eq!(e.pos_y, Fixed(1024));
+    assert_eq!(e.move_target, None, "到达即停");
+    assert_eq!(e.move_int.remainder, Fixed(500), "到达丢弃多余预算，但截断积余严格保留");
+}
+
+/// 规约（Task 14 寻路行为）：起点 == 终点单点路径；不可走/越界/不可达 → None；
+/// **禁切角**（对角通行要求两正交邻格均可走）；绕障路线合法且最优。
+#[test]
+fn test_find_path_basics_and_no_corner_cutting() {
+    // 起点 = 终点
+    let m = open_map(3, 3);
+    let p = find_path(&m, GridPos { x: 1, y: 1 }, GridPos { x: 1, y: 1 }).expect("原地应有单点路径");
+    assert_eq!(p, vec![GridPos { x: 1, y: 1 }], "起点=终点 → 单点路径");
+
+    // 目标不可走 / 越界 / 起点不可走 → None
+    let m = map_with(3, 3, &[(2, 2)]);
+    assert_eq!(find_path(&m, GridPos { x: 0, y: 0 }, GridPos { x: 2, y: 2 }), None, "目标不可走 → None");
+    assert_eq!(find_path(&m, GridPos { x: 0, y: 0 }, GridPos { x: 3, y: 0 }), None, "目标越界 → None");
+    assert_eq!(find_path(&m, GridPos { x: 2, y: 2 }, GridPos { x: 0, y: 0 }), None, "起点不可走 → None");
+
+    // 禁切角：2×2，(1,0)/(0,1) 不可走，(0,0) → (1,1) 不得斜穿
+    let m = map_with(2, 2, &[(1, 0), (0, 1)]);
+    assert_eq!(find_path(&m, GridPos { x: 0, y: 0 }, GridPos { x: 1, y: 1 }), None, "对角禁切角");
+
+    // 绕障：3×3 中央墙，(0,0) → (2,2) 走合法绕行、代价最优（3496）
+    let m = map_with(3, 3, &[(1, 1)]);
+    let p = find_path(&m, GridPos { x: 0, y: 0 }, GridPos { x: 2, y: 2 }).expect("绕障应可达");
+    for g in &p {
+        assert_eq!(m.cells[(g.y as u32 * 3 + g.x as u32) as usize], 1, "路径不得穿墙: {g:?}");
+    }
+    for w in p.windows(2) {
+        let (dx, dy) = ((w[1].x - w[0].x).abs(), (w[1].y - w[0].y).abs());
+        assert!(dx <= 1 && dy <= 1 && dx + dy > 0, "路径必须 8 邻接: {w:?}");
+    }
+    assert_eq!(path_cost(&p), 4096, "绕障最优代价 = 4096（禁切角，纯正交 4 步；对角被墙角封死）");
+}
+
+/// 规约（Task 14 积分器边界）：无目标不动（世界不变）；0 速不可动；
+/// 已在目标锚点 = 立即到达（余数严格保留）；不可达每 tick 重算、原地不动、目标保留。
+#[test]
+fn test_step_movement_arrival_and_noop_boundaries() {
+    let rules = move_rules_with_speed(512);
+
+    // 无目标：世界不变
+    let mut w = move_world(open_map(4, 4), runner(1, 512, 512, None));
+    let h0 = hash_state(&w);
+    step_movement(&mut w, &rules);
+    assert_eq!(hash_state(&w), h0, "无移动目标必须零效果");
+
+    // 0 速（建筑/静止）：不可动、目标保留
+    let zero = move_rules_with_speed(0);
+    let mut w = move_world(open_map(4, 4), runner(1, 0, 0, Some(GridPos { x: 3, y: 0 })));
+    let h0 = hash_state(&w);
+    for _ in 0..5 {
+        step_movement(&mut w, &zero);
+    }
+    assert_eq!(hash_state(&w), h0, "0 速必须不可动（含目标字段不动 = 哈希不动）");
+
+    // 已在目标锚点：立即到达、清 leg 进度、**余数严格保留**
+    let mut w = move_world(open_map(4, 4), runner(1, 0, 0, Some(GridPos { x: 0, y: 0 })));
+    w.entities.get_mut(&1).unwrap().move_int.remainder = Fixed(77);
+    w.entities.get_mut(&1).unwrap().move_int.path_param = 5;
+    step_movement(&mut w, &rules);
+    let e = &w.entities[&1];
+    assert_eq!(e.move_target, None, "已在目标 → 立即到达");
+    assert_eq!(e.move_int.path_param, 0, "到达清 leg 进度");
+    assert_eq!(e.move_int.remainder, Fixed(77), "积余永不丢弃（丢 = 回放分叉）");
+
+    // 不可达（目标不可走）：原地不动、目标保留、每 tick 重算
+    let mut w = move_world(map_with(3, 3, &[(2, 2)]), runner(1, 0, 0, Some(GridPos { x: 2, y: 2 })));
+    let h0 = hash_state(&w);
+    for _ in 0..3 {
+        step_movement(&mut w, &rules);
+    }
+    assert_eq!(w.entities[&1].pos_x, Fixed(0), "不可达必须原地不动");
+    assert_eq!(hash_state(&w), h0, "不可达必须零效果（目标保留不改哈希）");
 }
 
 /// xorshift64*：同初值同序列；0 初值必须能前进（0 是不动点，`next` 内确定性播种）。

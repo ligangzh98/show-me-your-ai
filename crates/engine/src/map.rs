@@ -274,7 +274,8 @@ struct MapFile {
 impl MapData {
     /// 静态地图 → 权威初值（[`MapState`]）：矿脉储量取 `ore` 层逐格初值
     /// （0 = 无矿不入表；`ore_amounts` 语义见 [`crate::state::MapState`]）。
-    /// `cells` 层取值含义由后续任务定义，此处留空。
+    /// `cells` 层取静态 `walk` 层副本（0 = 不可走、1 = 可走，寻路唯一读取口径，
+    /// Task 14 定义），`w`/`h` 同步带入。
     pub fn initial_state(&self) -> MapState {
         let mut ore_amounts = BTreeMap::new();
         for (idx, &amount) in self.ore.iter().enumerate() {
@@ -284,7 +285,7 @@ impl MapData {
                 ore_amounts.insert((x, y), amount);
             }
         }
-        MapState { cells: Vec::new(), ore_amounts }
+        MapState { w: self.w, h: self.h, cells: self.walk.clone(), ore_amounts }
     }
 
     /// 地图初始实体 → [`Entity`]（**不变量生产端**之一：`deploy`/`miner` 初值
@@ -311,6 +312,7 @@ impl MapData {
                     hp: def.hp,
                     move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
                     order: None,
+                    move_target: None,
                     deploy: crate::deploy::initial_deploy_state(e.item, def),
                     miner: crate::economy::mining::initial_miner_state(def),
                 })
