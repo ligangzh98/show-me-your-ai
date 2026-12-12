@@ -53,6 +53,10 @@ name = "unit_rout_judge"
 path = "tests/unit/rout_judge.rs"
 
 [[test]]
+name = "unit_final_verdict"
+path = "tests/unit/final_verdict.rs"
+
+[[test]]
 name = "integration_tick_loop"
 path = "tests/integration/tick_loop.rs"
 

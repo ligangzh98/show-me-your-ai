@@ -160,8 +160,8 @@ impl std::error::Error for HostError {
     }
 }
 
-/// 一局无头对局的运行摘要（终局裁决 Task 17 填充前无 `verdict`，M0 打印
-/// `end_state: none`）。
+/// 一局无头对局的运行摘要（终局裁决 [`Engine::end_state`] 的快照随摘要返回：
+/// `None` = 对局跑完 `ticks` 个 tick 仍未终局）。
 #[derive(Clone, Debug)]
 pub struct RunSummary {
     /// 实际跑过的 tick 数。
@@ -170,6 +170,9 @@ pub struct RunSummary {
     pub hashes: Vec<[u8; 32]>,
     /// 落盘日志的头部元数据（`CommandLog::open` 的期望口径）。
     pub meta: LogMeta,
+    /// 终局裁决（③ 唯一评估点产物；[`crate::verdict`]——席位败因齐套裁决 /
+    /// 软超时计分，`None` = 未终局）。
+    pub end_state: Option<crate::EndState>,
 }
 
 /// 无头宿主装配（**纯函数**，M0/M1 验收路径）：构造引擎（`map`/`rules`——缺省
@@ -224,5 +227,10 @@ pub fn run_headless(
         log.append_tick(rec).map_err(HostError::Io)?;
         hashes.push(engine.state_hash());
     }
-    Ok(RunSummary { ticks, hashes, meta })
+    Ok(RunSummary {
+        ticks,
+        hashes,
+        meta,
+        end_state: engine.end_state().cloned(),
+    })
 }

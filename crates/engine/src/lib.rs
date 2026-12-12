@@ -6,7 +6,9 @@
 //! 地图数据表/放置校验（[`map`]）、规则数据表/`ruleset_hash`（[`ruleset`]）、
 //! 经济系统（[`economy`]：矿车自动采集、电力结算、生产队列/被毁退款）、
 //! 战斗系统（[`combat`]：射程/冷却/伤害定点结算/死亡处置，Task 15）与
-//! 击溃判定（[`verdict`]：`has_build_means` 建造手段谓词，终局裁决 Task 17 消费）。
+//! 终局裁决（[`verdict`]：**唯一权威规则集**——`has_build_means` 击溃谓词 +
+//! [`verdict::decision_table::evaluate`] 决策表（rout/resign/disconnect 席位败因
+//! 齐套裁决、双败平局、软超时计分），唯一评估点 = `step()` ③ tick 末稳定状态）。
 
 pub mod combat;
 pub mod deploy;
@@ -59,3 +61,4 @@ pub use state::{
     WorldState,
 };
 pub use verdict::rout::has_build_means;
+pub use verdict::{evaluate, timeout_score, EndState, Outcome, PlayerResult, Reason, Verdict};

@@ -27,7 +27,7 @@
 //! - 定点溢出「debug 断言」语义落点：`step()` 结束时在执行算术的同一线程断言
 //!   `protocol::take_overflow_event() == false`（debug 构建 panic，release 记警告）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use protocol::{CommandKind, EntityId, PlayerCommand, PlayerId};
@@ -40,6 +40,7 @@ use crate::rng::RngState;
 use crate::ruleset::Ruleset;
 use crate::session::Session;
 use crate::state::{PlayerState, WorldState};
+use crate::verdict::{self, EndState};
 
 /// 引擎配置。默认值为协议常量：20 Hz、256 条/tick/席位、软超时 24000 tick。
 /// **宽限不入引擎配置**——按席位角色取值（决议：human [`crate::session::HUMAN_PLAYER_GRACE_MS`] = 10ms、
@@ -128,6 +129,17 @@ pub struct Engine {
     /// 每 tick 步进前重算；消费方（生产 Task 12 / 观察 Task 18）经
     /// [`Engine::power`] 取当 tick 结算值。
     power: Option<BTreeMap<PlayerId, PowerState>>,
+    /// 席位败因集合：**投降**（`Resign` 指令在 ① 指令应用阶段置入——随指令日志
+    /// 逐 tick 复现，回放确定；「投降指令到达即记录入日志，但败因与其余同场生效」）。
+    /// 终局裁决（[`crate::verdict`]）在 ③ 唯一评估点消费。
+    resigned: BTreeSet<PlayerId>,
+    /// 席位败因集合：**断开/崩溃**（宿主/Session 经 [`Engine::mark_disconnected`]
+    /// 上报；离场事件的回放复现由日志侧承接）。终局裁决在 ③ 唯一评估点消费。
+    disconnected: BTreeSet<PlayerId>,
+    /// 终局裁决缓存（③ 唯一评估点产物，[`Engine::end_state`]）：`Some` 即终局
+    /// **冻结**（不重裁、不翻案）；`None` = 对局未终。非权威状态（终局事件属
+    /// 日志/事件流，不入 [`WorldState`]、不入状态哈希）。
+    end_state: Option<EndState>,
 }
 
 impl Engine {
@@ -196,6 +208,9 @@ impl Engine {
             pending_no_ops: Vec::new(),
             now_ms: 0,
             power: None,
+            resigned: BTreeSet::new(),
+            disconnected: BTreeSet::new(),
+            end_state: None,
         })
     }
 
@@ -268,7 +283,7 @@ impl Engine {
         submit_no_ops.sort_by_key(|n| (n.player, n.seq));
         no_ops.append(&mut submit_no_ops);
         for cmd in &applied {
-            apply_command(&mut self.world, &self.map_data, &self.rules, cmd);
+            apply_command(&mut self.world, &self.map_data, &self.rules, &mut self.resigned, cmd);
         }
         self.applied_log.push(TickRecord { tick, applied, no_ops });
 
@@ -298,8 +313,20 @@ impl Engine {
         let _ = self.world.rng.next();
         self.world.tick += 1;
 
-        // ③ 终局评估（Task 17 填充 `verdict::evaluate(world, resigned, disconnected)`：
-        //    唯一评估点 = tick 末稳定状态，所有败因齐套后一次性裁决；本任务留调用点）。
+        // ③ 终局评估（唯一评估点：tick 末稳定状态，设计「### 终局裁决（唯一权威）」）：
+        //    所有席位败因（rout / resign / disconnect）在此**齐套**后一次性裁决，
+        //    不存在任何抢跑于本评估点的终局；timeout 仅在无任何席位败因且到达
+        //    上限时走计分。裁决结果缓存**冻结**（终局不重裁、不翻案——后续 tick
+        //    不改变已定裁决）；裁决逻辑单点在 [`crate::verdict::decision_table`]。
+        if self.end_state.is_none() {
+            self.end_state = verdict::evaluate(
+                &self.world,
+                &self.rules,
+                &self.resigned,
+                &self.disconnected,
+                self.cfg.soft_timeout_ticks,
+            );
+        }
 
         // 定点溢出「debug 断言」语义（Task 2 移交）：step() 结束时本线程
         // 溢出事件必须为 false。take 无条件清旗标（release 也清），debug 断言，
@@ -349,6 +376,25 @@ impl Engine {
     pub fn power(&self) -> Option<BTreeMap<PlayerId, PowerState>> {
         self.power.clone()
     }
+
+    /// 席位**断开/崩溃**上报（宿主/Session 报告离场；设计「离场语义」的入口）。
+    ///
+    /// 只记录败因、**不抢跑裁决**：终局在下一个 ③ 唯一评估点与其余败因齐套后
+    /// 一次性判定（离场方最多捞平局，永远不能赢）。上报本身不是评估点。
+    /// ⚠️ 实时局离场落哪个 tick 由墙钟/调度决定（by design：可复现只承诺
+    /// 「日志 → 回放」层）——单测只测回放路径，不断言实时落 tick。
+    pub fn mark_disconnected(&mut self, player: PlayerId) {
+        self.disconnected.insert(player);
+    }
+
+    /// 终局裁决（③ 唯一评估点产物缓存；[`crate::verdict::EndState`]）。
+    ///
+    /// `None` = 对局未终；`Some` = 已终局（冻结，不随后续 tick 改变）。每 tick
+    /// 模拟步进结束后由 [`crate::verdict::evaluate`] 填充——引擎构造点/指令应用
+    /// 中途都**不**裁决（唯一评估点纪律）。
+    pub fn end_state(&self) -> Option<&EndState> {
+        self.end_state.as_ref()
+    }
 }
 
 /// 指令应用语义（① 派发单点）：按 [`CommandKind`] 路由到各状态机——
@@ -371,12 +417,15 @@ impl Engine {
 /// 接线移动/攻击目标（`Move` 设 [`crate::state::Entity::move_target`]、`Attack` 设
 /// [`crate::state::Entity::attack_target`] 交战目标、其余单位类指令清之；移动
 /// 消费见 [`crate::move_`]、交战/追击消费见 [`crate::combat::tick_combat`]）。
-/// `SetRally`/`Resign` 本任务
-/// 无世界效果（出兵点随移动/寻路接线、离场败因随 Task 17 终局裁决接线）。
+/// `SetRally` 本任务
+/// 无世界效果（出兵点随移动/寻路接线）；`Resign` 置席位败因集合（`resigned`，
+/// 终局裁决（[`crate::verdict`]）在 ③ 唯一评估点消费——败因与其余同场生效，
+/// 不抢跑）。
 fn apply_command(
     world: &mut WorldState,
     map: &MapData,
     rules: &Ruleset,
+    resigned: &mut BTreeSet<PlayerId>,
     cmd: &PlayerCommand,
 ) {
     let player = cmd.player;
@@ -454,7 +503,11 @@ fn apply_command(
             );
         }
         // SetRally：出兵点/集结点随 Task 14 移动/寻路接线（v1 占位出兵点不受指令影响）。
-        // Resign：离场败因集合由 Task 17 终局裁决在 `submit`/断开事件处维护。
-        CommandKind::SetRally { .. } | CommandKind::Resign => {}
+        // Resign：置席位败因（随指令日志逐 tick 复现；「投降指令到达即记录入日志，
+        // 但败因与其余同场生效」——终局只在 ③ 唯一评估点裁决）。
+        CommandKind::SetRally { .. } => {}
+        CommandKind::Resign => {
+            resigned.insert(player);
+        }
     }
 }

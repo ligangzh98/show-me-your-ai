@@ -6,7 +6,8 @@
 //! `--map <path>`（决议 4）：加载 `<path>` 地图 TOML + 同数据根
 //! `factions/first.toml` 阵营规则表（`data/maps/duel_64.toml` →
 //! `data/factions/first.toml`）；缺省仍空地图/空规则（M0 兼容）。
-//! `--bots` 仍留 Task 22。终局评估 Task 17 填充前打印 `end_state: none`。
+//! `--bots` 仍留 Task 22。终局打印 `end_state`（`none` = 跑完 ticks 仍未终局；
+//! 已终局打印 `outcome` + 每席位 `result`/`reason`，见 [`engine::verdict`]）。
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -66,8 +67,12 @@ fn main() -> ExitCode {
             let final_hash =
                 summary.hashes.last().map(hex).unwrap_or_else(|| "none".to_string());
             println!("final_hash: {final_hash}");
-            // 终局裁决（Task 17）填充前无 verdict。
-            println!("end_state: none");
+            // 终局裁决（③ 唯一评估点产物）：已终局打印顶层摘要 + 每席位结果；
+            // `none` = 跑完 ticks 仍未终局。
+            match &summary.end_state {
+                Some(end) => println!("end_state: {end:?}"),
+                None => println!("end_state: none"),
+            }
             ExitCode::SUCCESS
         }
         Err(e) => fail(&e.to_string()),
