@@ -5,6 +5,12 @@
 //! - **N = 1**：`submit` 只入队（[`crate::intake`]），[`Engine::step`] 开头把
 //!   「已生效 tick」（`tick_to_apply == world.tick`）的批次按 `player_id` → `seq`
 //!   升序生效——指令顺序绝不依赖网络到达序。
+//! - **生效上限 `cmd_cap_per_tick`，规范序丢更大 `seq`**：应用阶段每席位按
+//!   `seq` 升序取最小 N 条生效，超出记空操作（`OverCap`）；`submit` 另设硬内存
+//!   护栏 [`crate::intake`] 的 `ADMIT_HARD_CAP`（2048 条/tick/席位，先到先拒）
+//!   ——超过硬护栏属违约洪泛，以权威日志为准。
+//! - **`seq` 水位**：发送方严格递增；引擎水位只前进，`seq ≤` 水位的跨 tick 重传
+//!   幂等丢弃（`DuplicateSeq`）。
 //! - `step()` 顺序写死：① 应用排队指令 → ② 电力结算 → ③ 模拟步进（推进 tick
 //!   计数与 RNG）→ ④ 终局评估（唯一评估点：tick 末稳定状态）。
 //! - **每 tick 归档一条 [`TickRecord`]**（按生效 tick）：实际应用的指令序列 +
@@ -80,6 +86,8 @@ pub struct Engine {
     rules: Ruleset,
     /// 待生效指令：键 `(tick_to_apply, player, seq)`，自然序即应用序。
     pending: PendingMap,
+    /// 每席位 `seq` 水位（只前进）：`seq ≤` 水位的跨 tick 重传幂等丢弃。
+    seq_watermark: intake::SeqWatermark,
     /// 每 tick 应用记录（Task 5 日志按生效 tick 复用）。
     applied_log: Vec<TickRecord>,
     /// submit 期丢弃的空操作，step 时归档进当 tick 的 [`TickRecord`]。
@@ -110,6 +118,7 @@ impl Engine {
             cfg,
             rules,
             pending: BTreeMap::new(),
+            seq_watermark: BTreeMap::new(),
             applied_log: Vec::new(),
             pending_no_ops: Vec::new(),
             now_ms: 0,
@@ -119,11 +128,21 @@ impl Engine {
     /// 提交指令入队（N = 1：不即时生效，下一 `step()` 的应用阶段按序生效）。
     ///
     /// 失败一律丢弃并记空操作：[`crate::intake::SubmitError::TooLate`] /
-    /// [`crate::intake::SubmitError::OverCap`] / [`crate::intake::SubmitError::DuplicateSeq`]。
+    /// [`crate::intake::SubmitError::DuplicateSeq`]（同 tick 重复，或 `seq ≤`
+    /// 席位水位的跨 tick 重传——幂等丢弃）/
+    /// [`crate::intake::SubmitError::OverCap`]（**硬内存护栏拒收**：2048 条/
+    /// tick/席位，先到先拒；超过硬护栏属违约洪泛，以权威日志为准）。
     /// `cmd.tick` 只是客户端对齐提示，判定不读它（设计：以引擎入队时刻为准）。
     pub fn submit(&mut self, cmd: PlayerCommand) -> Result<(), crate::intake::SubmitError> {
         let (player, seq) = (cmd.player, cmd.seq);
-        match intake::admit(&mut self.pending, &self.cfg, self.now_ms, self.world.tick, cmd) {
+        match intake::admit(
+            &mut self.pending,
+            &self.seq_watermark,
+            &self.cfg,
+            self.now_ms,
+            self.world.tick,
+            cmd,
+        ) {
             Ok(()) => Ok(()),
             Err(reason) => {
                 self.pending_no_ops.push(NoOpRecord { player, seq, reason });
@@ -133,14 +152,16 @@ impl Engine {
     }
 
     /// 推进一个逻辑 tick。顺序写死：
-    /// ① 应用已生效 tick 的排队指令（`player_id` → `seq` 升序；超 cap 丢弃记空操作）
-    /// → ② 电力结算 → ③ 模拟步进（推进 tick 计数与 RNG）→ ④ 终局评估。
+    /// ① 应用已生效 tick 的排队指令（`player_id` → `seq` 升序；生效上限
+    /// `cmd_cap_per_tick`，规范序丢更大 `seq` 记空操作）→ ② 电力结算
+    /// → ③ 模拟步进（推进 tick 计数与 RNG）→ ④ 终局评估。
     pub fn step(&mut self) {
-        // ① 应用已生效指令：顺序由队列键序保证，与到达序无关。
+        // ① 应用已生效指令：顺序由队列键序保证，与到达序无关；
+        //    上限裁决同在 drain（规范序丢更大 seq），同时推进每席位 seq 水位。
         //    指令的语义效果由 Task 9-15 在 apply_command 内填充。
         let tick = self.world.tick;
         let (applied, mut no_ops) =
-            intake::drain(&mut self.pending, tick, self.cfg.cmd_cap_per_tick);
+            intake::drain(&mut self.pending, &mut self.seq_watermark, tick, self.cfg.cmd_cap_per_tick);
         // 空操作归档序：submit 期丢弃（规范序）→ 应用期 cap 护栏丢弃。
         let mut submit_no_ops = std::mem::take(&mut self.pending_no_ops);
         submit_no_ops.sort_by_key(|n| (n.player, n.seq));

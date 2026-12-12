@@ -66,43 +66,71 @@ fn test_same_tick_multi_command_stable_sort() {
     assert_eq!(a.state_hash(), b.state_hash(), "到达顺序不同必须同哈希");
 }
 
-/// 规约 M0-REGRESSION 7（M0 硬顶）：单 tick 单席位超 256 条 → 第 257 条
-/// `Err(OverCap)` 丢弃记空操作；其余席位不受影响；模拟与「从未收到第 257 条」一致。
+/// 规约 M0-REGRESSION 7 + 评审裁定（修法 a：规范序丢弃）：单 tick 单席位 257 条
+/// 各自合法的指令，**生效集恒为最小 256 条**（按 `seq` 规范序裁决，与到达序无关），
+/// 超出的 1 条（更大 `seq`）记空操作（`OverCap`）；两种到达序的生效集、世界哈希
+/// 完全一致。硬内存护栏另测：第 2049 条 `Err(OverCap)` 先到先拒（违约洪泛豁免）。
 #[test]
 fn test_command_cap_per_tick_drops_excess() {
     let cfg = EngineConfig::default(); // cmd_cap_per_tick = 256
-    let mut e = engine_with(cfg);
-    for seq in 1..=256 {
-        e.submit(cmd(0, seq, (0, 0))).expect("前 256 条应入队");
-    }
-    let extra = cmd(0, 257, (9, 9));
-    assert_eq!(e.submit(extra.clone()), Err(SubmitError::OverCap), "第 257 条必须被拒");
-    // 上限是「每 tick 每席位」：其它席位不受影响
-    let other = cmd(1, 1, (1, 1));
-    assert_eq!(e.submit(other.clone()), Ok(()));
+    // 两种到达序（都≠规范序，且「先到的 256 条」互不相同、都不等于最小 256 条）
+    let mut order_a: Vec<u64> = (1..=257).collect();
+    order_a.rotate_left(137);
+    let order_b: Vec<u64> = (1..=257).rev().collect(); // 最大 seq 最先到
 
-    e.step();
-    let rec = &e.applied_log()[0];
-    assert_eq!(rec.applied.iter().filter(|c| c.player == 0).count(), 256);
-    assert!(!rec.applied.contains(&extra), "被拒指令不得生效");
-    assert_eq!(rec.applied.last(), Some(&other), "其它席位指令照常生效");
+    let mut runs = Vec::new();
+    for order in [&order_a, &order_b] {
+        let mut e = engine_with(cfg);
+        for &s in order {
+            e.submit(cmd(0, s, ((s % 16) as i32, (s / 16) as i32)))
+                .expect("未超硬护栏的指令都应入队（生效上限在 step 按规范序裁决）");
+        }
+        e.step();
+        e.step(); // 第二次 step 无新批次——生效集仍恒为最小 256 条
+        runs.push(e);
+    }
+
+    let minimal: Vec<u64> = (1..=256).collect();
+    for e in &runs {
+        let rec = &e.applied_log()[0];
+        let seqs: Vec<u64> = rec.applied.iter().map(|c| c.seq).collect();
+        assert_eq!(seqs, minimal, "生效集必须恒为最小 256 条（规范序丢弃，与到达序无关）");
+        assert_eq!(
+            rec.no_ops,
+            vec![NoOpRecord { player: 0, seq: 257, reason: DropReason::OverCap }],
+            "超出的 1 条（更大 seq）必须记空操作"
+        );
+        assert!(
+            e.applied_log()[1].applied.is_empty() && e.applied_log()[1].no_ops.is_empty(),
+            "第二次 step 无新批次，生效集仍为最小 256 条"
+        );
+    }
+    assert_eq!(runs[0].applied_log()[0].applied, runs[1].applied_log()[0].applied, "两种到达序必须同生效集");
+    assert_eq!(runs[0].state_hash(), runs[1].state_hash(), "到达序不同必须同哈希");
+
+    // 硬内存护栏（ADMIT_HARD_CAP = 2048 条/tick/席位，先到先拒）：
+    // 第 2049 条被拒收——`Err(OverCap)` 语义 = 硬护栏拒收（违约洪泛，以权威日志为准）
+    let mut f = engine_with(cfg);
+    for s in 1..=2048u64 {
+        f.submit(cmd(0, s, (0, 0))).expect("≤ 硬护栏 2048 条应入队");
+    }
     assert_eq!(
-        rec.no_ops,
-        vec![NoOpRecord { player: 0, seq: 257, reason: DropReason::OverCap }],
-        "超限必须记空操作"
+        f.submit(cmd(0, 2049, (0, 0))),
+        Err(SubmitError::OverCap),
+        "第 2049 条必须被硬内存护栏拒收"
     );
 
-    // 「模拟不受影响」：生效序列与世界与「从未收到第 257 条」完全一致
-    // （no_ops 是丢弃审计记录，e 有而 b 无——这正是「丢弃记空操作」本身）
-    let mut b = engine_with(cfg);
-    for seq in 1..=256 {
-        b.submit(cmd(0, seq, (0, 0))).unwrap();
+    // 上限是「每 tick 每席位」：席位 0 超限不影响席位 1（席位 1 指令照常生效）
+    let mut g = engine_with(cfg);
+    for s in 1..=257 {
+        g.submit(cmd(0, s, (0, 0))).unwrap();
     }
-    b.submit(cmd(1, 1, (1, 1))).unwrap();
-    b.step();
-    assert_eq!(e.applied_log()[0].applied, b.applied_log()[0].applied);
-    assert!(b.applied_log()[0].no_ops.is_empty());
-    assert_eq!(e.state_hash(), b.state_hash());
+    let other = cmd(1, 1, (1, 1));
+    g.submit(other.clone()).unwrap();
+    g.step();
+    let rec = &g.applied_log()[0];
+    assert_eq!(rec.applied.iter().filter(|c| c.player == 0).map(|c| c.seq).collect::<Vec<_>>(), minimal);
+    assert_eq!(rec.applied.last(), Some(&other), "其它席位指令照常生效");
 }
 
 /// Review Focus 5：迟到判定以引擎入队时刻相对当前逻辑 tick 截止计。
@@ -183,6 +211,45 @@ fn test_duplicate_seq_dropped_noop() {
         vec![NoOpRecord { player: 0, seq: 7, reason: DropReason::DuplicateSeq }],
         "后到的同 seq 必须记空操作"
     );
+}
+
+/// 评审裁定（Finding 2）：per-seat `seq` 水位——跨 tick 重传（同 seq，甚至同 payload）
+/// 幂等丢弃记空操作，世界不受影响；`seq=6` 正常生效；有/无重传两跑 `state_hash` 相等。
+#[test]
+fn test_resend_across_ticks_is_idempotent() {
+    // 跑 A：tick 0 提交 seq=5；tick 1 网络重传 seq=5（同 payload）+ 提交 seq=6
+    let mut a = engine();
+    a.submit(cmd(0, 5, (1, 0))).unwrap();
+    a.step();
+    assert_eq!(a.applied_log()[0].applied, vec![cmd(0, 5, (1, 0))], "seq=5 在 tick 0 生效");
+
+    let resend = cmd(0, 5, (1, 0)); // 同 seq 同 payload 的重传
+    assert_eq!(
+        a.submit(resend.clone()),
+        Err(SubmitError::DuplicateSeq),
+        "跨 tick 重发同 seq 必须幂等丢弃（水位只前进）"
+    );
+    a.submit(cmd(0, 6, (2, 0))).unwrap();
+    a.step();
+
+    let rec1 = &a.applied_log()[1];
+    assert_eq!(rec1.tick, 1);
+    assert_eq!(rec1.applied, vec![cmd(0, 6, (2, 0))], "seq=6 正常生效");
+    assert_eq!(
+        rec1.no_ops,
+        vec![NoOpRecord { player: 0, seq: 5, reason: DropReason::DuplicateSeq }],
+        "跨 tick 重发必须丢弃记空操作"
+    );
+
+    // 跑 B：同样输入但没有重传 → 生效集与世界完全一致（重传不改变模拟）
+    let mut b = engine();
+    b.submit(cmd(0, 5, (1, 0))).unwrap();
+    b.step();
+    b.submit(cmd(0, 6, (2, 0))).unwrap();
+    b.step();
+    assert!(b.applied_log()[1].no_ops.is_empty(), "无重传跑没有空操作");
+    assert_eq!(a.applied_log()[1].applied, b.applied_log()[1].applied, "生效集一致");
+    assert_eq!(a.state_hash(), b.state_hash(), "重传不得改变世界状态（两跑同哈希）");
 }
 
 /// Task 2 移交语义（决议 1）：step() 结束时执行算术的同一线程上，

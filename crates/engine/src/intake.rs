@@ -4,6 +4,10 @@
 //!
 //! - **指令顺序绝不依赖网络到达序**：队列键 `(tick_to_apply, player, seq)`，
 //!   `BTreeMap` 自然序即「`player_id` 升序 → 席位内 `seq` 升序」的应用顺序。
+//! - **`seq` 语义**：发送方**严格递增**的序列号；每席位引擎水位（[`SeqWatermark`]）
+//!   **只前进**，`seq ≤` 水位的重传**幂等丢弃**（[`DropReason::DuplicateSeq`]，
+//!   **跨 tick 同样生效**）。水位在应用阶段推进至本 tick 批次（生效 + 丢弃占位）
+//!   处理过的最大 `seq`——同 tick 批次内乱序到达不受水位影响。
 //! - **N = 1**：`submit` 只入队，[`crate::engine::Engine::step`] 开头把
 //!   `tick_to_apply == world.tick` 的批次按序生效。入队时 `tick_to_apply`
 //!   恒等于当前逻辑 tick（宽限内外都一样——宽限只决定收不收，不改变归属）。
@@ -12,7 +16,13 @@
 //!   `grace_ms` 内到达仍归入当前 tick；宽限外 [`DropReason::TooLate`] 记空操作，
 //!   **绝不顺延**到下 tick（顺延 = 回放错位）。
 //! - **丢弃一律记空操作**（[`NoOpRecord`]）：TooLate / OverCap / DuplicateSeq。
-//!   同 `(tick, player, seq)` 先到者保留；上限 `cmd_cap_per_tick` 条/tick/席位。
+//! - **生效上限 = `cmd_cap_per_tick` 条/tick/席位，唯一丢弃口径 = 规范序丢更大
+//!   `seq`**：[`drain`]（即 `step()` 应用阶段）按 `seq` 升序取最小 N 条生效，
+//!   更大 `seq` 记空操作（[`DropReason::OverCap`]）——丢弃集合由排序决定，
+//!   **与到达序无关**（不再「先到先生效」）。
+//! - **硬内存护栏 [`ADMIT_HARD_CAP`]（2048 条/tick/席位）**：`submit` 超界直接
+//!   `Err(OverCap)` 拒收（先到先拒）。**超过硬护栏属违约洪泛，以权威日志为准**
+//!   （确定性契约对违约输入豁免）。
 //! - 本文件不碰世界状态；应用语义在 [`crate::engine`] 的 tick 循环（Task 9-15 填充）。
 
 use std::collections::BTreeMap;
@@ -21,18 +31,29 @@ use protocol::{PlayerCommand, PlayerId};
 
 use crate::engine::EngineConfig;
 
+/// 硬内存护栏：每 tick 每席位 `submit` 最多收下的条数（防恶意洪泛）。
+/// 超界直接 [`DropReason::OverCap`] 拒收（先到先拒）。
+/// **超过硬护栏属违约洪泛，以权威日志为准**（确定性契约对违约输入豁免）。
+pub(crate) const ADMIT_HARD_CAP: usize = 2048;
+
 /// 待生效指令队列：键 `(tick_to_apply, player, seq)`。
 /// 迭代序即应用序（tick → `player_id` 升序 → `seq` 升序）。
 pub(crate) type PendingMap = BTreeMap<(u64, PlayerId, u64), PlayerCommand>;
+
+/// 每席位 `seq` 水位：已处理（生效或记空操作）的最大 `seq`。
+/// 发送方严格递增，水位只前进；`seq ≤` 水位的重传幂等丢弃（跨 tick 同样生效）。
+pub(crate) type SeqWatermark = BTreeMap<PlayerId, u64>;
 
 /// 提交失败。全部是「丢弃并记空操作」类：指令不入队、不影响世界。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitError {
     /// 引擎入队时刻已超「当前逻辑 tick 截止 + grace_ms」——记空操作，不顺延。
     TooLate,
-    /// 本 tick 该席位已满（`cmd_cap_per_tick`）——记空操作。
+    /// 硬内存护栏拒收（[`ADMIT_HARD_CAP`] 条/tick/席位，先到先拒）——
+    /// 违约洪泛豁免，以权威日志为准。
     OverCap,
-    /// 同一 tick 批次内 `(player, seq)` 重复——保留先到者，后到者记空操作。
+    /// 同 `(player, seq)` 重复，或 `seq ≤` 席位水位的跨 tick 重传——
+    /// 保留先生效者，后到者幂等丢弃记空操作。
     DuplicateSeq,
     /// 席位角色/归属不符（Task 6 Session 接管校验；本任务不触发）。
     WrongRole,
@@ -42,7 +63,9 @@ pub enum SubmitError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {
     TooLate,
+    /// 生效上限规范序丢弃（丢更大 `seq`）或硬护栏拒收——记空操作。
     OverCap,
+    /// 同 tick 重复或 ≤ 席位水位的跨 tick 重传——幂等丢弃记空操作。
     DuplicateSeq,
 }
 
@@ -74,30 +97,39 @@ pub(crate) fn tick_deadline_ms(cfg: &EngineConfig, tick: u64) -> u64 {
     tick.saturating_add(1).saturating_mul(tick_len_ms(cfg))
 }
 
-/// 入队判定（宽限 → 去重 → 上限），全序确定：判定顺序写死。
+/// 入队判定（水位去重 → 宽限 → 同 tick 去重 → 硬护栏），全序确定：判定顺序写死。
 /// 成功则写入 `pending`（键 `(tick, player, seq)`）；失败返回丢弃原因，
 /// 由 [`crate::engine::Engine::submit`] 记空操作。
 pub(crate) fn admit(
     pending: &mut PendingMap,
+    watermark: &SeqWatermark,
     cfg: &EngineConfig,
     now_ms: u64,
     tick: u64,
     cmd: PlayerCommand,
 ) -> Result<(), DropReason> {
-    // ① 宽限：引擎入队时刻 vs 当前逻辑 tick 截止。宽限内（含恰在宽限末端，≤ 口径）
+    // ① 水位去重：`seq ≤` 席位水位 = 重传（**跨 tick 同样生效**），幂等丢弃。
+    //    水位只在应用阶段推进（见 [`drain`]），故本 tick 批次内乱序到达不受影响。
+    if let Some(&seen) = watermark.get(&cmd.player) {
+        if cmd.seq <= seen {
+            return Err(DropReason::DuplicateSeq);
+        }
+    }
+    // ② 宽限：引擎入队时刻 vs 当前逻辑 tick 截止。宽限内（含恰在宽限末端，≤ 口径）
     //    归入当前 tick；宽限外记空操作，绝不顺延。
     if now_ms > tick_deadline_ms(cfg, tick).saturating_add(cfg.grace_ms) {
         return Err(DropReason::TooLate);
     }
-    // ② 去重：同 tick 批次内 (player, seq) 保留先到者（后到者记空操作）。
+    // ③ 同 tick 去重：批次内 (player, seq) 保留先到者（后到者记空操作）。
     let key = (tick, cmd.player, cmd.seq);
     if pending.contains_key(&key) {
         return Err(DropReason::DuplicateSeq);
     }
-    // ③ 上限：每 tick 每席位 `cmd_cap_per_tick` 条（到达序超限者丢弃——
-    //    规约「第 257 条 → Err(OverCap)」）。
+    // ④ 硬内存护栏：每 tick 每席位 [`ADMIT_HARD_CAP`] 条，先到先拒。
+    //    超界属违约洪泛，以权威日志为准；生效上限（`cmd_cap_per_tick`）的
+    //    规范序裁决在 [`drain`]，不在此处。
     let count = pending.range((tick, cmd.player, 0)..=(tick, cmd.player, u64::MAX)).count();
-    if count >= cfg.cmd_cap_per_tick as usize {
+    if count >= ADMIT_HARD_CAP {
         return Err(DropReason::OverCap);
     }
     pending.insert(key, cmd);
@@ -106,11 +138,17 @@ pub(crate) fn admit(
 
 /// 出队本 tick 生效的批次：按 `(player, seq)` 升序（`BTreeMap` 自然序）。
 ///
-/// 防御性上限：每席位最多 `cap` 条，超出（同席位更大 `seq`）丢弃记空操作。
-/// 正常提交路径已在 [`admit`] 拦截，此处是不变量护栏——批量注入/回放路径
-/// 复用本函数时同样安全，且丢弃集合由排序决定（与到达序无关）。
+/// **生效上限与丢弃口径（与 `step()` 同一条规则）**：每席位按规范序（`seq`
+/// 升序）取最小 `cap` 条生效，更大 `seq` 丢弃记空操作（[`DropReason::OverCap`]）
+/// ——丢弃集合由排序决定，与到达序无关。`submit`/[`admit`] 只拦硬护栏
+/// （[`ADMIT_HARD_CAP`]），`cap = cmd_cap_per_tick` 的裁决只发生在这里，
+/// 批量注入/回放路径复用本函数时同一口径，无第二条丢弃规则。
+///
+/// 同时推进 [`SeqWatermark`]（只前进）：本 tick 批次（生效 + 丢弃）处理过的
+/// 最大 `seq`——之后 `seq ≤` 水位的重传幂等丢弃（跨 tick）。
 pub(crate) fn drain(
     pending: &mut PendingMap,
+    watermark: &mut SeqWatermark,
     tick: u64,
     cap: u32,
 ) -> (Vec<PlayerCommand>, Vec<NoOpRecord>) {
@@ -121,6 +159,11 @@ pub(crate) fn drain(
     let mut per_player: BTreeMap<PlayerId, u32> = BTreeMap::new();
     for key in keys {
         let cmd = pending.remove(&key).expect("键来自 range，必存在");
+        // 水位只前进：批次内全部条目（生效或丢弃）都算已处理，重传一律幂等丢弃。
+        let w = watermark.entry(cmd.player).or_insert(cmd.seq);
+        if cmd.seq > *w {
+            *w = cmd.seq;
+        }
         let count = per_player.entry(cmd.player).or_insert(0);
         if *count >= cap {
             no_ops.push(NoOpRecord { player: cmd.player, seq: cmd.seq, reason: DropReason::OverCap });
