@@ -69,9 +69,17 @@ name = "integration_endgame_cases"
 path = "tests/integration/endgame_cases.rs"
 
 [[test]]
+name = "integration_battle_cases"
+path = "tests/integration/battle_cases.rs"
+
+[[test]]
 name = "regression_m0_smoke"
 path = "tests/regression/m0_smoke.rs"
 
 [[test]]
 name = "regression_m1_economic"
 path = "tests/regression/m1_economic.rs"
+
+[[test]]
+name = "regression_m2_combat_endgame"
+path = "tests/regression/m2_combat_endgame.rs"
