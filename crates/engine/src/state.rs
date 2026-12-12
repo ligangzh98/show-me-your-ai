@@ -67,6 +67,44 @@ pub struct MoveIntegrator {
     pub remainder: Fixed,
 }
 
+/// 矿车工作阶段（[`MinerState::phase`]；Task 10）。
+///
+/// 第一版**不做真移动**（Task 14 接管真实移动与积分器）：往返用「阶段计时」
+/// 表达（`ticks_left` = 占位行程剩余 tick，速度 1 tick/格直线格距），实体位置
+/// 不位移。测度断言状态转移与经济结果，**不断言位移路径**。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MinerPhase {
+    /// 空闲（无矿可采 / 无精炼可卸 / 被接管后复位）：每 tick 重新评估恢复条件。
+    Idle,
+    /// 前往目标矿格（`ticks_left` 减到 0 后转 [`Self::Mining`]）。
+    TravelingToOre { ticks_left: u32 },
+    /// 矿格采集中（逐 tick 采入 [`MinerState::load`]）。
+    Mining,
+    /// 满载返精炼（`ticks_left` 减到 0 卸货 `funds += load` 并回矿）。
+    TravelingToRefinery { ticks_left: u32 },
+}
+
+/// 矿车自动采集状态（`MineOre` 能力，Task 10；挂 [`Entity::miner`]）。
+///
+/// **不变量**：`Some(_)` ⟺ 实体 `kind` 条目的 [`crate::ruleset::ItemDef::mine_ore`]
+/// 有值（与 [`DeployState`] 的 `Some(_)` ⟺ 建造手段类同构）。由
+/// [`crate::economy::mining::initial_miner_state`] 在实体创建时建立，
+/// 由 [`crate::economy::mining`] 状态机与干预边界保持。
+///
+/// **全部字段都是权威状态、入状态哈希**（override 标志/载量/目标矿格/工作阶段）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MinerState {
+    /// 干预边界（方案 A，`miner_override` 标志）：true = 显式 `Move`/`Stop`
+    /// **暂时接管**中，[`crate::economy::mining::tick_miners`] 自动行为完全冻结。
+    pub override_active: bool,
+    /// 当前载量（矿量单位；卸货按 1 矿量 = 1 资金入账，`MONEY_SCALE` = 1 口径）。
+    pub load: u32,
+    /// 目标矿格（与 [`MapState::ore_amounts`] 同键；`None` = 无目标）。
+    pub target_ore: Option<(i32, i32)>,
+    /// 工作阶段。
+    pub phase: MinerPhase,
+}
+
 /// 世界实体。字段随任务增长；每加字段必须同步哈希覆盖测试。
 #[derive(Clone, PartialEq, Debug)]
 pub struct Entity {
@@ -81,6 +119,8 @@ pub struct Entity {
     pub order: Option<CommandKind>,
     /// 部署链生命周期状态（见 [`DeployState`]；`None` = 非部署链「其它」类）。
     pub deploy: Option<DeployState>,
+    /// 矿车自动采集状态（见 [`MinerState`]；`None` = 非矿车「其它」类）。
+    pub miner: Option<MinerState>,
 }
 
 /// 玩家权威状态（本任务最小字段，后续任务扩充）。
@@ -95,6 +135,13 @@ pub struct PlayerState {
 pub struct MapState {
     /// 格子数据（每格一字节；取值含义由后续任务定义）。
     pub cells: Vec<u8>,
+    /// 矿脉储量（**权威可变状态**，入哈希；稀疏：只存 > 0 的矿格）。
+    ///
+    /// 初值取静态 [`crate::map::MapData::ore`]（[`crate::map::MapData::initial_state`]，
+    /// 0 = 无矿不入表）；采集逐 tick 递减、**采空即移除键**（「0 = 无矿」语义）、
+    /// **不再生**（设计：矿脉储量数据驱动、默认不再生）。
+    /// 键序 = `(x, y)` 字典序（`BTreeMap` 自然序，编码序稳定）。
+    pub ore_amounts: BTreeMap<(i32, i32), u32>,
 }
 
 /// 权威世界状态：状态哈希与回放确定性的比对对象。

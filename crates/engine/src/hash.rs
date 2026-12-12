@@ -3,7 +3,8 @@
 //! # 语义契约（编码变更 = 回放/校验破坏性变更）
 //!
 //! - 覆盖 [`WorldState`] 的**全部**权威字段：tick、RNG 状态、玩家、实体（含
-//!   移动积分器余数、**部署状态** [`DeployState`]）、地图。**不含日志游标**——
+//!   移动积分器余数、**部署状态** [`DeployState`]、**矿车态** [`MinerState`]）、
+//!   地图（含**矿脉储量** [`MapState::ore_amounts`]）。**不含日志游标**——
 //!   `hash_state` 只接受 `&WorldState`，而 [`WorldState`] 结构上没有该字段。
 //! - 规范化编码（手写定长大端）：**同状态必同字节、跨运行/跨平台必同字节**。
 //!   键序稳定：玩家与实体按 `BTreeMap` 自然键序（`PlayerId`/`EntityId` 升序）写出。
@@ -15,10 +16,11 @@
 
 use protocol::{CommandKind, Fixed, GridPos};
 
-use crate::state::{DeployState, Entity, MapState, MoveIntegrator, PlayerState, WorldState};
+use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, WorldState};
 
-/// 域分隔前缀：标识编码结构与版本（`DeployState` 增 `from_item` 载荷 → v2）。
-const DOMAIN: &[u8] = b"ra2-world-state-v2";
+/// 域分隔前缀：标识编码结构与版本（`DeployState` 增 `from_item` 载荷 → v2；
+/// 增 `Entity.miner` 矿车态与 `MapState.ore_amounts` 矿脉储量 → v3）。
+const DOMAIN: &[u8] = b"ra2-world-state-v3";
 
 /// 权威状态哈希（blake3，32 字节）。
 pub fn hash_state(state: &WorldState) -> [u8; 32] {
@@ -129,6 +131,37 @@ fn put_deploy_state(out: &mut Vec<u8>, d: &Option<DeployState>) {
     }
 }
 
+fn put_miner(out: &mut Vec<u8>, m: &Option<MinerState>) {
+    match m {
+        None => put_u8(out, 0),
+        Some(s) => {
+            put_u8(out, 1);
+            put_u8(out, u8::from(s.override_active));
+            put_u32(out, s.load);
+            match s.target_ore {
+                None => put_u8(out, 0),
+                Some((x, y)) => {
+                    put_u8(out, 1);
+                    put_i32(out, x);
+                    put_i32(out, y);
+                }
+            }
+            match s.phase {
+                MinerPhase::Idle => put_u8(out, 0),
+                MinerPhase::TravelingToOre { ticks_left } => {
+                    put_u8(out, 1);
+                    put_u32(out, ticks_left);
+                }
+                MinerPhase::Mining => put_u8(out, 2),
+                MinerPhase::TravelingToRefinery { ticks_left } => {
+                    put_u8(out, 3);
+                    put_u32(out, ticks_left);
+                }
+            }
+        }
+    }
+}
+
 fn put_player(out: &mut Vec<u8>, p: &PlayerState) {
     put_i64(out, p.funds);
 }
@@ -148,11 +181,19 @@ fn put_entity(out: &mut Vec<u8>, e: &Entity) {
     put_move_int(out, &e.move_int);
     put_opt_command(out, &e.order);
     put_deploy_state(out, &e.deploy);
+    put_miner(out, &e.miner);
 }
 
 fn put_map(out: &mut Vec<u8>, m: &MapState) {
     put_u64(out, m.cells.len() as u64);
     out.extend_from_slice(&m.cells);
+    // BTreeMap 迭代即自然键序（(x, y) 字典序）
+    put_u64(out, m.ore_amounts.len() as u64);
+    for (&(x, y), &amount) in &m.ore_amounts {
+        put_i32(out, x);
+        put_i32(out, y);
+        put_u32(out, amount);
+    }
 }
 
 fn put_world(out: &mut Vec<u8>, w: &WorldState) {

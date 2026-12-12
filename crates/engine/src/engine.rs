@@ -11,8 +11,9 @@
 //!   ——超过硬护栏属违约洪泛，以权威日志为准。
 //! - **`seq` 水位**：发送方严格递增；引擎水位只前进，`seq ≤` 水位的跨 tick 重传
 //!   幂等丢弃（`DuplicateSeq`）。
-//! - `step()` 顺序写死：① 应用排队指令 → ② 电力结算 → ③ 模拟步进（推进 tick
-//!   计数与 RNG）→ ④ 终局评估（唯一评估点：tick 末稳定状态）。
+//! - `step()` 顺序写死：① 应用排队指令 → ② 电力结算 → ③ 模拟步进（矿车自动采集
+//!   [`crate::economy::mining::tick_miners`] + 推进 tick 计数与 RNG）→ ④ 终局评估
+//!   （唯一评估点：tick 末稳定状态）。
 //! - **每 tick 归档一条 [`TickRecord`]**（按生效 tick）：实际应用的指令序列 +
 //!   空操作占位。Task 5 指令日志直接复用，回放只看日志。
 //! - **逻辑时钟**由宿主注入（[`Engine::inject_now]`），引擎自身绝不读墙钟——
@@ -197,8 +198,11 @@ impl Engine {
         //    结算一次；建造中实体不计供需、建成下 tick 供电）。
         settle_power(&mut self.world);
 
-        // ③ 模拟步进（Task 9-15 填充移动/采矿/生产/战斗；本任务只推进
-        //    tick 计数与 RNG 一次——每 tick 都动 RNG，空指令局哈希也逐 tick 前进）。
+        // ③ 模拟步进（Task 14/12/15 填充移动/生产/战斗；本任务接矿车自动采集）：
+        //    tick_miners 驱动 MineOre 自动闭环（模拟步进阶段，与 ① 指令应用阶段分开；
+        //    干预边界入口 apply_miner_order 属 ① 指令应用，见下 apply_command）；
+        //    然后推进 tick 计数与 RNG 一次——每 tick 都动 RNG，空指令局哈希也逐 tick 前进。
+        crate::economy::mining::tick_miners(&mut self.world, &self.rules);
         let _ = self.world.rng.next();
         self.world.tick += 1;
 
@@ -246,7 +250,10 @@ impl Engine {
 fn apply_command(_world: &mut WorldState, _cmd: &PlayerCommand) {
     // TODO(Task 9 起)：部署/取消部署语义已建于 `crate::deploy`（状态机 + 转移表）；
     // 派发接线待 `MapData` 入引擎后随缝合任务补齐（部署地形校验需要它）。
-    // TODO(Task 10-15)：移动/采矿/生产/攻击按 CommandKind 分派；应用只发生在 tick 边界。
+    // TODO(Task 10 起)：矿车干预边界已建于 `crate::economy::mining::apply_miner_order`
+    // （Move/Stop 接管、Mine 恢复）；派发接线待指令的实体寻址方案定案后随缝合任务补齐
+    // （`PlayerCommand` 无实体选择字段，与部署派发同一遗留口）。
+    // TODO(Task 14-15)：移动/生产/攻击按 CommandKind 分派；应用只发生在 tick 边界。
 }
 
 /// 电力结算（Task 11 实现：`settle_power(world, rules) -> PowerState`）。

@@ -3,9 +3,11 @@
 //! 本 crate 建立权威世界状态（[`state`]）、确定性 RNG（[`rng`]）、状态哈希（[`hash`]）、
 //! tick 循环 + 指令入队（[`engine`]、[`intake`]）、指令日志/回放（[`log`]）、
 //! 会话边界（[`session`]：角色权限、角色宽限、观察背压）与无头宿主装配（[`host`]）；
-//! 地图数据表/放置校验（[`map`]）与规则数据表/`ruleset_hash`（[`ruleset`]）。
+//! 地图数据表/放置校验（[`map`]）、规则数据表/`ruleset_hash`（[`ruleset`]）与
+//! 经济系统（[`economy`]：矿车自动采集等）。
 
 pub mod deploy;
+pub mod economy;
 pub mod engine;
 pub mod hash;
 pub mod host;
@@ -21,6 +23,7 @@ pub use deploy::{
     advance_construction, apply_cancel_deploy, apply_damage, apply_deploy, complete_construction,
     initial_deploy_state, CmdError,
 };
+pub use economy::mining::{apply_miner_order, initial_miner_state, tick_miners};
 pub use engine::{Engine, EngineConfig, InitError, TickRecord};
 pub use hash::hash_state;
 pub use host::{
@@ -32,6 +35,8 @@ pub use log::{replay, CommandLog, LogError, LogMeta};
 pub use map::{can_place, validate_map, InitialEntity, MapData, MapError, PlaceError};
 pub use protocol::*;
 pub use rng::RngState;
-pub use ruleset::{BuildMethod, Footprint, ItemDef, Ruleset, RulesetError, WeaponDef};
+pub use ruleset::{BuildMethod, Footprint, ItemDef, MineOreDef, Ruleset, RulesetError, WeaponDef};
 pub use session::{ObsQueue, Session, BOT_PLAYER_GRACE_MS, HUMAN_PLAYER_GRACE_MS, OBS_QUEUE_CAP};
-pub use state::{DeployState, Entity, MapState, MoveIntegrator, PlayerState, WorldState};
+pub use state::{
+    DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, WorldState,
+};

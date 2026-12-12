@@ -40,8 +40,9 @@ fn unit(id: u64, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity {
         hp: 25_600,
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
-        // 放置校验与部署态无关；该 helper 构造的皆为「其它」类实体。
+        // 放置校验与部署态/矿车态无关；该 helper 构造的皆为「其它」类实体。
         deploy: None,
+        miner: None,
     }
 }
 
@@ -55,7 +56,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
         rng: RngState(0),
         players: BTreeMap::new(),
         entities: ents,
-        map: MapState { cells: Vec::new() },
+        map: MapState { cells: Vec::new(), ore_amounts: BTreeMap::new() },
     }
 }
 

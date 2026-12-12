@@ -78,7 +78,10 @@ fn test_div_by_zero_flags_not_panics() {
 
 use std::collections::BTreeMap;
 
-use engine::{hash_state, DeployState, Entity, MapState, MoveIntegrator, PlayerState, RngState, WorldState};
+use engine::{
+    hash_state, DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState,
+    RngState, WorldState,
+};
 use protocol::{CommandKind, GridPos};
 
 /// 基准世界：两个玩家、两个实体（**故意乱序插入**）、一张小图。
@@ -94,6 +97,13 @@ fn entity_alpha() -> Entity {
         move_int: MoveIntegrator { path_param: 11, remainder: Fixed(-7) },
         order: Some(CommandKind::Move { to: GridPos { x: 2, y: 3 } }),
         deploy: Some(DeployState::BuildingComplete { from_item: 2 }),
+        // 矿车态代表值（Task 10）：override/载量/目标格/阶段全字段占位。
+        miner: Some(MinerState {
+            override_active: true,
+            load: 3,
+            target_ore: Some((2, 3)),
+            phase: MinerPhase::TravelingToOre { ticks_left: 4 },
+        }),
     }
 }
 
@@ -108,6 +118,7 @@ fn entity_beta() -> Entity {
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
         deploy: Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1 }),
+        miner: None,
     }
 }
 
@@ -124,7 +135,11 @@ fn baseline() -> WorldState {
         rng: RngState(0xDEAD_BEEF_CAFE_F00D),
         players,
         entities,
-        map: MapState { cells: vec![0, 1, 2, 255, 7] },
+        map: MapState {
+            cells: vec![0, 1, 2, 255, 7],
+            // 矿脉储量代表值：负坐标覆盖符号位。
+            ore_amounts: BTreeMap::from([((-3, 7), 12_345u32), ((4, 5), 1)]),
+        },
     }
 }
 
@@ -148,7 +163,10 @@ fn test_hash_changes_on_any_authoritative_field() {
         rng: RngState(0xDEAD_BEEF_CAFE_F00D),
         players,
         entities,
-        map: MapState { cells: vec![0, 1, 2, 255, 7] },
+        map: MapState {
+            cells: vec![0, 1, 2, 255, 7],
+            ore_amounts: BTreeMap::from([((-3, 7), 12_345u32), ((4, 5), 1)]),
+        },
     };
     assert_eq!(h0, hash_state(&ordered), "插入顺序不同必须同哈希");
 
@@ -206,12 +224,21 @@ fn test_hash_changes_on_any_authoritative_field() {
     assert_ne!(hash_state(&w), h0, "entity.deploy 必须进哈希");
 
     let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().miner =
+        Some(MinerState { override_active: false, load: 1, target_ore: None, phase: MinerPhase::Mining });
+    assert_ne!(hash_state(&w), h0, "entity.miner 必须进哈希");
+
+    let mut w = base.clone();
     w.entities.remove(&7);
     assert_ne!(hash_state(&w), h0, "实体集合（键/基数）必须进哈希");
 
     let mut w = base.clone();
     w.map.cells[0] ^= 1;
     assert_ne!(hash_state(&w), h0, "map.cells 必须进哈希");
+
+    let mut w = base.clone();
+    w.map.ore_amounts.insert((0, 0), 9);
+    assert_ne!(hash_state(&w), h0, "map.ore_amounts 必须进哈希");
 
     // ---- CommandKind 全变体（含 Mine 的 None/Some）两两不同哈希：枚举标签与载荷都进哈希 ----
     let kinds = [
@@ -314,6 +341,82 @@ fn test_integrator_remainder_in_state_hash() {
     assert_ne!(hash_state(&w), h0, "remainder 符号位必须进哈希");
 }
 
+/// 规约 M0-UNIT 3（Task 10 扩展）：`Entity.miner`（override 标志/载量/目标矿格/工作阶段）
+/// 与 `MapState.ore_amounts`（矿脉储量）都是权威字段，必须进哈希——逐字段扰动必变，
+/// 且 MinerState 全取值两两不同哈希（标签、载荷、None/Some 区分都进编码）。
+#[test]
+fn test_miner_state_and_ore_reserves_in_state_hash() {
+    let base = baseline(); // 实体 7 带代表值 MinerState
+    let h0 = hash_state(&base);
+
+    // ---- Entity.miner 逐字段扰动 ----
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().miner.as_mut().unwrap().override_active = false;
+    assert_ne!(hash_state(&w), h0, "miner.override_active 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().miner.as_mut().unwrap().load = 4;
+    assert_ne!(hash_state(&w), h0, "miner.load 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().miner.as_mut().unwrap().target_ore = Some((2, 4));
+    assert_ne!(hash_state(&w), h0, "miner.target_ore 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().miner.as_mut().unwrap().phase = MinerPhase::Mining;
+    assert_ne!(hash_state(&w), h0, "miner.phase 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().miner = None;
+    assert_ne!(hash_state(&w), h0, "miner None/Some 区分必须进哈希");
+
+    // ---- MinerState 全取值两两不同哈希（编码单射：override/load/目标格 ±1/四阶段）----
+    let variants = [
+        None,
+        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: true, load: 0, target_ore: None, phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 1, target_ore: None, phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 0, target_ore: Some((2, 3)), phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 0, target_ore: Some((2, 4)), phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 0, target_ore: Some((3, 3)), phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::TravelingToOre { ticks_left: 0 } }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::TravelingToOre { ticks_left: 4 } }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::Mining }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::TravelingToRefinery { ticks_left: 0 } }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::TravelingToRefinery { ticks_left: 4 } }),
+    ];
+    for (i, a) in variants.iter().enumerate() {
+        for b in &variants[i + 1..] {
+            let mut wa = base.clone();
+            wa.entities.get_mut(&7).unwrap().miner = *a;
+            let mut wb = base.clone();
+            wb.entities.get_mut(&7).unwrap().miner = *b;
+            assert_ne!(
+                hash_state(&wa),
+                hash_state(&wb),
+                "MinerState 取值必须两两不同哈希: {a:?} vs {b:?}"
+            );
+        }
+    }
+
+    // ---- MapState.ore_amounts：键/值/基数/坐标符号都进哈希 ----
+    let mut w = base.clone();
+    *w.map.ore_amounts.get_mut(&(4, 5)).unwrap() += 1;
+    assert_ne!(hash_state(&w), h0, "ore_amounts 值必须进哈希");
+
+    let mut w = base.clone();
+    w.map.ore_amounts.insert((-9, -9), 7);
+    assert_ne!(hash_state(&w), h0, "ore_amounts 键（键集）必须进哈希");
+
+    let mut w = base.clone();
+    w.map.ore_amounts.remove(&(-3, 7));
+    assert_ne!(hash_state(&w), h0, "ore_amounts 采空移除（基数）必须进哈希");
+
+    let mut w = base.clone();
+    w.map.ore_amounts.insert((3, 7), 12_345);
+    assert_ne!(hash_state(&w), h0, "ore_amounts 坐标符号位必须进哈希");
+}
+
 /// 规约 M0-UNIT 4：日志游标不是世界状态，绝不进哈希。
 /// 结构证明（编译期）：
 /// 1. `hash_state` 只接受 `&WorldState` 一个参数——签名若带游标参数，本测试无法编译；
@@ -330,7 +433,7 @@ fn test_log_cursor_not_in_world_hash() {
     let RngState(_rng_state) = rng;
     let _ = (tick, players, map);
     let e = entities.get(&3).unwrap();
-    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _, deploy: _ } = e;
+    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _, deploy: _, miner: _ } = e;
     let MoveIntegrator { path_param: _, remainder: _ } = move_int;
 
     // 运行期：哈希只依赖世界状态本身
@@ -371,7 +474,7 @@ fn test_forbid_float_in_authoritative_state() {
         assert_no_float(funds);
     }
     for e in entities.values() {
-        let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _, deploy } = e;
+        let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _, deploy, miner } = e;
         assert_no_float(id);
         assert_no_float(owner);
         assert_no_float(kind);
@@ -389,10 +492,33 @@ fn test_forbid_float_in_authoritative_state() {
             }
             Some(DeployState::BuildingComplete { from_item }) => assert_no_float(from_item),
         }
+        match miner {
+            None => {}
+            Some(MinerState { override_active: _, load, target_ore, phase }) => {
+                assert_no_float(load);
+                match target_ore {
+                    None => {}
+                    Some((x, y)) => {
+                        assert_no_float(x);
+                        assert_no_float(y);
+                    }
+                }
+                match phase {
+                    MinerPhase::Idle | MinerPhase::Mining => {}
+                    MinerPhase::TravelingToOre { ticks_left }
+                    | MinerPhase::TravelingToRefinery { ticks_left } => assert_no_float(ticks_left),
+                }
+            }
+        }
     }
-    let MapState { cells } = map;
+    let MapState { cells, ore_amounts } = map;
     for c in &cells {
         assert_no_float(c);
+    }
+    for (&(x, y), &amount) in &ore_amounts {
+        assert_no_float(&x);
+        assert_no_float(&y);
+        assert_no_float(&amount);
     }
 
     // (2) 源码扫描：注释里允许出现字样；代码里出现浮点类型名即红
@@ -401,6 +527,7 @@ fn test_forbid_float_in_authoritative_state() {
         include_str!("../../src/hash.rs"),
         include_str!("../../src/rng.rs"),
         include_str!("../../src/deploy.rs"),
+        include_str!("../../src/economy/mining.rs"),
         include_str!("../../../protocol/src/types.rs"),
         include_str!("../../../protocol/src/fixed.rs"),
     ] {

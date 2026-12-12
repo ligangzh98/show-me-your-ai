@@ -45,6 +45,15 @@ pub enum BuildMethod {
     Conyard,
 }
 
+/// 采矿能力条目（`MineOre`，Task 10）：容量 + 每 tick 采集量，全整数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MineOreDef {
+    /// 载量上限（矿量单位；满载返精炼，卸货按 1 矿量 = 1 资金入账）。
+    pub capacity: u32,
+    /// 每 tick 采集量（矿量单位）。
+    pub amount_per_tick: u32,
+}
+
 /// 单条目定义（第一版字段集；新增字段必须同步 [`Ruleset::hash`] 编码）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemDef {
@@ -64,6 +73,10 @@ pub struct ItemDef {
     pub is_conyard: bool,
     /// 武器（无则 None）。
     pub weapon: Option<WeaponDef>,
+    /// 精炼/回收建筑：矿车卸货点（`MineOre` 自动循环的返程目标）。
+    pub is_refinery: bool,
+    /// 采矿能力（`MineOre`，无则 None）：驱动矿车自动采集（[`crate::economy::mining`]）。
+    pub mine_ore: Option<MineOreDef>,
 }
 
 impl ItemDef {
@@ -160,6 +173,10 @@ struct ItemFile {
     is_conyard: bool,
     #[serde(default)]
     weapon: Option<WeaponFile>,
+    #[serde(default)]
+    is_refinery: bool,
+    #[serde(default)]
+    mine_ore: Option<MineOreFile>,
 }
 
 #[derive(serde::Deserialize)]
@@ -168,6 +185,13 @@ struct WeaponFile {
     damage: i64,
     range: i64,
     cooldown_ticks: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MineOreFile {
+    capacity: u32,
+    amount_per_tick: u32,
 }
 
 impl Ruleset {
@@ -190,6 +214,14 @@ impl Ruleset {
             if it.cost < 0 {
                 return Err(RulesetError::InvalidDef { item, reason: "cost 不得为负" });
             }
+            if let Some(m) = &it.mine_ore {
+                if m.capacity == 0 {
+                    return Err(RulesetError::InvalidDef { item, reason: "mine_ore.capacity 必须 > 0" });
+                }
+                if m.amount_per_tick == 0 {
+                    return Err(RulesetError::InvalidDef { item, reason: "mine_ore.amount_per_tick 必须 > 0" });
+                }
+            }
             rules.items.insert(
                 item,
                 ItemDef {
@@ -204,6 +236,11 @@ impl Ruleset {
                         damage: w.damage,
                         range: w.range,
                         cooldown_ticks: w.cooldown_ticks,
+                    }),
+                    is_refinery: it.is_refinery,
+                    mine_ore: it.mine_ore.map(|m| MineOreDef {
+                        capacity: m.capacity,
+                        amount_per_tick: m.amount_per_tick,
                     }),
                 },
             );
@@ -242,13 +279,23 @@ impl Ruleset {
                     put_u64(&mut out, w.cooldown_ticks);
                 }
             }
+            put_bool(&mut out, def.is_refinery);
+            match &def.mine_ore {
+                None => put_bool(&mut out, false),
+                Some(m) => {
+                    put_bool(&mut out, true);
+                    put_u32(&mut out, m.capacity);
+                    put_u32(&mut out, m.amount_per_tick);
+                }
+            }
         }
         blake3::hash(&out).to_hex().to_string()
     }
 }
 
-/// 域分隔前缀：标识 `ruleset_hash` 编码结构与版本。
-const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v1";
+/// 域分隔前缀：标识 `ruleset_hash` 编码结构与版本（条目增 `is_refinery`/`mine_ore`
+/// 载荷 → v2）。
+const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v2";
 
 // ---- 规范化编码：定长大端（与 `hash.rs` 同纪律）----
 

@@ -24,7 +24,12 @@ fn cmd(player: u8, seq: u64, to: (i32, i32)) -> PlayerCommand {
 }
 
 fn engine_with(cfg: EngineConfig) -> Engine {
-    Engine::new(cfg, 0xDEAD_BEEF_CAFE_F00D, MapState { cells: vec![0; 16] }, Ruleset::default())
+    Engine::new(
+        cfg,
+        0xDEAD_BEEF_CAFE_F00D,
+        MapState { cells: vec![0; 16], ore_amounts: std::collections::BTreeMap::new() },
+        Ruleset::default(),
+    )
         .expect("构造引擎不应失败")
 }
 

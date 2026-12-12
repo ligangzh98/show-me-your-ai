@@ -5,6 +5,8 @@
 # - can_deploy + produces_conyard = 「CanDeploy → 建造厂」类（MCV 类，部署得建造厂）；
 #   is_conyard = 建造厂本体。两者构成「建造手段」枚举锚点（engine::ruleset::BuildMethod），
 #   地图初始实体校验与击溃判定（Task 16）同源复用。
+# - is_refinery = 精炼/回收建筑（矿车卸货点）；mine_ore = 采矿能力（capacity 载量上限、
+#   amount_per_tick 每 tick 采集量），驱动矿车自动采集闭环（engine::economy::mining）。
 # - name 仅供人读并参与字段校验（加载器拒绝未知字段/缺字段，防拼写静默失效），
 #   不进 ruleset_hash；其余字段全部计入 ruleset_hash（含换算常量，见 engine::ruleset）。
 
@@ -51,6 +53,7 @@ power = -50
 can_deploy = false
 produces_conyard = false
 is_conyard = false
+is_refinery = true
 
 [[items]]
 id = 5
@@ -62,6 +65,7 @@ power = 0
 can_deploy = false
 produces_conyard = false
 is_conyard = false
+mine_ore = { capacity = 500, amount_per_tick = 25 }
 
 [[items]]
 id = 6

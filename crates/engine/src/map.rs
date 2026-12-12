@@ -26,7 +26,7 @@ use std::fmt;
 use protocol::{GridPos, ItemId, PlayerId, COORD_SCALE};
 
 use crate::ruleset::{Footprint, Ruleset};
-use crate::state::WorldState;
+use crate::state::{MapState, WorldState};
 
 /// 静态地图定义（64×64 为第一版对局图；结构本身不限尺寸）。
 #[derive(Clone, Debug, PartialEq)]
@@ -269,6 +269,21 @@ struct MapFile {
 }
 
 impl MapData {
+    /// 静态地图 → 权威初值（[`MapState`]）：矿脉储量取 `ore` 层逐格初值
+    /// （0 = 无矿不入表；`ore_amounts` 语义见 [`crate::state::MapState`]）。
+    /// `cells` 层取值含义由后续任务定义，此处留空。
+    pub fn initial_state(&self) -> MapState {
+        let mut ore_amounts = BTreeMap::new();
+        for (idx, &amount) in self.ore.iter().enumerate() {
+            if amount > 0 {
+                let x = (idx % self.w as usize) as i32;
+                let y = (idx / self.w as usize) as i32;
+                ore_amounts.insert((x, y), amount);
+            }
+        }
+        MapState { cells: Vec::new(), ore_amounts }
+    }
+
     /// 从 TOML 文本加载地图定义（**不含规则校验**——加载后必须走
     /// [`validate_map`] 才能开局）。层为行主序嵌套数组（h 行 × w 列）。
     pub fn from_toml(text: &str) -> Result<MapData, MapError> {

@@ -38,7 +38,7 @@ pub const M0_MAP_HASH: &str = "map-empty";
 
 /// M0 空地图（决议 1：`--map` Task 13 再加，M0 跑空地图）。
 pub fn m0_map() -> MapState {
-    MapState { cells: Vec::new() }
+    MapState { cells: Vec::new(), ore_amounts: std::collections::BTreeMap::new() }
 }
 
 /// M0 空规则集（决议 1：M0 跑空规则）。

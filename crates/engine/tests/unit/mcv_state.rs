@@ -61,6 +61,8 @@ fn ent(
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
         deploy,
+        // 放置/部署校验与矿车态无关；该 helper 构造的皆为「其它」类实体。
+        miner: None,
     }
 }
 
@@ -79,7 +81,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
         rng: RngState(0),
         players: BTreeMap::new(),
         entities: ents,
-        map: MapState { cells: Vec::new() },
+        map: MapState { cells: Vec::new(), ore_amounts: BTreeMap::new() },
     }
 }
 

@@ -31,7 +31,7 @@ fn meta() -> LogMeta {
 }
 
 fn map() -> MapState {
-    MapState { cells: vec![0; 16] }
+    MapState { cells: vec![0; 16], ore_amounts: std::collections::BTreeMap::new() }
 }
 
 fn log_path(name: &str) -> PathBuf {
