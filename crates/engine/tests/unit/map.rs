@@ -92,11 +92,15 @@ fn test_building_placement_multi_cell_collision() {
 }
 
 // ===========================================================================
-// M1-UNIT map 2/2：初始实体校验——禁止第二个 CanDeploy→建造厂 类单位
+// M1-UNIT map 2/2：初始实体校验——每席位建造手段类 ≤ 1（禁第二基地）
 // ===========================================================================
+//
+// 策略：初始允许「1 MCV」或「1 建造厂」开局二选一，但每席位建造手段类
+// （`build_method().is_some()`，DeployableFactory 与 Conyard 同计）合计 ≤ 1。
+// 第一版数据（data/maps/duel_64.toml）用 MCV 开局。
 
-/// 同席位第二个 MCV（`CanDeploy → 建造厂` 类）→ [`MapError::ExtraDeployableFactory`]，
-/// 地图加载必须拒绝开局；每席位各 1 个合法。
+/// 同席位第二个建造手段类初始实体 → [`MapError::ExtraDeployableFactory`]，
+/// 地图加载必须拒绝开局；每席位各 1 个（任一变体）合法。
 #[test]
 fn test_map_initial_entity_validation_no_extra_deployable_factory() {
     let r = rules();
@@ -116,7 +120,52 @@ fn test_map_initial_entity_validation_no_extra_deployable_factory() {
         InitialEntity { owner: 0, item: MCV, at: GridPos { x: 1, y: 1 } },
         InitialEntity { owner: 1, item: MCV, at: GridPos { x: 5, y: 5 } },
     ];
-    assert!(validate_map(&map, &r).is_ok(), "每席位 ≤ 1 个 CanDeploy→建造厂 类必须合法");
+    assert!(validate_map(&map, &r).is_ok(), "每席位 ≤ 1 个建造手段类初始实体必须合法");
+}
+
+/// 同席位 2 个 `Conyard`（建造厂本体）初始实体 → 同样拒绝：
+/// 建造厂本体也是建造手段类，不得绕过「禁第二基地」闸。
+#[test]
+fn test_map_initial_two_conyards_rejected() {
+    let r = rules();
+    let mut map = blank_map(16, 16);
+    map.initial = vec![
+        InitialEntity { owner: 0, item: CONYARD, at: GridPos { x: 1, y: 1 } },
+        InitialEntity { owner: 0, item: CONYARD, at: GridPos { x: 8, y: 8 } },
+    ];
+    let err = validate_map(&map, &r).expect_err("同席位第二个建造厂必须拒绝");
+    assert!(
+        matches!(err, MapError::ExtraDeployableFactory { owner: 0 }),
+        "应为 ExtraDeployableFactory，得到 {err:?}"
+    );
+}
+
+/// 同席位 1 建造厂 + 1 MCV（混合变体）→ 同样拒绝（按建造手段类计数，不是按变体）。
+#[test]
+fn test_map_initial_conyard_plus_mcv_rejected() {
+    let r = rules();
+    let mut map = blank_map(16, 16);
+    map.initial = vec![
+        InitialEntity { owner: 0, item: CONYARD, at: GridPos { x: 1, y: 1 } },
+        InitialEntity { owner: 0, item: MCV, at: GridPos { x: 8, y: 8 } },
+    ];
+    let err = validate_map(&map, &r).expect_err("同席位建造厂 + MCV 必须拒绝");
+    assert!(
+        matches!(err, MapError::ExtraDeployableFactory { owner: 0 }),
+        "应为 ExtraDeployableFactory，得到 {err:?}"
+    );
+}
+
+/// 两席位各 1 个建造手段类、任一变体混合 → 合法。
+#[test]
+fn test_map_initial_one_per_seat_mixed_variants_ok() {
+    let r = rules();
+    let mut map = blank_map(16, 16);
+    map.initial = vec![
+        InitialEntity { owner: 0, item: CONYARD, at: GridPos { x: 1, y: 1 } },
+        InitialEntity { owner: 1, item: MCV, at: GridPos { x: 8, y: 8 } },
+    ];
+    assert!(validate_map(&map, &r).is_ok(), "每席位各 1 个建造手段类（任一变体）必须合法");
 }
 
 // ===========================================================================

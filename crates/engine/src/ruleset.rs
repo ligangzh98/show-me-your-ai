@@ -12,7 +12,8 @@
 //! - **`power` 符号约定**：正 = 供电、负 = 耗电。
 //! - **[`BuildMethod`]（建造手段枚举）是同源锚点**：地图初始实体校验
 //!   （[`crate::map::validate_map`]）与击溃判定（Task 16）共用同一判定——
-//!   `CanDeploy → 建造厂` 类 = [`BuildMethod::DeployableFactory`]。
+//!   凡 `build_method().is_some()` 即建造手段类（[`BuildMethod::DeployableFactory`]
+//!   与 [`BuildMethod::Conyard`] 同计），每席位初始 ≤ 1。
 //! - TOML 加载**拒绝未知字段/缺字段**（防拼写静默失效）；`name` 仅供人读，
 //!   不进哈希。
 

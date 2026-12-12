@@ -4,9 +4,12 @@
 //!
 //! - **[`validate_map`] 必须在创建世界/开局之前调用，失败即拒绝开局**（不是警告）：
 //!   地图加载校验查层尺寸、初始实体引用/越界/地形/互相重叠，以及**每席位
-//!   `CanDeploy → 建造厂` 类初始实体 ≤ 1**（[`MapError::ExtraDeployableFactory`]，
+//!   建造手段类初始实体 ≤ 1**（[`MapError::ExtraDeployableFactory`]，
 //!   第一版禁第二基地——只查生产队列会漏掉地图编辑器塞进来的额外 MCV）。
-//!   建造手段判定与数据表校验同源（[`crate::ruleset::BuildMethod`]）。
+//!   建造手段判定与数据表校验同源（[`crate::ruleset::BuildMethod`]）：
+//!   `build_method().is_some()` 即计入（[`crate::ruleset::BuildMethod::DeployableFactory`]
+//!   与 [`crate::ruleset::BuildMethod::Conyard`] 同计）——初始允许「1 MCV」或
+//!   「1 建造厂」开局二选一，但每席位合计 ≤ 1（第一版数据用 MCV 开局）。
 //! - **[`can_place`] 多格占地校验**：条目 `footprint` 逐格查边界（[`PlaceError::OutOfBounds`]）、
 //!   walk/build 两层（[`PlaceError::BlockedCell`]）、与 [`WorldState::entities`] 碰撞
 //!   （[`PlaceError::Occupied`]）。`Ok` 返回条目占地（供放置预览）。
@@ -22,7 +25,7 @@ use std::fmt;
 
 use protocol::{GridPos, ItemId, PlayerId, COORD_SCALE};
 
-use crate::ruleset::{BuildMethod, Footprint, Ruleset};
+use crate::ruleset::{Footprint, Ruleset};
 use crate::state::WorldState;
 
 /// 静态地图定义（64×64 为第一版对局图；结构本身不限尺寸）。
@@ -75,7 +78,7 @@ pub enum MapError {
     Occupied { at: GridPos },
     /// 初始实体引用未知条目。
     UnknownItem { item: ItemId, at: GridPos },
-    /// 同席位第二个 `CanDeploy → 建造厂` 类初始实体（第一版每席位 ≤ 1）。
+    /// 同席位建造手段类初始实体超限（`build_method().is_some()` 计数，第一版每席位 ≤ 1）。
     ExtraDeployableFactory { owner: PlayerId },
 }
 
@@ -113,7 +116,7 @@ impl fmt::Display for MapError {
                 write!(f, "初始实体未知条目 {item}: ({}, {})", at.x, at.y)
             }
             MapError::ExtraDeployableFactory { owner } => {
-                write!(f, "席位 {owner} 第二个 CanDeploy→建造厂 类初始实体")
+                write!(f, "席位 {owner} 建造手段类初始实体超限（每席位 ≤ 1）")
             }
         }
     }
@@ -137,8 +140,12 @@ impl std::error::Error for PlaceError {}
 /// 地图加载校验：**必须先于世界创建调用，失败拒绝开局**。
 ///
 /// 查：尺寸/层长度 → 逐个初始实体（条目存在、footprint 越界、walk/build 两层、
-/// 与前序初始实体不重叠）→ 每席位 `CanDeploy → 建造厂` 类 ≤ 1
-/// （[`MapError::ExtraDeployableFactory`]）。
+/// 与前序初始实体不重叠）→ 每席位建造手段类 ≤ 1（[`MapError::ExtraDeployableFactory`]）。
+///
+/// 计数口径 = **建造手段抽象**：`build_method().is_some()`（[`crate::ruleset::BuildMethod::DeployableFactory`]
+/// 与 [`crate::ruleset::BuildMethod::Conyard`] 同计）。初始允许「1 MCV」或「1 建造厂」
+/// 开局二选一，但每席位合计 ≤ 1（第一版数据用 MCV 开局）——防地图编辑器塞第二个
+/// 基地（建造厂本体同样计入）。
 pub fn validate_map(map: &MapData, rules: &Ruleset) -> Result<(), MapError> {
     if map.w == 0 || map.h == 0 {
         return Err(MapError::InvalidDimensions { w: map.w, h: map.h });
@@ -177,7 +184,7 @@ pub fn validate_map(map: &MapData, rules: &Ruleset) -> Result<(), MapError> {
         }
         rects.push((ax, ay, fw, fh));
 
-        if def.build_method() == Some(BuildMethod::DeployableFactory) {
+        if def.build_method().is_some() {
             let count = deploy_count.entry(e.owner).or_insert(0);
             *count += 1;
             if *count > 1 {
