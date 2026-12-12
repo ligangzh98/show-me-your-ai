@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use engine::{
-    can_place, validate_map, BuildMethod, Entity, Fixed, GridPos, InitialEntity, ItemId, MapData,
-    MapError, MapState, MoveIntegrator, PlaceError, PlayerId, RngState, Ruleset, WorldState,
-    COORD_SCALE,
+    can_place, validate_map, BuildMethod, Engine, EngineConfig, Entity, Fixed, GridPos,
+    InitialEntity, InitError, ItemId, MapData, MapError, MapState, MoveIntegrator, PlaceError,
+    PlayerId, RngState, Ruleset, WorldState, COORD_SCALE,
 };
 
 /// 真数据表（测试即校验仓库内数据文件可加载且自洽）。
@@ -240,6 +240,68 @@ fn test_starting_funds_ruleset_data_and_hash() {
     let mut r2 = r.clone();
     r2.starting_funds += 1;
     assert_ne!(r2.hash(), h0, "starting_funds 必须计入 ruleset_hash");
+}
+
+/// **拒绝开局缝合线（裁定钉死）**：`Engine::new` / `Engine::new_with_world` 的
+/// `validate_map` 失败必须返回 `InitError::Map(...)`（断言错误**变体**，非 `is_err`）
+/// ——每席位 2 个建造手段类初始实体（Task 8 `ExtraDeployableFactory` 场景）拒绝；
+/// 合法地图正常构造的对照断言（防「永远拒」假绿）。
+#[test]
+fn test_engine_construction_rejects_invalid_map() {
+    let r = rules();
+    // 非法地图：席位 0 两个 MCV（不重叠 → 各计 1 建造手段类 → 超限）。
+    let bad = MapData {
+        w: 8,
+        h: 8,
+        walk: vec![1; 64],
+        build: vec![1; 64],
+        ore: vec![0; 64],
+        initial: vec![
+            InitialEntity { owner: 0, item: MCV, at: GridPos { x: 1, y: 1 } },
+            InitialEntity { owner: 0, item: MCV, at: GridPos { x: 4, y: 1 } },
+        ],
+    };
+    // 先证伪「校验器本身」场景成立（Task 8 口径），再钉引擎构造层。
+    assert_eq!(
+        validate_map(&bad, &r),
+        Err(MapError::ExtraDeployableFactory { owner: 0 }),
+        "夹具必须是 ExtraDeployableFactory 场景"
+    );
+
+    // `Engine::new` 拒绝：断言错误变体（非 `is_err`；不用 `expect_err`——`Engine` 无 Debug）。
+    let err = match Engine::new(EngineConfig::default(), 0xDEAD_BEEF, bad.clone(), r.clone()) {
+        Err(e) => e,
+        Ok(_) => panic!("非法地图必须拒绝开局（Engine::new）"),
+    };
+    assert!(
+        matches!(&err, InitError::Map(MapError::ExtraDeployableFactory { owner }) if *owner == 0),
+        "拒绝开局须返回 InitError::Map(ExtraDeployableFactory)：{err:?}"
+    );
+
+    // `new_with_world` 同一拒绝路径（预置世界构造同样把关）。
+    let err =
+        match Engine::new_with_world(EngineConfig::default(), world(vec![]), bad, r.clone()) {
+            Err(e) => e,
+            Ok(_) => panic!("非法地图必须拒绝开局（Engine::new_with_world）"),
+        };
+    assert!(
+        matches!(&err, InitError::Map(MapError::ExtraDeployableFactory { owner }) if *owner == 0),
+        "预置世界构造同样拒绝：{err:?}"
+    );
+
+    // 对照（防「永远拒」假绿）：合法地图正常构造，初始实体照常 materialize。
+    let good = MapData {
+        w: 8,
+        h: 8,
+        walk: vec![1; 64],
+        build: vec![1; 64],
+        ore: vec![0; 64],
+        initial: vec![InitialEntity { owner: 0, item: MCV, at: GridPos { x: 1, y: 1 } }],
+    };
+    let e = Engine::new(EngineConfig::default(), 0xDEAD_BEEF, good, r)
+        .expect("合法地图必须正常构造（拒绝路径不能变「永远拒」）");
+    assert_eq!(e.world().entities.len(), 1, "合法地图初始实体照常入世界");
+    assert_eq!(e.world().entities[&0].kind, MCV);
 }
 
 /// [`MapData::hash`] 覆盖全部静态定义：`w`/`h`/`walk`/`build`/`ore`/`initial`
