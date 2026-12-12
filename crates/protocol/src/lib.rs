@@ -8,7 +8,9 @@
 //! 整数满足 `|v| <= 2^53`（Python/JS 双精度安全），超界报错。
 //! 实现见 [`serde_int::strict_int`]。
 
+pub mod fixed;
 pub mod serde_int;
 pub mod types;
 
+pub use fixed::*;
 pub use types::*;

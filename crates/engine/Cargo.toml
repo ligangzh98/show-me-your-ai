@@ -1,0 +1,12 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+protocol = { path = "../protocol" }
+
+# tests/ 子目录不会被 cargo 自动发现；规约中每个测试文件逐个声明（名字固定，勿改）。
+[[test]]
+name = "unit_deterministic"
+path = "tests/unit/deterministic.rs"
