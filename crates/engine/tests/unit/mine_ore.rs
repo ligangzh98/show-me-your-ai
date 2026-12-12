@@ -14,7 +14,7 @@
 //! 本任务矿车位移为阶段计时占位，位置不位移）。
 //! 纪律：测试禁 `HashMap`/墙钟——容器一律 `BTreeMap`，时间只用逻辑 tick。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use engine::{
     apply_miner_order, hash_state, initial_miner_state, tick_miners, CmdError, CommandKind, Entity,
@@ -82,13 +82,15 @@ fn world(funds: i64, entities: Vec<Entity>, ore: BTreeMap<(i32, i32), u32>) -> W
         ents.insert(e.id, e);
     }
     let mut players = BTreeMap::new();
-    players.insert(0, PlayerState { funds });
+    players.insert(0, PlayerState { funds, queue: VecDeque::new() });
     WorldState {
         tick: 0,
         rng: RngState(0),
         players,
         entities: ents,
         map: MapState { cells: Vec::new(), ore_amounts: ore },
+        pending_placement: Vec::new(),
+        next_entity_id: 0,
     }
 }
 

@@ -30,7 +30,7 @@
 //! （完成即放置），放置生效的建筑下一 tick 结算计入。
 //! 纪律：测试禁 `HashMap`/墙钟——容器一律 `BTreeMap`，时间只用逻辑 tick。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use engine::{
     complete_construction, hash_state, production_speed_permille, settle_power, DeployState, Engine,
@@ -113,6 +113,8 @@ fn world(entities: Vec<Entity>) -> WorldState {
         players: BTreeMap::new(),
         entities: ents,
         map: MapState { cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        pending_placement: Vec::new(),
+        next_entity_id: 0,
     }
 }
 
@@ -380,8 +382,8 @@ fn test_power_settles_per_seat() {
         ent(2, 1, POWER_PLANT, 4, 0, None),
         ent(3, 1, REFINERY, 8, 0, None),
     ]);
-    w.players.insert(0, PlayerState { funds: 100 });
-    w.players.insert(1, PlayerState { funds: 999 });
+    w.players.insert(0, PlayerState { funds: 100, queue: VecDeque::new() });
+    w.players.insert(1, PlayerState { funds: 999, queue: VecDeque::new() });
 
     let p = settle_power(&mut w, &r);
     assert_eq!(
@@ -454,4 +456,24 @@ fn test_low_power_floor_ruleset_data_and_hash() {
         1000,
         "充足档不受下限影响"
     );
+}
+
+/// 决议 ⑤（Task 11 审查 Minor 顺带授权）：`from_toml` 校验
+/// `low_power_floor_permille ∈ 1..=1000`，越界**拒载**——防 `floor ≤ 0` 击穿
+/// 「非零下限」硬约束（下限 > 1000 无惩罚意义同样拒载）。
+#[test]
+fn test_low_power_floor_out_of_range_rejected() {
+    // 越界拒载（0 / 负值 / > 1000）；边界 1 与 1000 合法。
+    for (text, ok) in [
+        ("low_power_floor_permille = 0\n", false),
+        ("low_power_floor_permille = -250\n", false),
+        ("low_power_floor_permille = 1001\n", false),
+        ("low_power_floor_permille = 1\n", true),
+        ("low_power_floor_permille = 1000\n", true),
+    ] {
+        match Ruleset::from_toml(text) {
+            Ok(_) => assert!(ok, "越界下限必须拒载: {text:?}"),
+            Err(e) => assert!(!ok, "合法下限不得拒载: {text:?} ({e})"),
+        }
+    }
 }

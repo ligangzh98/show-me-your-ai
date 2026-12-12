@@ -36,7 +36,7 @@
 
 use std::fmt;
 
-use protocol::{EntityId, GridPos, ItemId, COORD_SCALE};
+use protocol::{EntityId, GridPos, ItemId, PlayerId, COORD_SCALE};
 
 use crate::map::{can_place, MapData, PlaceError};
 use crate::ruleset::{BuildMethod, ItemDef, Ruleset};
@@ -47,6 +47,10 @@ use crate::state::{DeployState, WorldState};
 pub enum CmdError {
     /// 实体不存在。
     NoSuchEntity { id: EntityId },
+    /// 席位不存在（生产/放置指令指向未开局席位）。
+    NoSuchPlayer { player: PlayerId },
+    /// 条目不在规则表中。
+    UnknownItem { item: ItemId },
     /// 实体条目非 [`BuildMethod::DeployableFactory`] 类（不具部署资格）。
     NotDeployable { id: EntityId },
     /// 转移表源态不符（如对完成态取消 / 对在建重复部署）。
@@ -55,17 +59,32 @@ pub enum CmdError {
     Placement(PlaceError),
     /// 规则表无唯一 [`BuildMethod::Conyard`] 条目，部署目标（建造厂条目）不可解析。
     NoDeployTarget { id: EntityId },
+    /// 条目属建造手段类（[`BuildMethod`]），第一版禁产第二基地车/第二建造厂。
+    NotProducible { item: ItemId },
+    /// 资金不足（入队需一次性扣全款）。
+    InsufficientFunds { player: PlayerId },
+    /// 该席位无此条目的完成未放置建筑（`pending_placement` 无匹配条目）。
+    NoPendingPlacement { player: PlayerId, item: ItemId },
 }
 
 impl fmt::Display for CmdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CmdError::NoSuchEntity { id } => write!(f, "实体不存在: {id}"),
+            CmdError::NoSuchPlayer { player } => write!(f, "席位不存在: {player}"),
+            CmdError::UnknownItem { item } => write!(f, "条目不在规则表: {item}"),
             CmdError::NotDeployable { id } => write!(f, "实体 {id} 条目非可部署建造手段类"),
             CmdError::WrongState { id } => write!(f, "实体 {id} 不在转移表该边的源态"),
             CmdError::Placement(e) => write!(f, "部署地形/占地校验失败: {e}"),
             CmdError::NoDeployTarget { id } => {
                 write!(f, "实体 {id} 部署目标不可解析：规则表无唯一建造厂条目")
+            }
+            CmdError::NotProducible { item } => {
+                write!(f, "条目 {item} 属建造手段类，第一版禁产第二基地")
+            }
+            CmdError::InsufficientFunds { player } => write!(f, "席位 {player} 资金不足"),
+            CmdError::NoPendingPlacement { player, item } => {
+                write!(f, "席位 {player} 无完成未放置的条目 {item}")
             }
         }
     }

@@ -124,6 +124,8 @@ impl Engine {
                 players: BTreeMap::new(),
                 entities: BTreeMap::new(),
                 map,
+                pending_placement: Vec::new(),
+                next_entity_id: 0,
             },
             cfg,
             rules,
@@ -208,13 +210,17 @@ impl Engine {
         //    结果非权威状态（决议 4：不落 WorldState、不入哈希），仅作观察/生产
         //    消费的当 tick 缓存（[`Engine::power`]）。
         let power = settle_power(&mut self.world, &self.rules);
-        self.power = Some(power);
 
-        // ③ 模拟步进（Task 14/12/15 填充移动/生产/战斗；本任务接矿车自动采集）：
+        // ③ 模拟步进（Task 14/15 填充移动/战斗；生产 Task 12、矿车 Task 10 已接）：
         //    tick_miners 驱动 MineOre 自动闭环（模拟步进阶段，与 ① 指令应用阶段分开；
         //    干预边界入口 apply_miner_order 属 ① 指令应用，见下 apply_command）；
-        //    然后推进 tick 计数与 RNG 一次——每 tick 都动 RNG，空指令局哈希也逐 tick 前进。
+        //    tick_production 推进按席位单队列（取 ② 结算值低电调制；完成出兵创建
+        //    实体 / 进 pending_placement，放置生效点在 ①——结算不追补、下一 tick
+        //    计入电力）；随后推进 tick 计数与 RNG 一次——每 tick 都动 RNG，
+        //    空指令局哈希也逐 tick 前进。
         crate::economy::mining::tick_miners(&mut self.world, &self.rules);
+        crate::economy::production::tick_production(&mut self.world, &self.rules, &power);
+        self.power = Some(power);
         let _ = self.world.rng.next();
         self.world.tick += 1;
 

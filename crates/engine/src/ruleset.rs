@@ -217,6 +217,13 @@ impl Ruleset {
             toml::from_str(text).map_err(|e| RulesetError::Parse(e.to_string()))?;
         let mut rules = Ruleset::default();
         rules.low_power_floor_permille = file.low_power_floor_permille;
+        // 低电惩罚下限取值契约（1..=1000‰）：防 floor ≤ 0 击穿「非零下限」硬约束。
+        if !(1..=1000).contains(&file.low_power_floor_permille) {
+            return Err(RulesetError::Parse(format!(
+                "low_power_floor_permille 取值 {} 越契约（1..=1000）",
+                file.low_power_floor_permille
+            )));
+        }
         for it in file.items {
             let item = it.id;
             if rules.items.contains_key(&item) {

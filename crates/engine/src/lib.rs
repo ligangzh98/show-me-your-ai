@@ -4,7 +4,7 @@
 //! tick 循环 + 指令入队（[`engine`]、[`intake`]）、指令日志/回放（[`log`]）、
 //! 会话边界（[`session`]：角色权限、角色宽限、观察背压）与无头宿主装配（[`host`]）；
 //! 地图数据表/放置校验（[`map`]）、规则数据表/`ruleset_hash`（[`ruleset`]）与
-//! 经济系统（[`economy`]：矿车自动采集等）。
+//! 经济系统（[`economy`]：矿车自动采集、电力结算、生产队列/被毁退款）。
 
 pub mod deploy;
 pub mod economy;
@@ -28,6 +28,9 @@ pub use economy::power::{
     production_speed_permille, settle_power, PowerState, POWER_SUFFICIENT_PERMILLE,
     PRODUCTION_SPEED_FLOOR_PERMILLE,
 };
+pub use economy::production::{
+    apply_enqueue, apply_place, on_building_destroyed, tick_production,
+};
 pub use engine::{Engine, EngineConfig, InitError, TickRecord};
 pub use hash::hash_state;
 pub use host::{
@@ -42,5 +45,6 @@ pub use rng::RngState;
 pub use ruleset::{BuildMethod, Footprint, ItemDef, MineOreDef, Ruleset, RulesetError, WeaponDef};
 pub use session::{ObsQueue, Session, BOT_PLAYER_GRACE_MS, HUMAN_PLAYER_GRACE_MS, OBS_QUEUE_CAP};
 pub use state::{
-    DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, WorldState,
+    DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, QueueEntry,
+    WorldState,
 };

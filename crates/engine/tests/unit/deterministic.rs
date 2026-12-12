@@ -76,11 +76,11 @@ fn test_div_by_zero_flags_not_panics() {
 // M0-UNIT 3/4/6：WorldState 权威字段哈希覆盖（Task 3）
 // ===========================================================================
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use engine::{
     hash_state, DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState,
-    RngState, WorldState,
+    QueueEntry, RngState, WorldState,
 };
 use protocol::{CommandKind, GridPos};
 
@@ -125,8 +125,24 @@ fn entity_beta() -> Entity {
 fn baseline() -> WorldState {
     // 乱序插入：哈希必须与插入顺序无关（BTreeMap 自然键序 + 规范化编码）
     let mut players = BTreeMap::new();
-    players.insert(1, PlayerState { funds: 4_000 });
-    players.insert(0, PlayerState { funds: 5_000 });
+    players.insert(
+        1,
+        PlayerState {
+            funds: 4_000,
+            queue: VecDeque::from([QueueEntry { item: 6, progress: 12, total: 34 }]),
+        },
+    );
+    players.insert(
+        0,
+        PlayerState {
+            funds: 5_000,
+            // 生产队列代表值（Task 12）：两条占位（FIFO 序本身是权威状态）。
+            queue: VecDeque::from([
+                QueueEntry { item: 4, progress: 300, total: 900 },
+                QueueEntry { item: 5, progress: 0, total: 1 },
+            ]),
+        },
+    );
     let mut entities = BTreeMap::new();
     entities.insert(7, entity_alpha());
     entities.insert(3, entity_beta());
@@ -140,6 +156,9 @@ fn baseline() -> WorldState {
             // 矿脉储量代表值：负坐标覆盖符号位。
             ore_amounts: BTreeMap::from([((-3, 7), 12_345u32), ((4, 5), 1)]),
         },
+        // 完成未放置建筑（Task 12）：完成序即写入序（Vec 序是权威状态）。
+        pending_placement: vec![(0, 3), (1, 4)],
+        next_entity_id: 9,
     }
 }
 
@@ -153,8 +172,23 @@ fn test_hash_changes_on_any_authoritative_field() {
     assert_eq!(h0, hash_state(&baseline()), "同状态必须同哈希");
     // 插入顺序无关：升序构造同一状态 → 同哈希
     let mut players = BTreeMap::new();
-    players.insert(0, PlayerState { funds: 5_000 });
-    players.insert(1, PlayerState { funds: 4_000 });
+    players.insert(
+        0,
+        PlayerState {
+            funds: 5_000,
+            queue: VecDeque::from([
+                QueueEntry { item: 4, progress: 300, total: 900 },
+                QueueEntry { item: 5, progress: 0, total: 1 },
+            ]),
+        },
+    );
+    players.insert(
+        1,
+        PlayerState {
+            funds: 4_000,
+            queue: VecDeque::from([QueueEntry { item: 6, progress: 12, total: 34 }]),
+        },
+    );
     let mut entities = BTreeMap::new();
     entities.insert(3, entity_beta());
     entities.insert(7, entity_alpha());
@@ -167,6 +201,8 @@ fn test_hash_changes_on_any_authoritative_field() {
             cells: vec![0, 1, 2, 255, 7],
             ore_amounts: BTreeMap::from([((-3, 7), 12_345u32), ((4, 5), 1)]),
         },
+        pending_placement: vec![(0, 3), (1, 4)],
+        next_entity_id: 9,
     };
     assert_eq!(h0, hash_state(&ordered), "插入顺序不同必须同哈希");
 
@@ -184,7 +220,7 @@ fn test_hash_changes_on_any_authoritative_field() {
     assert_ne!(hash_state(&w), h0, "player.funds 必须进哈希");
 
     let mut w = base.clone();
-    w.players.insert(2, PlayerState { funds: 0 });
+    w.players.insert(2, PlayerState { funds: 0, queue: VecDeque::new() });
     assert_ne!(hash_state(&w), h0, "玩家集合（键/基数）必须进哈希");
 
     let mut w = base.clone();
@@ -417,6 +453,64 @@ fn test_miner_state_and_ore_reserves_in_state_hash() {
     assert_ne!(hash_state(&w), h0, "ore_amounts 坐标符号位必须进哈希");
 }
 
+/// 规约 M0-UNIT 3（Task 12 扩展）：生产队列（各队列的 item/进度/总量）、
+/// `pending_placement`（完成未放置建筑）与 `next_entity_id`（实体 id 分配水位）
+/// 都是权威字段，必须进哈希——逐字段扰动必变，队列 FIFO 序与完成序（Vec 序）
+/// 同样是权威状态（顺序变化必变哈希）。
+#[test]
+fn test_production_queue_and_pending_placement_in_state_hash() {
+    let base = baseline(); // 席位 0 两条队列条目 + pending 两条 + 水位 9
+    let h0 = hash_state(&base);
+
+    // ---- 队列条目逐字段（item / 进度 / 总量）----
+    let mut w = base.clone();
+    w.players.get_mut(&0).unwrap().queue[0].item += 1;
+    assert_ne!(hash_state(&w), h0, "queue.item 必须进哈希");
+
+    let mut w = base.clone();
+    w.players.get_mut(&0).unwrap().queue[0].progress += 1;
+    assert_ne!(hash_state(&w), h0, "queue.progress 必须进哈希");
+
+    let mut w = base.clone();
+    w.players.get_mut(&0).unwrap().queue[0].total += 1;
+    assert_ne!(hash_state(&w), h0, "queue.total 必须进哈希");
+
+    // ---- 队列基数与生产序（FIFO 序即权威状态）----
+    let mut w = base.clone();
+    w.players.get_mut(&0).unwrap().queue.pop_front();
+    assert_ne!(hash_state(&w), h0, "队列基数（出队）必须进哈希");
+
+    let mut w = base.clone();
+    w.players.get_mut(&1).unwrap().queue.clear();
+    assert_ne!(hash_state(&w), h0, "空/非空队列区分必须进哈希");
+
+    let mut w = base.clone();
+    w.players.get_mut(&0).unwrap().queue.swap(0, 1);
+    assert_ne!(hash_state(&w), h0, "队列 FIFO 序必须进哈希");
+
+    // ---- pending_placement：条目值 / 完成序 / 基数 ----
+    let mut w = base.clone();
+    w.pending_placement[0].1 += 1;
+    assert_ne!(hash_state(&w), h0, "pending_placement 条目必须进哈希");
+
+    let mut w = base.clone();
+    w.pending_placement.swap(0, 1);
+    assert_ne!(hash_state(&w), h0, "pending_placement 完成序（Vec 序）必须进哈希");
+
+    let mut w = base.clone();
+    w.pending_placement.push((0, 3));
+    assert_ne!(hash_state(&w), h0, "pending_placement 基数（新增）必须进哈希");
+
+    let mut w = base.clone();
+    w.pending_placement.remove(0);
+    assert_ne!(hash_state(&w), h0, "pending_placement 基数（消除）必须进哈希");
+
+    // ---- 实体 id 分配水位 ----
+    let mut w = base.clone();
+    w.next_entity_id += 1;
+    assert_ne!(hash_state(&w), h0, "next_entity_id 必须进哈希");
+}
+
 /// 规约 M0-UNIT 4：日志游标不是世界状态，绝不进哈希。
 /// 结构证明（编译期）：
 /// 1. `hash_state` 只接受 `&WorldState` 一个参数——签名若带游标参数，本测试无法编译；
@@ -428,10 +522,10 @@ fn test_log_cursor_not_in_world_hash() {
     // 编译期：若 hash_state 签名含游标参数，本行无法编译
     let h: [u8; 32] = hash_state(&w);
 
-    // 编译期：穷举解构证明 WorldState 恰有这五个字段、无日志游标
-    let WorldState { tick, rng, players, entities, map } = w;
+    // 编译期：穷举解构证明 WorldState 恰有这七个字段、无日志游标
+    let WorldState { tick, rng, players, entities, map, pending_placement, next_entity_id } = w;
     let RngState(_rng_state) = rng;
-    let _ = (tick, players, map);
+    let _ = (tick, players, map, pending_placement, next_entity_id);
     let e = entities.get(&3).unwrap();
     let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _, deploy: _, miner: _ } = e;
     let MoveIntegrator { path_param: _, remainder: _ } = move_int;
@@ -465,13 +559,24 @@ fn assert_no_float<T: NoFloat>(_: &T) {}
 fn test_forbid_float_in_authoritative_state() {
     // (1) 编译期：逐字段整数约束
     let w = baseline();
-    let WorldState { tick, rng, players, entities, map } = w;
+    let WorldState { tick, rng, players, entities, map, pending_placement, next_entity_id } = w;
     assert_no_float(&tick);
+    assert_no_float(&next_entity_id);
     let RngState(rng_state) = rng;
     assert_no_float(&rng_state);
     for p in players.values() {
-        let PlayerState { funds } = p;
+        let PlayerState { funds, queue } = p;
         assert_no_float(funds);
+        for q in queue {
+            let QueueEntry { item, progress, total } = q;
+            assert_no_float(item);
+            assert_no_float(progress);
+            assert_no_float(total);
+        }
+    }
+    for &(player, item) in &pending_placement {
+        assert_no_float(&player);
+        assert_no_float(&item);
     }
     for e in entities.values() {
         let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _, deploy, miner } = e;
@@ -528,6 +633,7 @@ fn test_forbid_float_in_authoritative_state() {
         include_str!("../../src/rng.rs"),
         include_str!("../../src/deploy.rs"),
         include_str!("../../src/economy/mining.rs"),
+        include_str!("../../src/economy/production.rs"),
         include_str!("../../../protocol/src/types.rs"),
         include_str!("../../../protocol/src/fixed.rs"),
     ] {

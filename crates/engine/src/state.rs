@@ -10,7 +10,7 @@
 //!   属日志侧，绝不序列化进哈希。
 //! - 本文件只放状态字段；模拟逻辑由后续任务在别处实现。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use protocol::{CommandKind, EntityId, Fixed, ItemId, PlayerId};
 
@@ -123,11 +123,30 @@ pub struct Entity {
     pub miner: Option<MinerState>,
 }
 
+/// 生产队列条目（权威状态；[`PlayerState::queue`] 元素，Task 12）。
+///
+/// 进度单位 = **‰资金**：`total = max(cost × 1000, 1)`（入队时按规则表造价定格），
+/// 每 tick 队首 `progress += production_speed_permille`（低电调制，按席位取电力
+/// 结算值），钳 `total`——全速 1 tick 推进 1 资金当量、`cost` tick 完成。
+/// **全部字段都是权威状态、入状态哈希**（item/进度/总量）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct QueueEntry {
+    /// 生产条目 id。
+    pub item: ItemId,
+    /// 已推进进度（‰资金；`0 ≤ progress ≤ total`）。
+    pub progress: u64,
+    /// 生产总量（‰资金；≥ 1）。
+    pub total: u64,
+}
+
 /// 玩家权威状态（本任务最小字段，后续任务扩充）。
 #[derive(Clone, PartialEq, Debug)]
 pub struct PlayerState {
     /// 资金（整数，`MONEY_SCALE` = 1）。
     pub funds: i64,
+    /// 席位**单生产队列**（Task 12 第一版定案：兵营/车厂/建造厂共享一条 FIFO，
+    /// 逐 tick 只推进**队首**一条；结构语义见 [`crate::economy::production`]）。
+    pub queue: VecDeque<QueueEntry>,
 }
 
 /// 地图权威状态（本任务最小字段）。
@@ -156,4 +175,12 @@ pub struct WorldState {
     /// 实体表（`BTreeMap` 按 `EntityId` 排序，稳定）。
     pub entities: BTreeMap<EntityId, Entity>,
     pub map: MapState,
+    /// 完成但未放置的建筑（Task 12；`(席位, 条目)`，**完成序即写入序**）：
+    /// 「队列产出 → 完成未放置 → 放置即完成」的中间账（[`crate::economy::production`]）。
+    /// **不是建造手段**（无 [`DeployState`] 语义、不入实体表），不否决 rout
+    /// （Task 16 判定口径）；权威状态，入哈希。
+    pub pending_placement: Vec<(PlayerId, ItemId)>,
+    /// 实体 id 分配水位（只前进；出兵/放置创建实体用，防 id 复用 ABA）。
+    /// 权威状态，入哈希。
+    pub next_entity_id: EntityId,
 }

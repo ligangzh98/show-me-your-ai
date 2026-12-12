@@ -82,6 +82,8 @@ fn world(entities: Vec<Entity>) -> WorldState {
         players: BTreeMap::new(),
         entities: ents,
         map: MapState { cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        pending_placement: Vec::new(),
+        next_entity_id: 0,
     }
 }
 

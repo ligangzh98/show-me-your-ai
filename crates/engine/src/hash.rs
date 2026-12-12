@@ -2,10 +2,13 @@
 //!
 //! # 语义契约（编码变更 = 回放/校验破坏性变更）
 //!
-//! - 覆盖 [`WorldState`] 的**全部**权威字段：tick、RNG 状态、玩家、实体（含
-//!   移动积分器余数、**部署状态** [`DeployState`]、**矿车态** [`MinerState`]）、
-//!   地图（含**矿脉储量** [`MapState::ore_amounts`]）。**不含日志游标**——
-//!   `hash_state` 只接受 `&WorldState`，而 [`WorldState`] 结构上没有该字段。
+//! - 覆盖 [`WorldState`] 的**全部**权威字段：tick、RNG 状态、玩家（含**生产队列**
+//!   [`QueueEntry`] item/进度/总量与 FIFO 序）、实体（含移动积分器余数、**部署状态**
+//!   [`DeployState`]、**矿车态** [`MinerState`]）、地图（含**矿脉储量**
+//!   [`MapState::ore_amounts`]）、**完成未放置建筑** [`WorldState::pending_placement`]
+//!   （完成序即写入序）与**实体 id 分配水位** [`WorldState::next_entity_id`]）。
+//!   **不含日志游标**——`hash_state` 只接受 `&WorldState`，而 [`WorldState`]
+//!   结构上没有该字段。
 //! - 规范化编码（手写定长大端）：**同状态必同字节、跨运行/跨平台必同字节**。
 //!   键序稳定：玩家与实体按 `BTreeMap` 自然键序（`PlayerId`/`EntityId` 升序）写出。
 //! - 编码细则：定长整数一律**大端两补码**（`u64`/`i64` 8 字节、`u32`/`i32` 4 字节、
@@ -16,11 +19,13 @@
 
 use protocol::{CommandKind, Fixed, GridPos};
 
-use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, WorldState};
+use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, QueueEntry, WorldState};
 
 /// 域分隔前缀：标识编码结构与版本（`DeployState` 增 `from_item` 载荷 → v2；
-/// 增 `Entity.miner` 矿车态与 `MapState.ore_amounts` 矿脉储量 → v3）。
-const DOMAIN: &[u8] = b"ra2-world-state-v3";
+/// 增 `Entity.miner` 矿车态与 `MapState.ore_amounts` 矿脉储量 → v3；
+/// 增 `PlayerState.queue` 生产队列、`WorldState.pending_placement`/`next_entity_id`
+/// → v4）。
+const DOMAIN: &[u8] = b"ra2-world-state-v4";
 
 /// 权威状态哈希（blake3，32 字节）。
 pub fn hash_state(state: &WorldState) -> [u8; 32] {
@@ -162,8 +167,19 @@ fn put_miner(out: &mut Vec<u8>, m: &Option<MinerState>) {
     }
 }
 
+fn put_queue_entry(out: &mut Vec<u8>, q: &QueueEntry) {
+    put_u32(out, q.item);
+    put_u64(out, q.progress);
+    put_u64(out, q.total);
+}
+
 fn put_player(out: &mut Vec<u8>, p: &PlayerState) {
     put_i64(out, p.funds);
+    // VecDeque 迭代即写入序（生产 FIFO 序——顺序本身是权威状态）
+    put_u64(out, p.queue.len() as u64);
+    for e in &p.queue {
+        put_queue_entry(out, e);
+    }
 }
 
 fn put_move_int(out: &mut Vec<u8>, m: &MoveIntegrator) {
@@ -212,4 +228,11 @@ fn put_world(out: &mut Vec<u8>, w: &WorldState) {
         put_entity(out, e);
     }
     put_map(out, &w.map);
+    // Vec 迭代即写入序（完成序——顺序本身是权威状态）
+    put_u64(out, w.pending_placement.len() as u64);
+    for &(player, item) in &w.pending_placement {
+        put_u8(out, player);
+        put_u32(out, item);
+    }
+    put_u64(out, w.next_entity_id);
 }
