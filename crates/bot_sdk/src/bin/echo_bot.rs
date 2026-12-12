@@ -1,0 +1,72 @@
+//! echo Bot 示例（**真实 TCP，手动冒烟用**）：连接 → 每帧观察回一条无害 `Stop`。
+//!
+//! 用法：`echo_bot --addr <host:port> --slot <u8>`
+//!
+//! M0 无 TCP 宿主监听（`--bots`/TCP 监听 Task 13/22 再加）：本二进制与宿主
+//! TCP 侧配套后方可手动冒烟；确定性链路验收走 [`bot_sdk::connect_memory`]
+//! （集成测试，不起真实 TCP）。握手字段取 M0 口径（[`engine::M0_RULESET_HASH`]
+//! 等），与宿主不一致会被 [`protocol::verify_handshake`] 拒连——这是预期行为。
+
+use std::process::ExitCode;
+
+use bot_sdk::{connect, BotError, EchoBot};
+use engine::EngineConfig;
+use protocol::{Handshake, Role, COORD_SCALE, HP_SCALE, MONEY_SCALE};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut addr: Option<String> = None;
+    let mut slot: Option<u8> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let next = args.get(i + 1).cloned();
+        match (args[i].as_str(), next) {
+            ("--addr", Some(v)) => addr = Some(v),
+            ("--slot", Some(v)) => match v.parse::<u8>() {
+                Ok(v) => slot = Some(v),
+                Err(_) => return fail(&format!("--slot 需要 u8: {v}")),
+            },
+            (other, _) => return fail(&format!("未知旗标或缺参数值: {other}")),
+        }
+        i += 2;
+    }
+    let (Some(addr), Some(slot)) = (addr, slot) else {
+        return fail("用法: echo_bot --addr <host:port> --slot <u8>");
+    };
+
+    let hs = Handshake {
+        engine_version: engine::ENGINE_VERSION.to_string(),
+        ruleset_hash: engine::M0_RULESET_HASH.to_string(),
+        map_hash: engine::M0_MAP_HASH.to_string(),
+        coord_scale: COORD_SCALE as u32,
+        hp_scale: HP_SCALE as u32,
+        money_scale: MONEY_SCALE as u32,
+        tick_hz: EngineConfig::default().tick_hz,
+        slot,
+        role: Role::Player,
+    };
+
+    let mut conn = match connect(&addr, &hs) {
+        Ok(conn) => conn,
+        Err(e) => return fail(&e.to_string()),
+    };
+    let mut bot = EchoBot::new(slot);
+    loop {
+        match conn.recv_obs() {
+            Ok(obs) => {
+                if let Err(e) = conn.send(bot.reply(&obs)) {
+                    return fail(&e.to_string());
+                }
+            }
+            // 对端关闭 = 正常收尾（宿主结束对局）。
+            Err(BotError::UnexpectedEnd) => return ExitCode::SUCCESS,
+            Err(e) => return fail(&e.to_string()),
+        }
+    }
+}
+
+fn fail(msg: &str) -> ExitCode {
+    eprintln!("echo_bot: {msg}");
+    ExitCode::FAILURE
+}

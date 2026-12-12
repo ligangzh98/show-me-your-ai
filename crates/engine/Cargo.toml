@@ -9,6 +9,11 @@ blake3 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# 循环 dev-dependency（engine 测试借 bot_sdk 走内存连接/echo Bot；bot_sdk 依赖
+# engine）——cargo 支持 dev-dep 环，仅测试目标使用，不进库依赖图。
+[dev-dependencies]
+bot_sdk = { path = "../bot_sdk" }
+
 # tests/ 子目录不会被 cargo 自动发现；规约中每个测试文件逐个声明（名字固定，勿改）。
 [[test]]
 name = "unit_deterministic"
@@ -17,6 +22,10 @@ path = "tests/unit/deterministic.rs"
 [[test]]
 name = "integration_tick_loop"
 path = "tests/integration/tick_loop.rs"
+
+[[test]]
+name = "integration_headless"
+path = "tests/integration/headless.rs"
 
 [[test]]
 name = "regression_m0_smoke"

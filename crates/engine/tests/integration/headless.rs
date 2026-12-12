@@ -1,0 +1,143 @@
+//! Task 7 集成：无头宿主装配 + 内存 echo Bot（**M0 验收闸**）。
+//!
+//! 覆盖：
+//! - [`test_m0_headless_engine_echo`]（M0 闸）：headless 装配路径起 2 个内存
+//!   echo Bot 跑 200 tick——同 seed 两跑逐 tick 哈希一致（三件套 ① 两跑一致）→
+//!   日志落盘 → `replay` 逐 tick 哈希一致（三件套 ② 重放一致），且 echo 指令
+//!   逐 tick 进日志（走通「收观察→发指令→进日志」链路，三件套 ③ 覆盖单测配套）。
+//! - [`test_memory_connection_echo_chain`]：bot_sdk 内存连接（`connect_memory`）
+//!   全链路——占位观察帧 `recv_obs` → echo `send` → `flush_to` 提交 → `step` →
+//!   `append_tick`，日志账本每席位每 tick 恰一条指令，回放哈希逐 tick 一致。
+//!
+//! 全程逻辑时钟、内存接口；不碰墙钟、不起真实 TCP（真实 TCP 仅手动冒烟）。
+
+use std::path::PathBuf;
+
+use bot_sdk::{connect_memory, EchoBot};
+use engine::{
+    m0_map, m0_meta, m0_rules, replay, run_headless, CommandKind, CommandLog, Engine,
+    EngineConfig, HeadlessBot, PlayerCommand, Session,
+};
+
+const SEED: u64 = 0xDEAD_BEEF_CAFE_F00D;
+
+fn log_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("engine_headless_{name}_{}.jsonl", std::process::id()))
+}
+
+/// 两个内存 echo Bot 的席位装配（Bot 会话：宽限 0ms，见 `crate::session`）。
+fn echo_seats() -> Vec<(Session, Box<dyn HeadlessBot>)> {
+    vec![
+        (Session::bot_player(0), Box::new(EchoBot::new(0))),
+        (Session::bot_player(1), Box::new(EchoBot::new(1))),
+    ]
+}
+
+/// **M0 验收闸**：headless 装配 2 个内存 echo Bot 跑 200 tick——
+/// ① 同 seed 两跑逐 tick `state_hash` 全等；② 日志落盘且 `replay` 逐 tick
+/// 哈希一致；③ echo 链路（收观察→发指令→进日志）逐 tick 可见：每 tick 每
+/// 席位恰一条无害 `Stop` 进权威日志、无空操作。
+#[test]
+fn test_m0_headless_engine_echo() {
+    let cfg = EngineConfig::default();
+    let ticks: u64 = 200;
+
+    // 三件套 ①：同 seed 两跑逐 tick 哈希一致（两跑日志分别落盘）。
+    let path_a = log_path("m0_echo_a");
+    let sum_a = run_headless(cfg, SEED, ticks, &path_a, echo_seats()).expect("第一跑不应失败");
+    let path_b = log_path("m0_echo_b");
+    let sum_b = run_headless(cfg, SEED, ticks, &path_b, echo_seats()).expect("第二跑不应失败");
+    assert_eq!(sum_a.hashes.len(), ticks as usize, "逐 tick 哈希齐套");
+    assert_eq!(sum_a.hashes, sum_b.hashes, "同 seed 两跑必须逐 tick 哈希一致");
+
+    // echo 链路：收观察→发指令→进日志——每 tick 每席位恰一条 `Stop`，无空操作。
+    let log = CommandLog::open(&path_a, &sum_a.meta).expect("日志应可加载（头部/完整性校验通过）");
+    let records: Vec<_> = log.ticks().into_iter().map(|r| r.expect("open 已全量校验")).collect();
+    assert_eq!(records.len(), ticks as usize);
+    for (t, rec) in records.iter().enumerate() {
+        assert_eq!(rec.tick, t as u64, "账本按生效 tick 连续");
+        assert_eq!(rec.applied.len(), 2, "tick {t} 应有 2 条 echo 指令进日志");
+        assert!(rec.no_ops.is_empty(), "tick {t} 不应有空操作");
+        for cmd in &rec.applied {
+            assert_eq!(cmd.kind, CommandKind::Stop, "echo 只发无害 Stop");
+        }
+        assert_eq!((rec.applied[0].player, rec.applied[1].player), (0, 1), "规范序 player 升序");
+    }
+
+    // 三件套 ②：重放逐 tick 哈希一致（seed 取自日志头）。
+    let hashes = replay(&log, &cfg, &m0_map(), &m0_rules()).expect("回放不应失败");
+    assert_eq!(hashes, sum_a.hashes, "replay 必须逐 tick 哈希一致");
+
+    let _ = std::fs::remove_file(&path_a);
+    let _ = std::fs::remove_file(&path_b);
+}
+
+/// 内存连接全链路（决议 2 集成测试主路径）：`connect_memory` 挂载会话 →
+/// `recv_obs` 按 tick 拉占位观察帧（tick 递增、`you` = 席位号）→ echo `send`
+/// → `flush_to` 提交进引擎（会话校验同 TCP 路径）→ `step` → `append_tick`，
+/// 日志账本每席位每 tick 恰一条指令，且回放哈希逐 tick 一致。
+#[test]
+fn test_memory_connection_echo_chain() {
+    let cfg = EngineConfig::default();
+    let seed: u64 = 0x0123_4567_89AB_CDEF;
+    let ticks: u64 = 8;
+
+    let mut engine = Engine::new(cfg, seed, m0_map(), m0_rules()).expect("构造引擎不应失败");
+    let mut c0 = connect_memory(&mut engine, Session::bot_player(0)).expect("内存连接不应失败");
+    let mut c1 = connect_memory(&mut engine, Session::bot_player(1)).expect("内存连接不应失败");
+    let mut e0 = EchoBot::new(0);
+    let mut e1 = EchoBot::new(1);
+
+    let path = log_path("m0_mem_chain");
+    let mut log = CommandLog::create(&path, &m0_meta(seed, &cfg)).expect("创建日志不应失败");
+    let mut hashes = Vec::new();
+    for t in 0..ticks {
+        // 收观察（占位帧：tick 递增、you = 席位号；Task 18 填实真观察源）。
+        let o0 = c0.recv_obs().expect("recv_obs 不应失败");
+        assert_eq!((o0.tick, o0.you), (t, 0), "占位观察 tick 逐帧递增、you = 席位");
+        assert!(o0.entities.is_empty(), "M0 占位帧无实体");
+        let o1 = c1.recv_obs().expect("recv_obs 不应失败");
+        assert_eq!((o1.tick, o1.you), (t, 1));
+
+        // 发指令（echo：无害 Stop，seq 严格递增）。
+        c0.send(e0.reply(&o0)).expect("send 不应失败");
+        c1.send(e1.reply(&o1)).expect("send 不应失败");
+
+        // 宿主侧：提交进引擎（N=1）→ 步进 → 权威账本落盘。
+        c0.flush_to(&mut engine).expect("提交不应失败");
+        c1.flush_to(&mut engine).expect("提交不应失败");
+        engine.step();
+        let rec = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
+        assert_eq!(rec.applied.len(), 2, "tick {t} 每席位一条 echo 指令进日志");
+        log.append_tick(rec).expect("追加 tick 不应失败");
+        hashes.push(engine.state_hash());
+    }
+
+    // 回放哈希逐 tick 一致（内存链路产生的日志可复现）。
+    let opened = CommandLog::open(&path, &m0_meta(seed, &cfg)).expect("日志应可加载");
+    let replayed = replay(&opened, &cfg, &m0_map(), &m0_rules()).expect("回放不应失败");
+    assert_eq!(replayed, hashes, "内存链路日志回放必须逐 tick 哈希一致");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// echo Bot 指令契约：`seq` 严格递增（从 1 起）、`player` = 席位、`tick` 跟随观察。
+#[test]
+fn test_echo_bot_seq_strictly_increasing() {
+    let mut bot = EchoBot::new(3);
+    let obs = engine::Observation {
+        tick: 7,
+        you: 3,
+        entities: vec![],
+        economy: engine::EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+    };
+    let seqs: Vec<u64> = (0..3)
+        .map(|_| {
+            let cmd: PlayerCommand = bot.reply(&obs);
+            assert_eq!(cmd.player, 3);
+            assert_eq!(cmd.tick, 7, "cmd.tick 跟随观察（对齐提示字段）");
+            cmd.seq
+        })
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3], "seq 严格递增");
+}
