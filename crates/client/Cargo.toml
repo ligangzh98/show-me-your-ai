@@ -1,0 +1,13 @@
+[package]
+name = "client"
+version = "0.1.0"
+edition = "2021"
+
+# 顶视薄客户端：零模拟逻辑——权威状态全部来自引擎观察回包，预测只改渲染层。
+# `--connect` 走 bot_sdk TCP 连接层（复用）；`--embedded` 走 connect_memory +
+# 宿主线程（无宿主调试用，宿主 = engine 权威模拟，不属于客户端模拟逻辑）。
+[dependencies]
+bot_sdk = { path = "../bot_sdk" }
+engine = { path = "../engine" }
+protocol = { path = "../protocol" }
+macroquad = "0.4"
