@@ -1,0 +1,210 @@
+//! tick 循环：指令应用 → 电力结算 → 模拟步进 → 终局评估（顺序写死，勿改）。
+//!
+//! # 语义契约（规则变更 = 确定性破坏性变更）
+//!
+//! - **N = 1**：`submit` 只入队（[`crate::intake`]），[`Engine::step`] 开头把
+//!   「已生效 tick」（`tick_to_apply == world.tick`）的批次按 `player_id` → `seq`
+//!   升序生效——指令顺序绝不依赖网络到达序。
+//! - `step()` 顺序写死：① 应用排队指令 → ② 电力结算 → ③ 模拟步进（推进 tick
+//!   计数与 RNG）→ ④ 终局评估（唯一评估点：tick 末稳定状态）。
+//! - **每 tick 归档一条 [`TickRecord`]**（按生效 tick）：实际应用的指令序列 +
+//!   空操作占位。Task 5 指令日志直接复用，回放只看日志。
+//! - **逻辑时钟**由宿主注入（[`Engine::inject_now]`），引擎自身绝不读墙钟——
+//!   测试与生产同路径，可复现。
+//! - 定点溢出「debug 断言」语义落点：`step()` 结束时在执行算术的同一线程断言
+//!   `protocol::take_overflow_event() == false`（debug 构建 panic，release 记警告）。
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use protocol::PlayerCommand;
+
+use crate::hash::hash_state;
+use crate::intake::{self, NoOpRecord, PendingMap};
+use crate::rng::RngState;
+use crate::state::{MapState, WorldState};
+
+/// 引擎配置。默认值为协议常量：20 Hz、10ms 人类宽限、256 条/tick/席位、软超时 24000 tick。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineConfig {
+    pub tick_hz: u32,
+    pub grace_ms: u64,
+    pub cmd_cap_per_tick: u32,
+    pub soft_timeout_ticks: u64,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig { tick_hz: 20, grace_ms: 10, cmd_cap_per_tick: 256, soft_timeout_ticks: 24_000 }
+    }
+}
+
+/// 规则集占位。Task 8 在 `ruleset.rs` 建真表（`ItemId → {footprint, hp, cost, power, ...}`）
+/// 并接管此类型；本任务只按 [`Engine::new`] 签名持有，不消费任何字段。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ruleset {}
+
+/// 引擎构造失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitError {
+    /// 配置非法（如 `tick_hz == 0`：逻辑步长未定义）。
+    InvalidConfig(&'static str),
+}
+
+impl fmt::Display for InitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InitError::InvalidConfig(what) => write!(f, "引擎配置非法: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for InitError {}
+
+/// 一个 tick 的指令应用记录（挂**生效 tick**，不记到达墙钟）。
+/// Task 5 指令日志按 tick 逐条复用 [`Self::applied`]，[`Self::no_ops`] 为丢弃占位。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TickRecord {
+    pub tick: u64,
+    /// 实际生效的指令序列（`player_id` 升序 → 席位内 `seq` 升序）。
+    pub applied: Vec<PlayerCommand>,
+    /// 同 tick 被丢弃的指令占位（空操作，按 `(player, seq)` 规范序）。
+    pub no_ops: Vec<NoOpRecord>,
+}
+
+/// 权威引擎：唯一写世界的确定性模拟。
+pub struct Engine {
+    world: WorldState,
+    cfg: EngineConfig,
+    /// 规则集（Task 8 起被电力/生产/战斗消费；权威数值经 ruleset_hash 对外承诺）。
+    rules: Ruleset,
+    /// 待生效指令：键 `(tick_to_apply, player, seq)`，自然序即应用序。
+    pending: PendingMap,
+    /// 每 tick 应用记录（Task 5 日志按生效 tick 复用）。
+    applied_log: Vec<TickRecord>,
+    /// submit 期丢弃的空操作，step 时归档进当 tick 的 [`TickRecord`]。
+    pending_no_ops: Vec<NoOpRecord>,
+    /// 逻辑时钟（毫秒）。`inject_now` 注入；引擎自身绝不读墙钟。
+    now_ms: u64,
+}
+
+impl Engine {
+    /// 构造引擎：空玩家/空实体世界、RNG 播 `seed`、tick 从 0 开始、逻辑时钟 0。
+    pub fn new(
+        cfg: EngineConfig,
+        seed: u64,
+        map: MapState,
+        rules: Ruleset,
+    ) -> Result<Engine, InitError> {
+        if cfg.tick_hz == 0 {
+            return Err(InitError::InvalidConfig("tick_hz 必须 > 0"));
+        }
+        Ok(Engine {
+            world: WorldState {
+                tick: 0,
+                rng: RngState(seed),
+                players: BTreeMap::new(),
+                entities: BTreeMap::new(),
+                map,
+            },
+            cfg,
+            rules,
+            pending: BTreeMap::new(),
+            applied_log: Vec::new(),
+            pending_no_ops: Vec::new(),
+            now_ms: 0,
+        })
+    }
+
+    /// 提交指令入队（N = 1：不即时生效，下一 `step()` 的应用阶段按序生效）。
+    ///
+    /// 失败一律丢弃并记空操作：[`crate::intake::SubmitError::TooLate`] /
+    /// [`crate::intake::SubmitError::OverCap`] / [`crate::intake::SubmitError::DuplicateSeq`]。
+    /// `cmd.tick` 只是客户端对齐提示，判定不读它（设计：以引擎入队时刻为准）。
+    pub fn submit(&mut self, cmd: PlayerCommand) -> Result<(), crate::intake::SubmitError> {
+        let (player, seq) = (cmd.player, cmd.seq);
+        match intake::admit(&mut self.pending, &self.cfg, self.now_ms, self.world.tick, cmd) {
+            Ok(()) => Ok(()),
+            Err(reason) => {
+                self.pending_no_ops.push(NoOpRecord { player, seq, reason });
+                Err(reason.into())
+            }
+        }
+    }
+
+    /// 推进一个逻辑 tick。顺序写死：
+    /// ① 应用已生效 tick 的排队指令（`player_id` → `seq` 升序；超 cap 丢弃记空操作）
+    /// → ② 电力结算 → ③ 模拟步进（推进 tick 计数与 RNG）→ ④ 终局评估。
+    pub fn step(&mut self) {
+        // ① 应用已生效指令：顺序由队列键序保证，与到达序无关。
+        //    指令的语义效果由 Task 9-15 在 apply_command 内填充。
+        let tick = self.world.tick;
+        let (applied, mut no_ops) =
+            intake::drain(&mut self.pending, tick, self.cfg.cmd_cap_per_tick);
+        // 空操作归档序：submit 期丢弃（规范序）→ 应用期 cap 护栏丢弃。
+        let mut submit_no_ops = std::mem::take(&mut self.pending_no_ops);
+        submit_no_ops.sort_by_key(|n| (n.player, n.seq));
+        no_ops.append(&mut submit_no_ops);
+        for cmd in &applied {
+            apply_command(&mut self.world, cmd);
+        }
+        self.applied_log.push(TickRecord { tick, applied, no_ops });
+
+        // ② 电力结算（Task 11 实现 `settle_power(world, rules)`：每 tick 步进前
+        //    结算一次；建造中实体不计供需、建成下 tick 供电）。
+        settle_power(&mut self.world);
+
+        // ③ 模拟步进（Task 9-15 填充移动/采矿/生产/战斗；本任务只推进
+        //    tick 计数与 RNG 一次——每 tick 都动 RNG，空指令局哈希也逐 tick 前进）。
+        let _ = self.world.rng.next();
+        self.world.tick += 1;
+
+        // ④ 终局评估（Task 17 填充 `verdict::evaluate(world, resigned, disconnected)`：
+        //    唯一评估点 = tick 末稳定状态，所有败因齐套后一次性裁决；本任务留调用点）。
+
+        // 定点溢出「debug 断言」语义（Task 2 移交）：step() 结束时本线程
+        // 溢出事件必须为 false。take 无条件清旗标（release 也清），debug 断言，
+        // release 记警告——测试可断言「步进后旗标为 false」。
+        let overflowed = protocol::take_overflow_event();
+        debug_assert!(!overflowed, "step() 期间定点算术溢出（已饱和兜底，但溢出即口径破坏）");
+        if overflowed {
+            eprintln!("engine: step() 期间定点算术溢出（release 构建仅告警）");
+        }
+    }
+
+    /// 权威状态哈希（blake3，覆盖全部权威字段）。
+    pub fn state_hash(&self) -> [u8; 32] {
+        hash_state(&self.world)
+    }
+
+    /// 注入逻辑时钟（毫秒）。测试专用钩子（宿主同用）：引擎自身绝不读墙钟。
+    pub fn inject_now(&mut self, ms: u64) {
+        self.now_ms = ms;
+    }
+
+    /// 只读世界状态（观察/测试/回放校验用）。
+    pub fn world(&self) -> &WorldState {
+        &self.world
+    }
+
+    /// 逐 tick 指令应用记录（Task 5 日志复用）。
+    pub fn applied_log(&self) -> &[TickRecord] {
+        &self.applied_log
+    }
+
+    /// 只读规则集。
+    pub fn rules(&self) -> &Ruleset {
+        &self.rules
+    }
+}
+
+/// 指令应用语义（Task 9-15 填充：部署/移动/采矿/生产/攻击……）。
+/// 本任务只保证调用顺序 = `player_id` → `seq` 升序（与到达序无关）。
+fn apply_command(_world: &mut WorldState, _cmd: &PlayerCommand) {
+    // TODO(Task 9-15)：按 CommandKind 分派到各状态机；应用只发生在 tick 边界。
+}
+
+/// 电力结算（Task 11 实现：`settle_power(world, rules) -> PowerState`）。
+fn settle_power(_world: &mut WorldState) {
+    // TODO(Task 11)：每 tick 步进前结算供需；建造中实体不计供需、建成下 tick 供电。
+}

@@ -11,3 +11,7 @@ blake3 = "1"
 [[test]]
 name = "unit_deterministic"
 path = "tests/unit/deterministic.rs"
+
+[[test]]
+name = "integration_tick_loop"
+path = "tests/integration/tick_loop.rs"
