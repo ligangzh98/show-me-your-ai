@@ -377,8 +377,9 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
             }
         }
 
-        // 2. 输入 → 抽象事件（含 --demo 合成输入，走同一条 on_event 路径）。
-        let mut evs = collect_events();
+        // 2. 输入 → 抽象事件（每帧无条件推 Ev::Move，含无按键悬停——放置预览逐帧
+        //    跟随指针；--demo 时输入全为合成、真实设备事件不进状态机）。
+        let mut evs = if cfg.demo { Vec::new() } else { collect_events() };
         let mut fired: Vec<usize> = Vec::new();
         while cfg.demo && demo_next < DEMO_TIMELINE.len() {
             let el = demo_start.elapsed().as_millis() as u64;
@@ -457,15 +458,12 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
     }
 }
 
-/// macroquad 事件 → 抽象 [`Ev`]。
+/// macroquad 事件 → 抽象 [`Ev`]。指针移动**每帧无条件**转发（含无按键悬停），
+/// 放置预览/框选锚点才能逐帧跟随指针。
 fn collect_events() -> Vec<Ev> {
     let mut evs = Vec::new();
     let (mx, my) = mouse_position();
-    if is_mouse_button_down(MouseButton::Left) || is_mouse_button_down(MouseButton::Right) {
-        evs.push(Ev::Move(mx, my));
-    } else if is_mouse_button_released(MouseButton::Left) || is_mouse_button_released(MouseButton::Right) {
-        evs.push(Ev::Move(mx, my));
-    }
+    evs.push(Ev::Move(mx, my));
     for (btn, right) in [(MouseButton::Left, false), (MouseButton::Right, true)] {
         if is_mouse_button_pressed(btn) {
             evs.push(Ev::Down { x: mx, y: my, right });
@@ -687,8 +685,11 @@ fn demo_fire(
             ]
         }
         12 => {
-            me("按下左键起大框选（全选己方）");
-            vec![Ev::Down { x: sw * 0.15, y: sh * 0.2, right: false }]
+            me("Esc 退出放置模式 + 按下左键起大框选（全选己方）");
+            vec![
+                Ev::Esc,
+                Ev::Down { x: sw * 0.15, y: sh * 0.2, right: false },
+            ]
         }
         13 => {
             me("拖到大框选右下角（画面：框选矩形）");

@@ -258,8 +258,6 @@ pub struct QueueEntry {
     pub issued_tick: u64,
     /// 提交时己方同 kind 实体数（完成收敛基线）。
     pub own_count0: u32,
-    /// 已发 Place（建筑专用；发完即收敛）。
-    pub placed: bool,
 }
 
 /// 输入状态机 + 指令产出（`seq` 从 1 起严格递增）。
@@ -313,25 +311,35 @@ impl UiState {
     }
 
     /// 每帧同步：更新指令对齐 tick + 本地生产单收敛（渲染层账）。
+    ///
+    /// 收敛口径 = **按实体出现**（kind 计数增量）：建筑放置成功后观察中出现新己方
+    /// 该条目实体才算完成、清放置模式；`Place` 发出即销账会谎报（引擎静默拒不可见，
+    /// 见 README 已知协议限制）。Task 22 协议补全后改读权威队列/待放置字段。
     pub fn sync(&mut self, tick: u64, entities: &[EntityView], rules: &Ruleset) {
         self.tick = tick;
+        let _ = rules;
+        let mut completed_building: Option<ItemId> = None;
         self.queue.retain(|q| {
-            if q.placed {
-                return false;
-            }
             if tick.saturating_sub(q.issued_tick) > 1200 {
                 return false;
-            }
-            if q.category == ItemCategory::Building {
-                return true;
             }
             let own_now = entities
                 .iter()
                 .filter(|e| e.owner == self.slot && e.kind == q.item)
                 .count() as u32;
-            let _ = rules;
-            own_now <= q.own_count0
+            if own_now > q.own_count0 {
+                if q.category == ItemCategory::Building {
+                    completed_building = Some(q.item);
+                }
+                return false;
+            }
+            true
         });
+        if let Some(item) = completed_building {
+            if self.placing == Some(item) {
+                self.placing = None;
+            }
+        }
     }
 
     /// 构造一条席位指令（`seq` 严格递增；`tick` = 最近观察 tick 对齐提示）。
@@ -442,16 +450,15 @@ impl UiState {
             }
         }
         // 放置模式：点格尝试放置（非法 = 红框拒绝，不发指令）。
+        // **发 Place 后保留放置模式**：引擎对未建成/无待放置条目的 `Place` 静默拒
+        //（无回执），销账会谎报——保留预览供重试，观察出现新己方实体才收敛（`sync`）。
         if let Some(item) = self.placing {
             let at = screen_to_grid(&self.camera, view.screen, x, y);
             if placement_ok(view.map, view.rules, view.entities, item, &at) {
-                self.placing = None;
-                self.status = format!("place item {item} at ({}, {})", at.x, at.y);
-                for q in self.queue.iter_mut() {
-                    if q.item == item && q.category == ItemCategory::Building {
-                        q.placed = true;
-                    }
-                }
+                self.status = format!(
+                    "place item {item} at ({}, {}) sent - retry if refused, Esc to cancel",
+                    at.x, at.y
+                );
                 return vec![self.cmd(CommandKind::Place { item, at })];
             }
             self.status = format!("INVALID PLACE (red): item {item} at ({}, {}) - refused", at.x, at.y);
@@ -531,7 +538,6 @@ impl UiState {
                     category: ItemCategory::Building,
                     issued_tick: self.tick,
                     own_count0: count0,
-                    placed: false,
                 });
                 vec![self.cmd(CommandKind::Build { item })]
             }
@@ -548,7 +554,6 @@ impl UiState {
                     category: cat,
                     issued_tick: self.tick,
                     own_count0: count0,
-                    placed: false,
                 });
                 vec![self.cmd(CommandKind::Train { item })]
             }
@@ -752,14 +757,14 @@ mod tests {
         assert!(out.is_empty(), "非法放置必须拒绝");
         assert_eq!(u.placing, Some(2), "拒绝后仍在放置模式");
 
-        // 合法格（(4,4)-(5,5)）→ Place、退出放置模式。
+        // 合法格（(4,4)-(5,5)）→ Place 发出；**放置模式保留**（引擎可能静默拒，可重试）。
         let (px, py) = u.camera.world_to_screen(v.screen, 4.5, 4.5);
         let out = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
         assert!(matches!(
             &out[0].kind,
             CommandKind::Place { item, at } if *item == 2 && at == &GridPos { x: 4, y: 4 }
         ));
-        assert_eq!(u.placing, None);
+        assert_eq!(u.placing, Some(2), "发 Place 后保留放置模式（可重试）");
 
         let out = u.on_event(Ev::ResignKey, &v);
         assert_eq!(out[0].kind, CommandKind::Resign);
@@ -775,6 +780,66 @@ mod tests {
         assert!(matches!(&out[0].kind, CommandKind::Train { item } if *item == 3));
         assert!(!u.menu_open, "点条目后菜单关闭");
         assert_eq!(u.queue.len(), 2, "Build/Train 各记一条本地生产单");
+    }
+
+    /// 发 Place 后保留放置模式 + 条目「待放置」；可重发 Place；观察出现新己方
+    /// 该条目实体（kind 计数增量）→ 条目收敛完成 + 清放置模式。
+    #[test]
+    fn test_place_retry_until_entity_appears() {
+        let (m, r) = (map(), rules());
+        let ents = vec![ent(5, 0, 1, 1, 1)];
+        let mut u = ui(false);
+        let v = view(&m, &r, &ents);
+        // Build item 2 → 放置模式 + 待放置条目。
+        let _ = u.on_event(Ev::Key('b'), &v);
+        let rows = menu_rows(&r);
+        let (_, rect) = rows[1];
+        let out =
+            u.on_event(Ev::Down { x: rect.0 + 4.0, y: rect.1 + 4.0, right: false }, &v);
+        assert!(matches!(&out[0].kind, CommandKind::Build { item } if *item == 2));
+        assert_eq!(u.placing, Some(2));
+        assert_eq!(u.queue.len(), 1, "条目入账「待放置」");
+
+        // 合法格发 Place → 放置模式保留、条目不销账。
+        let (px, py) = u.camera.world_to_screen(v.screen, 4.5, 4.5);
+        let out = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        assert!(matches!(&out[0].kind, CommandKind::Place { .. }));
+        assert_eq!(u.placing, Some(2), "发 Place 后保留放置模式");
+        assert_eq!(u.queue.len(), 1, "条目仍在（待放置，不因 Place 销账）");
+
+        // 再点 = 重试 Place（引擎静默拒后可恢复）。
+        let out = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        assert!(matches!(&out[0].kind, CommandKind::Place { .. }), "可重发 Place");
+
+        // 观察出现新己方该条目建筑实体 → 收敛完成 + 清放置模式。
+        let mut ents2 = ents.clone();
+        ents2.push(ent(9, 0, 2, 4, 4));
+        u.sync(50, &ents2, &r);
+        assert!(u.queue.is_empty(), "实体出现 → 条目收敛");
+        assert_eq!(u.placing, None, "收敛后清放置模式");
+    }
+
+    /// 仅悬停移动（无按键）→ `ui.cursor` 逐帧更新、放置预览格随之变。
+    #[test]
+    fn test_hover_move_tracks_cursor_and_preview_cell() {
+        let (m, r) = (map(), rules());
+        let ents: Vec<EntityView> = Vec::new();
+        let mut u = ui(false);
+        let v = view(&m, &r, &ents);
+        u.placing = Some(2);
+        assert!(u.on_event(Ev::Move(640.0, 360.0), &v).is_empty(), "悬停不发指令");
+        assert_eq!(u.cursor, (640.0, 360.0));
+        assert_eq!(
+            screen_to_grid(&u.camera, v.screen, u.cursor.0, u.cursor.1),
+            GridPos { x: 2, y: 2 },
+            "预览格跟随指针（屏幕中心 = 相机格）"
+        );
+        let _ = u.on_event(Ev::Move(700.0, 360.0), &v);
+        assert_eq!(
+            screen_to_grid(&u.camera, v.screen, u.cursor.0, u.cursor.1),
+            GridPos { x: 5, y: 2 },
+            "预览格逐帧跟随（draw_ghost 同一换算）"
+        );
     }
 
     /// 旁观席位只读：任何输入事件都不产出指令（双保险其一）。
