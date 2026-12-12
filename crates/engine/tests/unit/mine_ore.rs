@@ -461,8 +461,8 @@ fn test_ruleset_hash_includes_mine_ore_fields() {
     assert_ne!(r5.hash(), h0, "is_refinery 必须计入 ruleset_hash");
 
     // 能力值非法拒载（capacity / amount_per_tick 必须 > 0）。
-    const BAD: &str = "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nmine_ore = { capacity = 0, amount_per_tick = 1 }\n";
+    const BAD: &str = "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nmine_ore = { capacity = 0, amount_per_tick = 1 }\n";
     assert!(Ruleset::from_toml(BAD).is_err(), "mine_ore.capacity = 0 必须拒载");
-    const BAD2: &str = "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nmine_ore = { capacity = 1, amount_per_tick = 0 }\n";
+    const BAD2: &str = "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nmine_ore = { capacity = 1, amount_per_tick = 0 }\n";
     assert!(Ruleset::from_toml(BAD2).is_err(), "mine_ore.amount_per_tick = 0 必须拒载");
 }

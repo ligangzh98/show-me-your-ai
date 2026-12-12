@@ -352,3 +352,50 @@ fn test_hash_tracks_progress_and_from_item() {
     }
     assert_ne!(hash_state(&w2), h0, "from_item 必须进哈希");
 }
+
+// ===========================================================================
+// 施工驱动（裁定）：每 tick +1、达 build_time 转「完成」（tick_construction）
+// ===========================================================================
+
+/// 施工驱动（裁定）：[`engine::tick_construction`] 每 tick `progress + 1`（饱和）、
+/// 达条目 `build_time` 触发「施工进度完成」——逐 tick 前进断言 + **完成边界断言**
+/// （恰 `build_time` tick）+ 完成态静止（完成态无回退边）+ `from_item` 原样保留
+/// + 非部署链实体零触碰。
+#[test]
+fn test_tick_construction_completes_at_build_time() {
+    let r = rules();
+    let map = blank_map(8, 8);
+    let mut w = world(vec![mcv(1, 0, 1, 1, 1_000), ent(2, 0, INFANTRY, 6, 6, 125, None)]);
+    apply_deploy(&map, &mut w, &r, 1).expect("部署应生效");
+    let build_time = r.items[&CONYARD].build_time;
+    assert_eq!(build_time, 100, "first.toml 建造厂施工时长钉死 100 tick");
+    let inf0 = w.entities[&2].clone();
+
+    // 逐 tick 前进：每 tick 恰 +1；前 build_time-1 个 tick 必须仍在建。
+    for t in 1..build_time {
+        engine::tick_construction(&mut w, &r);
+        match w.entities[&1].deploy {
+            Some(DeployState::BuildingUnderConstruction { progress, from_item }) => {
+                assert_eq!(progress, t as u32, "每 tick 恰 +1（第 {t} tick）");
+                assert_eq!(from_item, MCV, "from_item 全程保留来源 MCV");
+            }
+            other => panic!("第 {t} tick 必须仍在建: {other:?}"),
+        }
+        assert_eq!(w.entities[&2], inf0, "非部署链实体零触碰");
+    }
+
+    // 完成边界：第 build_time 个 tick 触发「施工进度完成」。
+    engine::tick_construction(&mut w, &r);
+    assert_eq!(
+        w.entities[&1].deploy,
+        Some(DeployState::BuildingComplete { from_item: MCV }),
+        "恰 build_time tick 后变「建造厂（完成）」，from_item 原样保留"
+    );
+
+    // 完成态静止：施工驱动只动在建态（完成态无回退边、进度不回绕）。
+    let h = hash_state(&w);
+    for _ in 0..5 {
+        engine::tick_construction(&mut w, &r);
+    }
+    assert_eq!(hash_state(&w), h, "完成态无转移（施工驱动只动在建态）");
+}

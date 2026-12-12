@@ -38,10 +38,11 @@
 use std::collections::BTreeMap;
 
 use engine::{
-    apply_enqueue, apply_place, on_building_destroyed, production_speed_permille, settle_power,
-    tick_production, CmdError, Entity, EntityId, Fixed, GridPos, ItemCategory, ItemId, MapData,
-    MapState, MinerPhase, MoveIntegrator, PlayerId, PlayerState, PowerState, QueueEntry, RngState,
-    Ruleset, WorldState, COORD_SCALE, POWER_SUFFICIENT_PERMILLE,
+    apply_enqueue, apply_place, complete_construction, on_building_destroyed,
+    production_speed_permille, settle_power, tick_production, CmdError, DeployState, Entity,
+    EntityId, Fixed, GridPos, ItemCategory, ItemId, MapData, MapState, MinerPhase, MoveIntegrator,
+    PlayerId, PlayerState, PowerState, QueueEntry, RngState, Ruleset, WorldState, COORD_SCALE,
+    POWER_SUFFICIENT_PERMILLE,
 };
 
 /// 真数据表（测试即校验仓库内数据文件可加载且自洽）。
@@ -56,6 +57,7 @@ const WAR_FACTORY: ItemId = 7;
 const INFANTRY: ItemId = 8;
 const VEHICLE: ItemId = 9;
 const MCV: ItemId = 1;
+const CONYARD: ItemId = 2;
 
 fn rules() -> Ruleset {
     Ruleset::from_toml(FIRST_TOML).expect("data/factions/first.toml 应加载")
@@ -88,6 +90,14 @@ fn ent(id: EntityId, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity 
         deploy: None,
         miner: None,
     }
+}
+
+/// 建造厂（完成）实体：生产前置（Building 类别）要求的「已完成生产建筑」。
+/// `deploy` 初值口径 = [`engine::initial_deploy_state`]（Conyard 类 → 完成态）。
+fn conyard_ent(id: EntityId, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity {
+    let mut e = ent(id, owner, kind, gx, gy);
+    e.deploy = Some(DeployState::BuildingComplete { from_item: kind });
+    e
 }
 
 /// 世界：席位 0（资金显式）+ 实体表。
@@ -131,7 +141,14 @@ fn test_production_building_destroyed_cancels_only_its_category_queue() {
     // （无 produces）；席位 1 作隔离对照。
     let mut w = world(
         10_000,
-        vec![ent(1, 0, BARRACKS, 0, 0), ent(2, 0, WAR_FACTORY, 4, 0), ent(3, 0, POWER_PLANT, 0, 4)],
+        vec![
+            ent(1, 0, BARRACKS, 0, 0),
+            ent(2, 0, WAR_FACTORY, 4, 0),
+            ent(3, 0, POWER_PLANT, 0, 4),
+            // 席位 1 的生产前置建筑（隔离对照席位同样可入队）。
+            ent(7, 1, BARRACKS, 0, 8),
+            ent(8, 1, WAR_FACTORY, 4, 8),
+        ],
     );
     w.players.insert(1, PlayerState { funds: 5_000 });
 
@@ -212,6 +229,7 @@ hp = 300
 cost = 7
 power = 0
 category = "vehicle"
+build_time = 1
 
 [[items]]
 id = 2
@@ -221,6 +239,7 @@ hp = 100
 cost = 5
 power = 0
 category = "building"
+build_time = 1
 
 [[items]]
 id = 3
@@ -231,6 +250,7 @@ cost = 5
 power = 0
 category = "building"
 produces = "vehicle"
+build_time = 1
 
 [[items]]
 id = 4
@@ -240,9 +260,23 @@ hp = 50
 cost = 2
 power = 0
 category = "vehicle"
+build_time = 1
+
+[[items]]
+id = 5
+name = "tiny_conyard"
+footprint = [2, 2]
+hp = 100
+cost = 5
+power = 0
+category = "building"
+produces = "building"
+is_conyard = true
+build_time = 5
 "#;
     let r = Ruleset::from_toml(DIFF_TOML).expect("差分夹具应加载");
-    let mut w = world(100, vec![]);
+    // 夹具生产建筑：tiny_conyard（Building 前置）+ tiny_factory（Vehicle 前置）。
+    let mut w = world(100, vec![conyard_ent(7, 0, 5, 0, 0), ent(8, 0, 3, 4, 0)]);
 
     // 2×2 单位 → 创建实体（footprint 启发式会误进 pending_placement）。
     apply_enqueue(&mut w, &r, 0, 1).expect("资金足够"); // −7
@@ -250,7 +284,7 @@ category = "vehicle"
         tick_production(&mut w, &r, &full_power());
     }
     assert!(w.pending_placement.is_empty(), "2×2 单位不得进 pending_placement（启发式证伪）");
-    assert_eq!(w.entities.get(&1).expect("2×2 单位完成出兵生成实体").kind, 1);
+    assert_eq!(w.entities.get(&9).expect("2×2 单位完成出兵生成实体").kind, 1);
 
     // 1×1 建筑 → 完成未放置（启发式会误生成实体）。
     apply_enqueue(&mut w, &r, 0, 2).expect("资金足够"); // −5
@@ -258,7 +292,7 @@ category = "vehicle"
         tick_production(&mut w, &r, &full_power());
     }
     assert_eq!(w.pending_placement, vec![(0, 2)], "1×1 建筑进 pending_placement（启发式证伪）");
-    assert_eq!(w.entities.len(), 1, "1×1 建筑完成不得生成实体");
+    assert_eq!(w.entities.len(), 3, "1×1 建筑完成不得生成实体（夹具 2 + 单位 1）");
 
     // 被毁判别同样按 produces 而非 footprint：2×2 单位被毁不碰队列、
     // 1×1 生产建筑（produces = Vehicle）被毁取消载具队列并退款。
@@ -283,7 +317,8 @@ fn test_production_queue_honor_low_power_penalty_with_floor() {
     let r = rules();
     let m = map_data();
     // 断电场景：只有精炼（−50 耗电）无电厂 → 供给 0、需求 50。
-    let mut w = world(1_000, vec![ent(1, 0, REFINERY, 0, 0)]);
+    // 建造厂（完成）夹具：生产前置（Building 类别）要求；其条目 power = 0 不影响断电口径。
+    let mut w = world(1_000, vec![ent(1, 0, REFINERY, 0, 0), conyard_ent(2, 0, CONYARD, 6, 0)]);
     apply_enqueue(&mut w, &r, 0, POWER_PLANT).expect("资金足够"); // −600，进建筑队列
 
     // 低电调制：减速到非零下限 250‰（1/4 速），不归零。
@@ -325,7 +360,9 @@ fn test_production_queue_honor_low_power_penalty_with_floor() {
 #[test]
 fn test_production_queue_speed_modulated_by_power() {
     let r = rules();
-    let mut w = world(10_000, vec![]);
+    // 夹具兵营（两席位各自的 Infantry 生产前置）；power 断言走手造 power 表，
+    // 与夹具条目电力无关。
+    let mut w = world(10_000, vec![ent(1, 0, BARRACKS, 0, 0), ent(2, 1, BARRACKS, 4, 0)]);
     w.players.insert(1, PlayerState { funds: 10_000 });
     apply_enqueue(&mut w, &r, 0, INFANTRY).expect("资金足够");
     apply_enqueue(&mut w, &r, 1, INFANTRY).expect("资金足够");
@@ -356,7 +393,7 @@ fn test_production_queue_speed_modulated_by_power() {
 fn test_completed_building_pending_placement_not_build_means() {
     let r = rules();
     let m = map_data();
-    let mut w = world(10_000, vec![]);
+    let mut w = world(10_000, vec![conyard_ent(1, 0, CONYARD, 4, 4)]);
     apply_enqueue(&mut w, &r, 0, BARRACKS).expect("资金足够"); // cost 500 → 500 tick
 
     for _ in 0..500 {
@@ -367,7 +404,7 @@ fn test_completed_building_pending_placement_not_build_means() {
     // 实体 `deploy` 域，未放置条目连实体都没有，数据结构层面即「不否决 rout」。
     assert!(q(&w, 0, ItemCategory::Building).is_empty());
     assert_eq!(w.pending_placement, vec![(0, BARRACKS)]);
-    assert!(w.entities.is_empty(), "完成未放置不得生成实体（不否决 rout）");
+    assert_eq!(w.entities.len(), 1, "完成未放置不得生成实体（除夹具建造厂外无新实体）");
 
     // 放不下（越界）→ 拒绝且条目保留可重试（Err 路径绝不动世界）。
     let err = apply_place(&mut w, &m, &r, 0, BARRACKS, GridPos { x: 7, y: 7 }).unwrap_err();
@@ -397,7 +434,8 @@ fn test_completed_building_pending_placement_not_build_means() {
 fn test_unit_completion_spawns_entity_with_miner_invariant() {
     let r = rules();
     // 席位 0 锚点实体（兵营 @ (2, 3)）：出兵点 = 席位最小 EntityId 实体锚点格。
-    let mut w = world(10_000, vec![ent(1, 0, BARRACKS, 2, 3)]);
+    // 车厂夹具（Vehicle 生产前置，id 2）。
+    let mut w = world(10_000, vec![ent(1, 0, BARRACKS, 2, 3), ent(2, 0, WAR_FACTORY, 6, 3)]);
     // 两条类别队列**并行推进**：矿车（载具队列，1400 tick）、步兵（步兵队列，
     // 200 tick）——步兵先完成先出兵。
     apply_enqueue(&mut w, &r, 0, MINER).expect("资金足够"); // cost 1400
@@ -412,14 +450,14 @@ fn test_unit_completion_spawns_entity_with_miner_invariant() {
     assert!(w.queues.is_empty(), "两条类别队列各自完成清空");
 
     // 步兵先出兵（200 tick 先完成）：`miner: None`（无 mine_ore）。
-    let inf_e = w.entities.get(&2).expect("步兵先出兵生成实体");
+    let inf_e = w.entities.get(&3).expect("步兵先出兵生成实体");
     assert_eq!(inf_e.kind, INFANTRY);
     assert_eq!(inf_e.hp, 125, "满血出厂");
     assert_eq!(inf_e.deploy, None);
     assert_eq!(inf_e.miner, None);
 
     // 矿车：`miner: Some`（mine_ore 有值 → `initial_miner_state` 建不变量）。
-    let miner_e = w.entities.get(&3).expect("矿车出兵生成实体");
+    let miner_e = w.entities.get(&4).expect("矿车出兵生成实体");
     assert_eq!(miner_e.owner, 0);
     assert_eq!(miner_e.kind, MINER);
     assert_eq!(miner_e.hp, 600, "满血出厂");
@@ -443,7 +481,7 @@ fn test_unit_completion_spawns_entity_with_miner_invariant() {
     assert_eq!(inf_e.pos_y, Fixed(3 * COORD_SCALE));
     assert_eq!(miner_e.pos_x, Fixed(2 * COORD_SCALE));
     assert_eq!(miner_e.pos_y, Fixed(3 * COORD_SCALE));
-    assert_eq!(w.next_entity_id, 4, "两次出兵取 2/3，水位前进到 4");
+    assert_eq!(w.next_entity_id, 5, "两次出兵取 3/4，水位前进到 5");
 }
 
 // ===========================================================================
@@ -453,7 +491,8 @@ fn test_unit_completion_spawns_entity_with_miner_invariant() {
 #[test]
 fn test_enqueue_deducts_cost_per_category_queue_and_validation() {
     let r = rules();
-    let mut w = world(1_000, vec![]);
+    // 夹具生产前置：兵营（Infantry）+ 建造厂（完成）（Building）。
+    let mut w = world(1_000, vec![ent(1, 0, BARRACKS, 0, 0), conyard_ent(2, 0, CONYARD, 4, 0)]);
     apply_enqueue(&mut w, &r, 0, INFANTRY).expect("资金足够"); // −200
     apply_enqueue(&mut w, &r, 0, POWER_PLANT).expect("资金足够"); // −600
 
@@ -492,11 +531,82 @@ fn test_enqueue_deducts_cost_per_category_queue_and_validation() {
         Err(CmdError::InsufficientFunds { player: 0 }),
         "资金不足拒绝"
     );
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, VEHICLE),
+        Err(CmdError::NoProductionBuilding { player: 0, item: VEHICLE }),
+        "生产前置：无车厂不得训载具（不入队不扣钱）"
+    );
     assert_eq!(apply_enqueue(&mut w, &r, 0, 99), Err(CmdError::UnknownItem { item: 99 }));
     assert_eq!(apply_enqueue(&mut w, &r, 7, INFANTRY), Err(CmdError::NoSuchPlayer { player: 7 }));
     assert_eq!(w.players[&0].funds, funds_before, "Err 路径绝不动世界");
     assert_eq!(q(&w, 0, ItemCategory::Infantry).len(), 2);
     assert_eq!(q(&w, 0, ItemCategory::Building).len(), 1);
+}
+
+// ===========================================================================
+// 生产前置（裁定）：对应类别须有「已完成」生产建筑，在建期间语义失败拒绝
+// ===========================================================================
+
+/// `Build`/`Train` 生产前置（裁定）：对应类别（[`ItemDef::produces`]）须有
+/// **已完成**生产建筑——无生产建筑拒绝；建造厂**在建期间拒绝**（不入队不扣
+/// 资金，「部署后变为建造厂（完成）才能展开建造」）；`complete_construction`
+/// 后放行；他席位生产建筑不计入（归属过滤）。全程 `Err` 绝不动世界。
+#[test]
+fn test_enqueue_requires_completed_producer_building() {
+    let r = rules();
+    let mut w = world(10_000, vec![ent(1, 0, POWER_PLANT, 0, 0)]);
+
+    // 无建造厂：Building 类别一律拒绝（不入队不扣钱）。
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, POWER_PLANT),
+        Err(CmdError::NoProductionBuilding { player: 0, item: POWER_PLANT }),
+        "无已完成建造厂不得造建筑"
+    );
+    assert_eq!(w.players[&0].funds, 10_000, "拒绝不扣钱");
+    assert!(w.queues.is_empty(), "拒绝不入队");
+
+    // 建造厂（在建）：同样拒绝——在建期间 Build 语义失败。
+    w.entities.insert(2, {
+        let mut e = ent(2, 0, CONYARD, 4, 0);
+        e.deploy = Some(DeployState::BuildingUnderConstruction { progress: 9, from_item: MCV });
+        e
+    });
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, REFINERY),
+        Err(CmdError::NoProductionBuilding { player: 0, item: REFINERY }),
+        "在建期间 Build 语义失败拒绝（不入队不扣资金）"
+    );
+    assert_eq!(w.players[&0].funds, 10_000, "在建拒绝不扣钱");
+
+    // 归属过滤：他席位的建造厂不算数。
+    w.players.insert(1, PlayerState { funds: 10_000 });
+    w.entities.insert(3, conyard_ent(3, 1, CONYARD, 8, 0));
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, POWER_PLANT),
+        Err(CmdError::NoProductionBuilding { player: 0, item: POWER_PLANT }),
+        "他席位生产建筑不计入"
+    );
+
+    // 施工完成 → 放行：`complete_construction` 后 Build 可入队（扣全款）。
+    complete_construction(&mut w, 2).expect("在建 → 完成");
+    assert_eq!(apply_enqueue(&mut w, &r, 0, REFINERY), Ok(()), "完成后可 Build");
+    assert_eq!(w.players[&0].funds, 10_000 - 2_000, "放行后扣全款");
+
+    // 单位类别同理：无兵营/车厂拒绝（放置即完成的普通建筑放行）。
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, INFANTRY),
+        Err(CmdError::NoProductionBuilding { player: 0, item: INFANTRY }),
+        "无兵营不得训步兵"
+    );
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, MINER),
+        Err(CmdError::NoProductionBuilding { player: 0, item: MINER }),
+        "无车厂不得训载具"
+    );
+    w.entities.insert(4, ent(4, 0, BARRACKS, 0, 8));
+    assert_eq!(apply_enqueue(&mut w, &r, 0, INFANTRY), Ok(()), "兵营（放置即完成）放行");
+    w.entities.insert(5, ent(5, 0, WAR_FACTORY, 4, 8));
+    assert_eq!(apply_enqueue(&mut w, &r, 0, MINER), Ok(()), "车厂（放置即完成）放行");
 }
 
 // ===========================================================================

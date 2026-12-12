@@ -89,6 +89,9 @@ impl std::error::Error for InitError {
 pub struct TickRecord {
     pub tick: u64,
     /// 实际生效的指令序列（`player_id` 升序 → 席位内 `seq` 升序）。
+    /// **`applied` = 注入世界的指令（含语义空转），非成功断言**（裁定）：
+    /// 语义失败（资金不足/地形非法/生产前置等）也按规范序在此留痕（效果为空），
+    /// 回放按同序重执行、同世界下同结果——确定性不受损。
     pub applied: Vec<PlayerCommand>,
     /// 同 tick 被丢弃的指令占位（空操作，按 `(player, seq)` 规范序）。
     pub no_ops: Vec<NoOpRecord>,
@@ -267,13 +270,17 @@ impl Engine {
         }
         self.applied_log.push(TickRecord { tick, applied, no_ops });
 
-        // ② 模拟步进（Task 14/15 填充移动/战斗；生产 Task 12、矿车 Task 10 已接）：
+        // ② 模拟步进（Task 14/15 填充移动/战斗；施工驱动 Task 13、生产 Task 12、
+        //    矿车 Task 10 已接）：tick_construction 推进部署链施工（每 tick +1，
+        //    达 `build_time` 转「建造厂（完成）」——完成的建筑自下一 tick 的 ⓪
+        //    计入电力、且 ① 的生产前置从下一 tick 起放行）；
         //    tick_miners 驱动 MineOre 自动闭环（模拟步进阶段，与 ① 指令应用阶段分开；
         //    干预边界入口 apply_miner_order 属 ① 指令应用，见下 apply_command）；
         //    tick_production 推进「席位 × 类别」队列（取 ⓪ 结算值低电调制；完成
         //    出兵创建实体 / 进 pending_placement——实体/放置都在 ⓪ 之后出现，
         //    自下一 tick 的 ⓪ 计入电力）；随后推进 tick 计数与 RNG 一次——每 tick
         //    都动 RNG，空指令局哈希也逐 tick 前进。
+        crate::deploy::tick_construction(&mut self.world, &self.rules);
         crate::economy::mining::tick_miners(&mut self.world, &self.rules);
         crate::economy::production::tick_production(&mut self.world, &self.rules, &power);
         self.power = Some(power);
@@ -341,9 +348,11 @@ impl Engine {
 ///
 /// **归属过滤（实体寻址红线）**：实体类指令只对 `cmd.player` **自己**的实体生效
 /// （越权/不存在的 `EntityId` 静默跳过——绝不冒充他人单位，也不为垃圾 id 报错
-/// 中断整批）。语义校验失败（资金不足/地形非法/转移表源态不符）整体拒绝、
-/// 世界不动（[`crate::deploy::CmdError`] 口径）；指令仍按规范序记录在
-/// [`TickRecord::applied`]（生效 = 已走应用路径，不承诺有世界效果）。
+/// 中断整批）。语义校验失败（资金不足/地形非法/转移表源态不符/生产前置）整体
+/// 拒绝、世界不动（[`crate::deploy::CmdError`] 口径）；指令仍按规范序记录在
+/// [`TickRecord::applied`]——**`applied` = 注入世界的指令（含语义空转），非成功
+/// 断言**（裁定：回放按同序重执行、同世界下同结果，确定性不受损；
+/// 「被拒反馈给 Bot」属协议增强后置）。
 ///
 /// 单位类指令（`Move`/`Attack`/`Stop`/`Mine`）对选择集内每个自有实体：先过
 /// 干预边界（矿车自动采矿的接管/恢复，非矿车透明），再记

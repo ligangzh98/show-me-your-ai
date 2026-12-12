@@ -205,6 +205,10 @@ fn test_ruleset_hash_includes_scale_constants() {
     let mut r = base.clone();
     r.items.get_mut(&MCV).expect("MCV 条目应存在").hp += 1;
     assert_ne!(r.hash(), h0, "条目数值必须计入 ruleset_hash");
+
+    let mut r = base.clone();
+    r.items.get_mut(&CONYARD).expect("建造厂条目应存在").build_time += 1;
+    assert_ne!(r.hash(), h0, "build_time 必须计入 ruleset_hash");
 }
 
 /// 开局资金数据驱动 + 计入 `ruleset_hash`（影响胜负的数值，决议 5/设计
@@ -327,6 +331,23 @@ fn test_ruleset_loads_first_faction_toml() {
     let cy = r.items.get(&CONYARD).expect("建造厂条目应存在");
     assert!(cy.is_conyard);
     assert_eq!(cy.build_method(), Some(BuildMethod::Conyard));
+    assert_eq!(cy.build_time, 100, "建造厂施工时长钉死 100 tick（部署链消费）");
+    assert_eq!(mcv.build_time, 1, "非部署链条目 build_time 不消费（数据占位 1）");
+    // build_time 取值契约（必填、≥ 1）：缺字段/违例值一律拒载。
+    assert!(
+        Ruleset::from_toml(
+            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\n"
+        )
+        .is_err(),
+        "build_time 缺字段必须拒载"
+    );
+    assert!(
+        Ruleset::from_toml(
+            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 0\n"
+        )
+        .is_err(),
+        "build_time = 0 必须拒载（施工时长 ≥ 1）"
+    );
     // 非建造手段条目无类别（兵营/车厂类）。
     let infantry = r.items.get(&INFANTRY).expect("步兵条目应存在");
     assert_eq!(infantry.build_method(), None);

@@ -1,9 +1,10 @@
 //! M1 经济回归（确定性自检「替换升级」——**不再允许空日志**）：
 //!
-//! - `test_m1_replay_economic_log`：含**真实经济/生产指令**（部署 → 造精炼 →
-//!   放置 → 出矿车 → 干预边界 Move/Mine/Stop）的对局日志**两跑逐 tick 哈希全等**
-//!   （三件套①）+ **回放逐 tick 哈希全等**（三件套②）+ 日志账本非空且指令全谱
-//!   可见（M0 骨架日志不得充当 M1 证据）。
+//! - `test_m1_replay_economic_log`：含**真实经济/生产指令**（部署 → 等施工完成 →
+//!   造电厂/精炼/车厂 → 放置 → 出矿车 → 干预边界 Move/Mine/Stop，含一条在建期
+//!   **语义空转** Build）的对局日志**两跑逐 tick 哈希全等**（三件套①）+
+//!   **回放逐 tick 哈希全等**（三件套②）+ 日志账本非空且指令全谱可见
+//!   （M0 骨架日志不得充当 M1 证据）。
 //! - M1 验收闸（成功标准 1 上半程：基地车部署 → 采矿 → 造建筑）由引擎脚本
 //!   跑通：断言经济闭环结果（资金上涨、矿脉递减）。
 //!
@@ -29,9 +30,10 @@ const CONYARD: ItemId = 2;
 const POWER_PLANT: ItemId = 3;
 const REFINERY: ItemId = 4;
 const MINER: ItemId = 5;
+const WAR_FACTORY: ItemId = 7;
 
-/// 对局长度（tick）：脚本最后一条指令在 4006，其后 ~440 tick 让采矿闭环多轮入账。
-const TICKS: u64 = 4_450;
+/// 对局长度（tick）：脚本最后一条指令在 6106，其后 ~440 tick 让采矿闭环多轮入账。
+const TICKS: u64 = 6_550;
 
 fn rules() -> Ruleset {
     Ruleset::from_toml(FIRST_TOML).expect("data/factions/first.toml 应可加载")
@@ -46,43 +48,54 @@ fn log_path(name: &str) -> PathBuf {
 }
 
 /// 经济脚本（确定性：只依赖 tick 序号与固定实体 id；id 分配 = 地图 initial
-/// 0/1 → 放置电厂 2 → 放置精炼 3 → 出兵矿车 4）。
+/// 0/1 → 放置电厂 2 → 放置精炼 3 → 放置车厂 4 → 出兵矿车 5）。
 ///
 /// tick 账（`submit` 后同 tick `step()` 生效；生产 tick = 生效起每步 ② 一次、
-/// `total = cost × 1000`；电力口径：电厂 +100 供、精炼 −50 耗 → 造矿车仍充足档）：
-/// - 0：`Deploy{unit: 0}`（MCV → 建造厂（在建））；
-/// - 1：`Build{power_plant}`（全款 600；生产 tick 1..600）；
-/// - 601：`Place{power_plant, (16, 29)}`（600 tick 完成进 pending）；
-/// - 602：`Build{refinery}`（全款 2000；生产 tick 602..2601）；
-/// - 2602：`Place{refinery, (18, 29)}`；
-/// - 2603：`Train{miner}`（全款 1400；生产 tick 2603..4002）；
-/// - 4003..4006：矿车（id 4）干预边界全谱（必办项② 语义入日志）——
+/// `total = cost × 1000`；电力口径：电厂 +100 供、精炼 −50 / 车厂 −30 耗 →
+/// 造矿车仍充足档；生产前置（裁定）：造建筑须建造厂（完成）、训载具须车厂）：
+/// - 0：`Deploy{unit: 0}`（MCV → 建造厂（在建）；施工每 tick +1、100 tick 完成）；
+/// - 50：`Build{refinery}`——**语义空转**（建造厂在建期间生产前置拒绝；
+///   `applied` 留痕、不入队不扣款，裁定「applied = 注入世界的指令、非成功断言」）；
+/// - 100：`Build{power_plant}`（全款 600；生产 tick 100..699）；
+/// - 700：`Place{power_plant, (16, 29)}`（放置电厂 id 2）；
+/// - 701：`Build{refinery}`（全款 2000；生产 tick 701..2700）；
+/// - 2701：`Place{refinery, (18, 29)}`（id 3）；
+/// - 2702：`Build{war_factory}`（全款 2000；生产 tick 2702..4701）；
+/// - 4702：`Place{war_factory, (22, 29)}`（id 4）；
+/// - 4703：`Train{miner}`（全款 1400；生产 tick 4703..6102）；
+/// - 6103..6106：矿车（id 5）干预边界全谱（必办项② 语义入日志）——
 ///   `Move`（接管）→ `Mine{target: (9, 29)}`（指定矿区重设）→ `Stop`（接管）
 ///   → `Mine{无目标}`（恢复自动）。
 fn script(t: u64) -> Option<CommandKind> {
     match t {
         0 => Some(CommandKind::Deploy { unit: 0 }),
-        1 => Some(CommandKind::Build { item: POWER_PLANT }),
-        601 => Some(CommandKind::Place {
+        50 => Some(CommandKind::Build { item: REFINERY }),
+        100 => Some(CommandKind::Build { item: POWER_PLANT }),
+        700 => Some(CommandKind::Place {
             item: POWER_PLANT,
             at: GridPos { x: 16, y: 29 },
         }),
-        602 => Some(CommandKind::Build { item: REFINERY }),
-        2_602 => Some(CommandKind::Place {
+        701 => Some(CommandKind::Build { item: REFINERY }),
+        2_701 => Some(CommandKind::Place {
             item: REFINERY,
             at: GridPos { x: 18, y: 29 },
         }),
-        2_603 => Some(CommandKind::Train { item: MINER }),
-        4_003 => Some(CommandKind::Move {
-            units: vec![4],
+        2_702 => Some(CommandKind::Build { item: WAR_FACTORY }),
+        4_702 => Some(CommandKind::Place {
+            item: WAR_FACTORY,
+            at: GridPos { x: 22, y: 29 },
+        }),
+        4_703 => Some(CommandKind::Train { item: MINER }),
+        6_103 => Some(CommandKind::Move {
+            units: vec![5],
             to: GridPos { x: 13, y: 29 },
         }),
-        4_004 => Some(CommandKind::Mine {
-            units: vec![4],
+        6_104 => Some(CommandKind::Mine {
+            units: vec![5],
             target: Some(GridPos { x: 9, y: 29 }),
         }),
-        4_005 => Some(CommandKind::Stop { units: vec![4] }),
-        4_006 => Some(CommandKind::Mine { units: vec![4], target: None }),
+        6_105 => Some(CommandKind::Stop { units: vec![5] }),
+        6_106 => Some(CommandKind::Mine { units: vec![5], target: None }),
         _ => None,
     }
 }
@@ -139,14 +152,19 @@ fn test_m1_replay_economic_log() {
     assert_eq!(records.len(), TICKS as usize);
     let applied_total: usize = records.iter().map(|r| r.applied.len()).sum();
     assert!(applied_total >= 8, "经济日志不得为空（实际生效 {applied_total} 条）");
-    for t in [0u64, 1, 601, 602, 2_602, 2_603, 4_003, 4_004, 4_005, 4_006] {
+    for t in [0u64, 50, 100, 700, 701, 2_701, 2_702, 4_702, 4_703, 6_103, 6_104, 6_105, 6_106] {
         assert_eq!(records[t as usize].applied.len(), 1, "tick {t} 应恰一条脚本指令进日志");
         assert!(records[t as usize].no_ops.is_empty(), "tick {t} 不应有空操作");
     }
     assert_eq!(records[0].applied[0].kind, CommandKind::Deploy { unit: 0 }, "部署进日志");
     assert_eq!(
-        records[4_004].applied[0].kind,
-        CommandKind::Mine { units: vec![4], target: Some(GridPos { x: 9, y: 29 }) },
+        records[50].applied[0].kind,
+        CommandKind::Build { item: REFINERY },
+        "语义空转（在建期间被拒的 Build）也按规范序留痕（applied = 注入世界的指令）"
+    );
+    assert_eq!(
+        records[6_104].applied[0].kind,
+        CommandKind::Mine { units: vec![5], target: Some(GridPos { x: 9, y: 29 }) },
         "干预边界指令（指定矿区）进日志"
     );
 
@@ -166,9 +184,10 @@ fn test_m1_economic_loop_funds_net_rise() {
     let path = log_path("loop");
     let (_hashes, funds) = run_and_log(&path, TICKS);
     let r = rules();
-    // 部署→造电厂/精炼→出矿车净扣 4000（600 + 2000 + 1400）；采矿入账 =
-    // 满载整车（capacity = 500）的整数倍。
-    let base = r.starting_funds - 4_000;
+    // 部署→等施工完成→造电厂/精炼/车厂→出矿车净扣 6000（600 + 2000 + 2000 +
+    // 1400；t=50 的在建期 Build 是语义空转、不扣款）；采矿入账 = 满载整车
+    //（capacity = 500）的整数倍。
+    let base = r.starting_funds - 6_000;
     let mined = funds - base;
     assert!(mined >= 1_500, "至少 3 车满载入账（实际 {mined}）");
     assert_eq!(mined % 500, 0, "卸货按满载整车入账（capacity = 500 的整数倍，实际 {mined}）");

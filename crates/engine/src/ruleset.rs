@@ -6,7 +6,8 @@
 //!   [`BTreeMap`]（`ItemId` 升序即编码序，无哈希表迭代）。
 //! - **`ruleset_hash` 覆盖全部条目字段 + 数值换算常量 + 惩罚档位/下限 + 开局资金**（[`Ruleset::coord_scale`] /
 //!   [`Ruleset::hp_scale`] / [`Ruleset::money_scale`] / [`Ruleset::tick_hz`] /
-//!   [`Ruleset::low_power_floor_permille`] / [`Ruleset::starting_funds`]）：换算常量与影响胜负的惩罚数值变更
+//!   [`Ruleset::low_power_floor_permille`] / [`Ruleset::starting_funds`] /
+//!   [`ItemDef::build_time`]）：换算常量与影响胜负的惩罚数值变更
 //!   即规则破坏性变更，哈希必须变——握手/日志头靠它防「Bot 按旧规则写、引擎按
 //!   新规则跑」（Task 6 移交点验，测试 `test_ruleset_hash_includes_scale_constants`、
 //!   `test_low_power_floor_ruleset_data_and_hash` 钉死）。
@@ -102,8 +103,14 @@ pub struct ItemDef {
     pub category: ItemCategory,
     /// 生产建筑标记「我产哪类」（建造厂→Building、兵营→Infantry、车厂→Vehicle）；
     /// 非生产建筑/单位为 `None`。被毁时按该类别取消队列并退款
-    /// （[`crate::economy::production::on_building_destroyed`]）。
+    /// （[`crate::economy::production::on_building_destroyed`]）；生产前置
+    /// （[`crate::economy::production::apply_enqueue`]）也按它找「对应类别生产建筑」。
     pub produces: Option<ItemCategory>,
+    /// 施工完成所需 tick（**部署链**消费：建造厂（在建）每 tick 进度 +1，
+    /// `progress ≥ build_time` 即「施工进度完成」→ 建造厂（完成），
+    /// 见 [`crate::deploy::tick_construction`]）。`from_toml` 校验 **≥ 1**
+    /// （违例拒载）；非部署链条目该值不参与模拟（仍入 [`Ruleset::hash`]）。
+    pub build_time: u64,
     /// 武器（无则 None）。
     pub weapon: Option<WeaponDef>,
     /// 精炼/回收建筑：矿车卸货点（`MineOre` 自动循环的返程目标）。
@@ -242,6 +249,8 @@ struct ItemFile {
     /// 生产建筑「我产哪类」（缺省 = `None` = 非生产）。
     #[serde(default)]
     produces: Option<ItemCategory>,
+    /// 施工完成所需 tick（必填，校验 ≥ 1；见 [`ItemDef::build_time`]）。
+    build_time: u64,
     #[serde(default)]
     weapon: Option<WeaponFile>,
     #[serde(default)]
@@ -301,6 +310,10 @@ impl Ruleset {
             if it.cost < 0 {
                 return Err(RulesetError::InvalidDef { item, reason: "cost 不得为负" });
             }
+            // 施工时长取值契约（≥ 1）：0 tick 完成 = 部署即建成，拒载。
+            if it.build_time == 0 {
+                return Err(RulesetError::InvalidDef { item, reason: "build_time 必须 ≥ 1" });
+            }
             if let Some(m) = &it.mine_ore {
                 if m.capacity == 0 {
                     return Err(RulesetError::InvalidDef { item, reason: "mine_ore.capacity 必须 > 0" });
@@ -321,6 +334,7 @@ impl Ruleset {
                     is_conyard: it.is_conyard,
                     category: it.category,
                     produces: it.produces,
+                    build_time: it.build_time,
                     weapon: it.weapon.map(|w| WeaponDef {
                         damage: w.damage,
                         range: w.range,
@@ -371,6 +385,7 @@ impl Ruleset {
                     put_u8(&mut out, category_tag(c));
                 }
             }
+            put_u64(&mut out, def.build_time);
             match &def.weapon {
                 None => put_bool(&mut out, false),
                 Some(w) => {
@@ -396,8 +411,9 @@ impl Ruleset {
 
 /// 域分隔前缀：标识 `ruleset_hash` 编码结构与版本（条目增 `is_refinery`/`mine_ore`
 /// 载荷 → v2；顶层增 `low_power_floor_permille` 低电惩罚下限 → v3；条目增
-/// `category`/`produces` 显式类别 → v4；顶层增 `starting_funds` 开局资金 → v5）。
-const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v5";
+/// `category`/`produces` 显式类别 → v4；顶层增 `starting_funds` 开局资金 → v5；
+/// 条目增 `build_time` 施工时长 → v6）。
+const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v6";
 
 // ---- 规范化编码：定长大端（与 `hash.rs` 同纪律）----
 

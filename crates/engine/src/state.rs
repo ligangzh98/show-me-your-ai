@@ -46,7 +46,8 @@ pub enum DeployState {
     McvMobile,
     /// 建造厂（在建）：带血量与施工进度，可被攻击。
     BuildingUnderConstruction {
-        /// 施工进度（整数；推进量由生产系统供给，饱和不回绕）。
+        /// 施工进度（整数；[`crate::deploy::tick_construction`] 每 tick +1、
+        /// 饱和不回绕；达条目 [`crate::ruleset::ItemDef::build_time`] 转完成态）。
         progress: u32,
         /// 来源 MCV 条目 id（部署前的 `kind`）：取消回退用它还原条目。
         from_item: ItemId,

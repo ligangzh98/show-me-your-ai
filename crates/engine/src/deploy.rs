@@ -5,7 +5,7 @@
 //! | 从 | 触发 | 到 | 入口 |
 //! |----|------|----|------|
 //! | 可机动基地车 | 部署指令生效（tick 边界） | 建造厂（在建） | [`apply_deploy`] |
-//! | 建造厂（在建） | 施工进度完成 | 建造厂（完成） | [`complete_construction`] |
+//! | 建造厂（在建） | 施工进度完成（每 tick +1，达 `build_time`） | 建造厂（完成） | [`tick_construction`] → [`complete_construction`] |
 //! | 建造厂（在建） | 玩家取消（非致命中断） | 可机动基地车（带当前血量回退） | [`apply_cancel_deploy`] |
 //! | 建造厂（在建）或（完成） | 血量归零（被击毁） | 实体消失 | [`apply_damage`] |
 //! | 建造厂（完成） | —— | 第一版**无**回退边 | （边不存在） |
@@ -61,6 +61,9 @@ pub enum CmdError {
     NoDeployTarget { id: EntityId },
     /// 条目属建造手段类（[`BuildMethod`]），第一版禁产第二基地车/第二建造厂。
     NotProducible { item: ItemId },
+    /// 生产前置失败：该席位无条目所属类别的**已完成**生产建筑（在建不计，
+    /// 见 [`crate::economy::production::apply_enqueue`]）。
+    NoProductionBuilding { player: PlayerId, item: ItemId },
     /// 资金不足（入队需一次性扣全款）。
     InsufficientFunds { player: PlayerId },
     /// 该席位无此条目的完成未放置建筑（`pending_placement` 无匹配条目）。
@@ -81,6 +84,9 @@ impl fmt::Display for CmdError {
             }
             CmdError::NotProducible { item } => {
                 write!(f, "条目 {item} 属建造手段类，第一版禁产第二基地")
+            }
+            CmdError::NoProductionBuilding { player, item } => {
+                write!(f, "席位 {player} 无条目 {item} 所属类别的已完成生产建筑（在建不计）")
             }
             CmdError::InsufficientFunds { player } => write!(f, "席位 {player} 资金不足"),
             CmdError::NoPendingPlacement { player, item } => {
@@ -207,7 +213,7 @@ pub fn apply_cancel_deploy(
     Ok(())
 }
 
-/// 施工进度推进（骨架钩子：推进量由生产系统 Task 12 按 tick 供给）。
+/// 施工进度推进（单一写点供 [`tick_construction`] 调用：每 tick +`amount`）。
 ///
 /// 仅在建态可推进；进度**饱和不回绕**（确定性整数），返回推进后的新进度。
 /// 「施工完成」是独立边（[`complete_construction`]），本函数不做完成判定。
@@ -226,9 +232,39 @@ pub fn advance_construction(
     }
 }
 
+/// 施工驱动（`Engine::step` ② 模拟步进阶段每 tick 一次，唯一时钟供给方）：
+/// 在建实体（[`DeployState::BuildingUnderConstruction`]）进度 **每 tick +1**
+///（饱和），`progress ≥` 所在条目 [`crate::ruleset::ItemDef::build_time`] 即触发
+/// 「施工进度完成」边（[`complete_construction`] → [`DeployState::BuildingComplete`]，
+/// `from_item` 原样保留、`kind` 已是建造厂条目不变）。
+///
+/// 完成的建造厂自**下一 tick** 的 ⓪ 计入电力（⓪ 先于 ② = 结构性事实，
+/// 结算不追补）；生产前置（[`crate::economy::production::apply_enqueue`]）
+/// 在 ① 判「已完成」——同 tick ① 先于 ②，故完成当 tick 的 ① 仍见在建（拒绝）。
+/// 条目缺失属不变量违例，防御性不完成（确定性不破坏）。
+pub fn tick_construction(world: &mut WorldState, rules: &Ruleset) {
+    let ids: Vec<EntityId> = world.entities.keys().copied().collect();
+    for id in ids {
+        let (progress, kind) = {
+            let Some(e) = world.entities.get_mut(&id) else { continue };
+            let Some(DeployState::BuildingUnderConstruction { progress, .. }) = &mut e.deploy
+            else {
+                continue;
+            };
+            *progress = progress.saturating_add(1);
+            (*progress, e.kind)
+        };
+        let Some(def) = rules.items.get(&kind) else { continue };
+        if u64::from(progress) >= def.build_time {
+            let _ = complete_construction(world, id);
+        }
+    }
+}
+
 /// 边 2：建造厂（在建） --施工进度完成--> 建造厂（完成）。
 ///
-/// 完成判定（何时算「施工完成」）由生产系统 Task 12 供给；本函数只做转移，
+/// 完成判定（`progress ≥` 条目 [`crate::ruleset::ItemDef::build_time`]）由
+/// [`tick_construction`] 每 tick 供给推进并触发；本函数只做转移，
 /// `from_item`（来源 MCV 条目）随变体**原样保留**。
 /// 完成态无回退边（对完成态调用一律 [`CmdError::WrongState`]）。
 pub fn complete_construction(world: &mut WorldState, id: EntityId) -> Result<(), CmdError> {

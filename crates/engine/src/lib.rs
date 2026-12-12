@@ -21,7 +21,7 @@ pub mod state;
 
 pub use deploy::{
     advance_construction, apply_cancel_deploy, apply_damage, apply_deploy, complete_construction,
-    initial_deploy_state, CmdError,
+    initial_deploy_state, tick_construction, CmdError,
 };
 pub use economy::mining::{apply_miner_order, initial_miner_state, tick_miners};
 pub use economy::power::{

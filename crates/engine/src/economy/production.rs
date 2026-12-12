@@ -40,7 +40,13 @@
 //!   调用**（需按 `id` 解析归属席位）；实体已不在 → 防御性无操作。
 //! - **第一版禁产建造手段类**（设计：数据校验禁生产项产出第二基地车/第二建造厂）：
 //!   [`apply_enqueue`] 拒绝 [`crate::ruleset::BuildMethod`] 类条目
-//!   （[`CmdError::NotProducible`]）。校验失败一律整体拒绝、绝不动世界。
+//!   （[`CmdError::NotProducible`]）；**生产前置**（裁定）：对应类别须有**已完成**
+//!   生产建筑（[`CmdError::NoProductionBuilding`]，在建期间 Build/Train 语义失败
+//!   拒绝、不入队不扣资金）。校验失败一律整体拒绝、绝不动世界。
+//! - **`TickRecord::applied` = 注入世界的指令（含语义空转），非成功断言**（裁定）：
+//!   语义失败（资金不足/地形非法/生产前置等）的指令仍按 `player_id` → `seq`
+//!   规范序记入 `applied`（回放按同序重执行、同世界下同结果，确定性不受损），
+//!   效果为空；「被拒反馈给 Bot」属协议增强后置。
 //! - **确定性**：队列按 `(PlayerId, ItemCategory)` 键升序推进（席位按 `PlayerId`
 //!   升序、同席位按类别升序）；无随机、无浮点、不读 RNG
 //!   （RNG 由 `Engine::step` 独占推进）。队列（键 + item/进度/总量与 FIFO 序）、
@@ -56,7 +62,7 @@ use crate::economy::mining::initial_miner_state;
 use crate::economy::power::{production_speed_permille, PowerState};
 use crate::map::{can_place, MapData};
 use crate::ruleset::{ItemCategory, ItemDef, Ruleset};
-use crate::state::{MoveIntegrator, QueueEntry, WorldState};
+use crate::state::{DeployState, MoveIntegrator, QueueEntry, WorldState};
 
 /// 生产总量换算：进度单位 = ‰资金（`total = max(cost × 1000, 1)`）。
 /// 全速（1000‰/tick）1 tick 推进 1 资金当量、`cost` tick 完成；下限 250‰ → 4 倍时长。
@@ -117,8 +123,16 @@ fn create_entity(
 ///
 /// 校验顺序写死（失败整体拒绝、绝不动世界）：席位存在 → 条目存在 →
 /// **非建造手段类**（[`CmdError::NotProducible`]，第一版禁产第二基地）→
+/// **生产前置**（对应类别须有**已完成**生产建筑，[`CmdError::NoProductionBuilding`]）→
 /// 资金足够（[`CmdError::InsufficientFunds`]）→ 一次性扣全款、追加该类别队尾。
 /// 条目 `total = max(cost × 1000, 1)`（‰资金进度单位，见模块契约）。
+///
+/// **生产前置（决策裁定）**：`Build`/`Train` 要求该席位存在条目所属类别的
+/// **已完成**生产建筑——判别走 [`crate::ruleset::ItemDef::produces`]（建造厂
+/// `→ Building`、兵营 `→ Infantry`、车厂 `→ Vehicle`），「已完成」= 不在
+/// [`crate::state::DeployState::BuildingUnderConstruction`]（普通建筑放置即完成、
+/// 恒满足；实际只约束建造厂链：**在建期间 Build/Train 语义失败拒绝**，不入队
+/// 不扣资金，待建造厂「施工进度完成」后放行）。
 pub fn apply_enqueue(
     world: &mut WorldState,
     rules: &Ruleset,
@@ -129,10 +143,16 @@ pub fn apply_enqueue(
     if def.build_method().is_some() {
         return Err(CmdError::NotProducible { item });
     }
+    if !world.players.contains_key(&player) {
+        return Err(CmdError::NoSuchPlayer { player });
+    }
+    if !has_completed_producer(world, rules, player, def.category) {
+        return Err(CmdError::NoProductionBuilding { player, item });
+    }
     let cost = def.cost;
     let category = def.category;
     {
-        let p = world.players.get_mut(&player).ok_or(CmdError::NoSuchPlayer { player })?;
+        let p = world.players.get_mut(&player).expect("席位已证存在");
         if p.funds < cost {
             return Err(CmdError::InsufficientFunds { player });
         }
@@ -144,6 +164,22 @@ pub fn apply_enqueue(
         .or_default()
         .push_back(QueueEntry { item, progress: 0, total: entry_total(cost) });
     Ok(())
+}
+
+/// 生产前置判定：该席位存在条目 `category` 对应的**已完成**生产建筑
+///（[`crate::ruleset::ItemDef::produces`] == 类别、不在建；普通建筑放置即完成）。
+/// 实体按 `EntityId` 升序遍历（`BTreeMap` 自然序，确定性）。
+fn has_completed_producer(
+    world: &WorldState,
+    rules: &Ruleset,
+    player: PlayerId,
+    category: ItemCategory,
+) -> bool {
+    world.entities.values().any(|e| {
+        e.owner == player
+            && rules.items.get(&e.kind).and_then(|d| d.produces) == Some(category)
+            && !matches!(e.deploy, Some(DeployState::BuildingUnderConstruction { .. }))
+    })
 }
 
 /// 生产队列步进（`Engine::step` ② 模拟步进阶段，取 ⓪ 电力结算值调制）。
