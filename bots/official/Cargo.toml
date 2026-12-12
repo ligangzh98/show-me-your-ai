@@ -1,0 +1,10 @@
+[package]
+name = "official"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bot_sdk = { path = "../../crates/bot_sdk" }
+engine = { path = "../../crates/engine" }
+protocol = { path = "../../crates/protocol" }
+serde_json = "1"

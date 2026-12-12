@@ -1,0 +1,100 @@
+//! 官方 Bot 入口（**进程外、真实 TCP 公开协议**）：连接 → 握手逐字段校验 →
+//! 收 [`Observation`] → [`OfficialBot`] 大脑 → 发 [`PlayerCommand`]。
+//!
+//! 用法：`official --addr <host:port> --slot <u8> --map <map.toml>`
+//!
+//! 公平性红线（设计反目标「官方在引擎内开挂」）：本入口与第三方 Bot 走
+//! **同一条** [`bot_sdk::connect`] 公开协议（NDJSON + 握手），`engine` 只用于
+//! 握手元数据（`ENGINE_VERSION` / [`engine::load_data`] → `ruleset_hash` /
+//! `map_hash`，与 `bot_sdk` echo_bot 同口径）——大脑（[`official::OfficialBot`]）
+//! 零 `engine` 依赖，只见过滤观察。宿主侧配套见
+//! `cargo run -p engine --bin tcp_host`（对手可以是任意语言的第三方 Bot，
+//! 如 `bots/examples/python_miner`）。
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use bot_sdk::{connect, BotError};
+use engine::{load_data, ENGINE_VERSION};
+use protocol::{Handshake, Role, COORD_SCALE, HP_SCALE, MONEY_SCALE};
+
+use official::OfficialBot;
+
+fn usage() -> &'static str {
+    "用法: official --addr <host:port> --slot <u8> --map <map.toml>"
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut addr: Option<String> = None;
+    let mut slot: Option<u8> = None;
+    let mut map_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next = args.get(i + 1).cloned();
+        match (flag, next) {
+            ("--addr", Some(v)) => addr = Some(v),
+            ("--slot", Some(v)) => {
+                match v.parse::<u8>() {
+                    Ok(v) => slot = Some(v),
+                    Err(_) => return fail(&format!("--slot 需要 u8: {v}")),
+                }
+            }
+            ("--map", Some(v)) => map_path = Some(PathBuf::from(v)),
+            _ => return fail(&format!("未知旗标或缺参数值: {flag}\n{}", usage())),
+        }
+        i += 2;
+    }
+    let (Some(addr), Some(slot), Some(map_path)) = (addr, slot, map_path) else {
+        return fail(usage());
+    };
+
+    // 握手元数据取自同一份数据表（换算常量随协议契约；哈希随内容）——
+    // 与宿主不一致会被 verify_handshake 拒连，这是预期行为。
+    let (map, rules) = match load_data(&map_path) {
+        Ok(d) => d,
+        Err(e) => return fail(&format!("装载数据表失败: {e}")),
+    };
+    let hs = Handshake {
+        engine_version: ENGINE_VERSION.to_string(),
+        ruleset_hash: rules.hash(),
+        map_hash: map.hash(),
+        coord_scale: COORD_SCALE as u32,
+        hp_scale: HP_SCALE as u32,
+        money_scale: MONEY_SCALE as u32,
+        tick_hz: rules.tick_hz,
+        slot,
+        role: Role::Player,
+    };
+
+    let mut conn = match connect(&addr, &hs) {
+        Ok(c) => c,
+        Err(e) => return fail(&format!("连接宿主失败: {e}")),
+    };
+    eprintln!("[official] 席位 {slot} 已连接 {addr}（握手逐字段校验通过）");
+
+    let mut bot = OfficialBot::new(slot);
+    loop {
+        match conn.recv_obs() {
+            Ok(Some(obs)) => {
+                for cmd in bot.on_observation(&obs) {
+                    if let Err(e) = conn.send(cmd) {
+                        return fail(&e.to_string());
+                    }
+                }
+            }
+            // TCP 阻塞读不返回「暂无帧」（防御分支）。
+            Ok(None) => continue,
+            // 对端关闭 = 正常收尾（宿主结束对局）。
+            Err(BotError::UnexpectedEnd) => return ExitCode::SUCCESS,
+            Err(e) => return fail(&e.to_string()),
+        }
+    }
+}
+
+fn fail(msg: &str) -> ExitCode {
+    eprintln!("official: {msg}");
+    ExitCode::FAILURE
+}

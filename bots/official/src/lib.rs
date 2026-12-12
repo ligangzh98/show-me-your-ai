@@ -1,0 +1,375 @@
+//! `official` —— 官方 AI（**弱水平：能采能造能推**）与进程外 Bot 入口。
+//!
+//! # 公平性红线（设计反目标「官方在引擎内开挂」）
+//!
+//! - **大脑 [`OfficialBot`] 零 `engine` 依赖**：只消费 [`protocol::Observation`]
+//!   过滤观察、只产出 [`protocol::PlayerCommand`]——与第三方 Bot 同一公开面，
+//!   绝无内部世界状态入口。
+//! - **入口 `src/main.rs` 走 [`bot_sdk::connect`] 真实 TCP 公开协议**（NDJSON
+//!   线格式 + 握手逐字段校验）；`engine` 只用于握手元数据（`ENGINE_VERSION` /
+//!   `load_data` → `ruleset_hash` / `map_hash`，与 `bot_sdk` echo_bot 同口径），
+//!   不触碰模拟内部。
+//! - 同权限验证见 `tests/third_party_api.rs`
+//!   （`test_third_party_bot_follows_public_observation_api`）。
+//!
+//! # AI 水平（决议 1：弱但完整）
+//!
+//! 简单状态机，无寻路脑、无微操：**部署基地车 → 按序建造
+//! （电厂→精炼→兵营→战车工厂）→ 出矿车（自动采矿）→ 步兵/载具攒一队后
+//! `Attack` 推向敌方**（敌方实体坐标来自观察）。生产语义遵守指令纪律：
+//! `seq` 严格递增、选择集只放己方单位、发数一律协议整数。
+
+use protocol::{
+    CommandKind, EntityId, EntityView, GridPos, ItemId, Observation, PlayerCommand, PlayerId,
+};
+
+/// 条目 id（`data/factions/first.toml` 第一阵营数据表；弱 AI 按表硬编码）。
+pub mod items {
+    use protocol::ItemId;
+
+    pub const MCV: ItemId = 1;
+    pub const CONYARD: ItemId = 2;
+    pub const POWER_PLANT: ItemId = 3;
+    pub const REFINERY: ItemId = 4;
+    pub const MINER: ItemId = 5;
+    pub const BARRACKS: ItemId = 6;
+    pub const WAR_FACTORY: ItemId = 7;
+    pub const INFANTRY: ItemId = 8;
+    pub const VEHICLE: ItemId = 9;
+}
+
+use items::*;
+
+/// 建造顺序（决议 1：电厂→精炼→兵营→车厂；条目 + 造价，`first.toml` 口径）。
+/// 顺序串行：前一建筑**放置完成**才发下一个 `Build`（建筑队列本就串行推进，
+/// 串行发令不损失吞吐，且资金确认启发式只在无矿车收入的阶段才精确）。
+const BUILD_ORDER: [(ItemId, i64); 4] = [
+    (POWER_PLANT, 600),
+    (REFINERY, 2000),
+    (BARRACKS, 500),
+    (WAR_FACTORY, 2000),
+];
+
+/// 矿车目标数量（经济底线；训练优先于军备）。
+const MINER_TARGET: usize = 2;
+/// 矿车造价（`first.toml`）。
+const MINER_COST: i64 = 1400;
+/// 步兵 / 载具造价（`first.toml`）。
+const INFANTRY_COST: i64 = 200;
+const VEHICLE_COST: i64 = 700;
+
+/// `Build` 探测间隔（tick）：发令后资金未按价扣除（前置未就绪/资金不足被拒）
+/// 就按此间隔重试。
+const PROBE_EVERY: u64 = 20;
+/// 放置试投间隔（tick）与次数上限（超限回到探测态兜底重来——弱 AI 接受
+/// 极小概率重复入队）。
+const PLACE_EVERY: u64 = 10;
+const PLACE_MAX: u32 = 40;
+/// 生产完成估算余量（tick）。
+const EST_MARGIN: u64 = 5;
+/// Train 节流（tick/条）。
+const TRAIN_EVERY: u64 = 20;
+/// 推进触发的最小队容与刷新间隔（tick）。
+const PUSH_MIN: usize = 6;
+const PUSH_REFRESH: u64 = 400;
+/// 部署重试间隔（tick；部署被地形拒时重试）。
+const DEPLOY_RETRY: u64 = 40;
+
+/// 单阶段建造状态（弱 AI 的局部生产模型——观察面没有生产队列/完成未放置，
+/// 只能按「资金扣款确认 + 完成时间估算 + 实体出现收敛」推断，同客户端队列账口径）。
+#[derive(Debug)]
+struct BuildStage {
+    /// 已发 `Build` 的 tick（`None` = 未发/被拒已清零）。
+    sent_at: Option<u64>,
+    /// 发 `Build` 那一帧的己方资金（确认扣款用：本阶段前无矿车收入，
+    /// 扣款是唯一资金变化）。
+    funds_then: i64,
+    /// 扣款已被观察到 = 生产中。
+    confirmed: bool,
+    /// 生产完成估算 tick（满速 = 造价 tick；低电 ×4 = 生产地板 250‰ 口径）。
+    ready_est: u64,
+    /// 放置试投计数与下次试投 tick。
+    place_attempts: u32,
+    next_action: u64,
+}
+
+impl BuildStage {
+    fn fresh() -> Self {
+        BuildStage {
+            sent_at: None,
+            funds_then: 0,
+            confirmed: false,
+            ready_est: 0,
+            place_attempts: 0,
+            next_action: 0,
+        }
+    }
+}
+
+/// 官方 AI 大脑（**零 `engine` 依赖**：只看 [`Observation`]、只发 [`PlayerCommand`]）。
+pub struct OfficialBot {
+    player: PlayerId,
+    seq: u64,
+    /// 建造阶段游标（`0..BUILD_ORDER.len()`；全部落地后只出兵推进）。
+    stage: usize,
+    st: BuildStage,
+    /// 放置候选格游标（环绕基地的确定性格点序列）。
+    cell_cursor: usize,
+    /// Train / 部署 / 推进节流。
+    next_train: u64,
+    next_deploy: u64,
+    next_push: u64,
+    /// 上次推进的目标与队容（变化才重发 `Attack`，日志不刷屏）。
+    push_target: Option<EntityId>,
+    push_army_len: usize,
+    /// 最后一次见到的敌方格位（无敌可见时的推进退路；第一版全图可见少走）。
+    last_enemy: Option<(i32, i32)>,
+}
+
+impl OfficialBot {
+    pub fn new(player: PlayerId) -> OfficialBot {
+        OfficialBot {
+            player,
+            seq: 0,
+            stage: 0,
+            st: BuildStage::fresh(),
+            cell_cursor: 0,
+            next_train: 0,
+            next_deploy: 0,
+            next_push: 0,
+            push_target: None,
+            push_army_len: 0,
+            last_enemy: None,
+        }
+    }
+
+    /// 收一帧观察，产出本 tick 要发的指令（可多条；`seq` 严格递增）。
+    pub fn on_observation(&mut self, obs: &Observation) -> Vec<PlayerCommand> {
+        let mut out = Vec::new();
+        let counts = own_counts(obs, self.player);
+        self.tick_deploy(obs, &counts, &mut out);
+        self.tick_build(obs, &counts, &mut out);
+        self.tick_train(obs, &counts, &mut out);
+        self.tick_push(obs, &counts, &mut out);
+        out
+    }
+
+    fn cmd(&mut self, tick: u64, kind: CommandKind) -> PlayerCommand {
+        self.seq += 1;
+        PlayerCommand { player: self.player, seq: self.seq, tick, kind }
+    }
+
+    /// 部署链：有 MCV 且无建造厂 → `Deploy`（被地形拒则按间隔重试）。
+    fn tick_deploy(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
+        if counts.get(CONYARD) > 0 {
+            return;
+        }
+        if obs.tick < self.next_deploy {
+            return;
+        }
+        let Some(mcv) = obs
+            .entities
+            .iter()
+            .find(|e| e.owner == self.player && e.kind == MCV)
+        else {
+            return;
+        };
+        out.push(self.cmd(obs.tick, CommandKind::Deploy { unit: mcv.id }));
+        self.next_deploy = obs.tick + DEPLOY_RETRY;
+    }
+
+    /// 建造链：探测 `Build`（资金按价扣除确认）→ 到点环绕基地试 `Place`
+    /// （实体出现收敛进下一阶段）。
+    fn tick_build(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
+        if self.stage >= BUILD_ORDER.len() {
+            return;
+        }
+        let (item, cost) = BUILD_ORDER[self.stage];
+        // 已放置 → 进下一阶段（阶段状态清零）。
+        if counts.get(item) > 0 {
+            self.stage += 1;
+            self.st = BuildStage::fresh();
+            return;
+        }
+        // 生产前置：该席位须有**已完成**建造厂（在建期间 Build 会被拒）。
+        // 弱 AI 不可见建造厂施工态，被拒不报错、按间隔重试即可。
+        let has_conyard = counts.get(CONYARD) > 0;
+        let funds = obs.economy.funds;
+        match (self.st.sent_at, self.st.confirmed) {
+            (None, _) => {
+                if obs.tick >= self.st.next_action && has_conyard && funds >= cost {
+                    out.push(self.cmd(obs.tick, CommandKind::Build { item }));
+                    self.st.sent_at = Some(obs.tick);
+                    self.st.funds_then = funds;
+                    self.st.next_action = obs.tick + PROBE_EVERY;
+                }
+            }
+            (Some(sent), false) => {
+                if funds <= self.st.funds_then - cost {
+                    // 扣款确认 = 生产开始（本阶段前无矿车/无收入源）。
+                    self.st.confirmed = true;
+                    let powered = obs.economy.power_supply >= obs.economy.power_demand;
+                    let speed_ticks = (if powered { cost } else { cost * 4 }) as u64;
+                    self.st.ready_est = sent + speed_ticks + EST_MARGIN;
+                } else if obs.tick >= self.st.next_action {
+                    // 视为被拒（建造厂在建/资金不足）→ 重新探测。
+                    self.st.sent_at = None;
+                    self.st.next_action = obs.tick + PROBE_EVERY;
+                }
+            }
+            (Some(_), true) => {
+                if self.st.place_attempts >= PLACE_MAX {
+                    // 兜底重来（弱 AI：可能重复入队，可接受）。
+                    self.st = BuildStage::fresh();
+                    self.st.next_action = obs.tick + PROBE_EVERY;
+                } else if obs.tick >= self.st.ready_est && obs.tick >= self.st.next_action {
+                    let at = self.next_cell(self.base_anchor(obs));
+                    out.push(self.cmd(obs.tick, CommandKind::Place { item, at }));
+                    self.st.place_attempts += 1;
+                    self.st.next_action = obs.tick + PLACE_EVERY;
+                }
+            }
+        }
+    }
+
+    /// 训练：矿车优先（经济底线），其后步兵/载具交替攒队。
+    fn tick_train(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
+        if obs.tick < self.next_train {
+            return;
+        }
+        let funds = obs.economy.funds;
+        // ① 矿车（Train Vehicle：战车工厂产载具类）。
+        if counts.get(WAR_FACTORY) > 0 && counts.get(MINER) < MINER_TARGET as u64
+            && funds >= MINER_COST + 200
+        {
+            out.push(self.cmd(obs.tick, CommandKind::Train { item: MINER }));
+            self.next_train = obs.tick + TRAIN_EVERY;
+            return;
+        }
+        // ② 军备：矿车未满编前留足矿车预算（reserve），满编后正常攒。
+        let reserve = if counts.get(MINER) < MINER_TARGET as u64 { MINER_COST * 2 } else { 800 };
+        let army = counts.get(INFANTRY) + counts.get(VEHICLE);
+        let (item, cost, ok) = if army % 2 == 0 {
+            (INFANTRY, INFANTRY_COST, counts.get(BARRACKS) > 0)
+        } else {
+            (VEHICLE, VEHICLE_COST, counts.get(WAR_FACTORY) > 0)
+        };
+        if ok && funds >= cost + reserve {
+            out.push(self.cmd(obs.tick, CommandKind::Train { item }));
+            self.next_train = obs.tick + TRAIN_EVERY;
+        }
+    }
+
+    /// 推进：攒队后向**观察到的**最近敌方实体 `Attack`（交战系统自行追击开火）；
+    /// 目标死亡/队容变化才重发（刷新间隔兜底）。
+    fn tick_push(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
+        let army: Vec<EntityId> = obs
+            .entities
+            .iter()
+            .filter(|e| e.owner == self.player && (e.kind == INFANTRY || e.kind == VEHICLE))
+            .map(|e| e.id)
+            .collect();
+        if counts.get(INFANTRY) + counts.get(VEHICLE) < PUSH_MIN as u64 {
+            self.push_target = None;
+            return;
+        }
+        let anchor = self.last_enemy.unwrap_or_else(|| self.base_anchor(obs));
+        let enemy = obs
+            .entities
+            .iter()
+            .filter(|e| e.owner != self.player)
+            .min_by_key(|e| {
+                (e.pos_x - i64::from(anchor.0) * 1024).abs()
+                    + (e.pos_y - i64::from(anchor.1) * 1024).abs()
+            })
+            .map(|e| (e.id, grid_of(e)));
+        match enemy {
+            Some((target, cell)) => {
+                self.last_enemy = Some(cell);
+                let army_len = army.len();
+                let changed = self.push_target != Some(target) || self.push_army_len != army_len;
+                if (changed || obs.tick >= self.next_push) && !army.is_empty() {
+                    out.push(self.cmd(
+                        obs.tick,
+                        CommandKind::Attack { units: army, target },
+                    ));
+                    self.push_target = Some(target);
+                    self.push_army_len = army_len;
+                    self.next_push = obs.tick + PUSH_REFRESH;
+                }
+            }
+            None => {
+                // 无敌可见：向最后敌位 `Move`（真雾战后生效；第一版全图可见少走）。
+                if let Some((x, y)) = self.last_enemy {
+                    if obs.tick >= self.next_push && !army.is_empty() {
+                        out.push(self.cmd(
+                            obs.tick,
+                            CommandKind::Move {
+                                units: army,
+                                to: GridPos { x, y },
+                            },
+                        ));
+                        self.next_push = obs.tick + PUSH_REFRESH;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 基地锚点格（己方建造厂；无则首个己方实体）：放置格序列环绕它生成。
+    fn base_anchor(&self, obs: &Observation) -> (i32, i32) {
+        let pick = |kinds: &[ItemId]| {
+            obs.entities
+                .iter()
+                .find(|e| e.owner == self.player && kinds.contains(&e.kind))
+                .map(grid_of)
+        };
+        pick(&[CONYARD])
+            .or_else(|| pick(&[MCV]))
+            .unwrap_or((0, 0))
+    }
+
+    /// 放置候选格：锚点周围 [-6..=6] 步长 3 的 24 格确定性序列（间距 3 ≥ 最大
+    /// footprint 3×2），按曼哈顿距离、(y, x) 字典序稳定排序，游标循环。
+    /// 地形/占地非法的格由引擎拒绝（保留待放条目），换格重试即收敛。
+    fn next_cell(&mut self, (ax, ay): (i32, i32)) -> GridPos {
+        let mut cells = Vec::with_capacity(24);
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                cells.push((ax + dx * 3, ay + dy * 3));
+            }
+        }
+        cells.sort_by_key(|&(x, y)| ((x - ax).abs() + (y - ay).abs(), y, x));
+        let (x, y) = cells[self.cell_cursor % cells.len()];
+        self.cell_cursor += 1;
+        GridPos { x, y }
+    }
+}
+
+/// 己方各类实体计数（`kind` = 条目 id）。
+struct Counts(std::collections::BTreeMap<ItemId, u64>);
+
+impl Counts {
+    fn get(&self, item: ItemId) -> u64 {
+        self.0.get(&item).copied().unwrap_or(0)
+    }
+}
+
+fn own_counts(obs: &Observation, player: PlayerId) -> Counts {
+    let mut map = std::collections::BTreeMap::new();
+    for e in obs.entities.iter().filter(|e| e.owner == player) {
+        *map.entry(e.kind).or_insert(0u64) += 1;
+    }
+    Counts(map)
+}
+
+/// 实体 → 逻辑格（坐标定点：`COORD_SCALE` = 1024/格；向零截断同引擎口径）。
+fn grid_of(e: &EntityView) -> (i32, i32) {
+    (
+        (e.pos_x.div_euclid(1024)) as i32,
+        (e.pos_y.div_euclid(1024)) as i32,
+    )
+}

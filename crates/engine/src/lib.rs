@@ -2,7 +2,8 @@
 //!
 //! 本 crate 建立权威世界状态（[`state`]）、确定性 RNG（[`rng`]）、状态哈希（[`hash`]）、
 //! tick 循环 + 指令入队（[`engine`]、[`intake`]）、指令日志/回放（[`log`]）、
-//! 会话边界（[`session`]：角色权限、角色宽限、观察背压）与无头宿主装配（[`host`]）；
+//! 会话边界（[`session`]：角色权限、角色宽限、观察背压）与无头宿主装配（[`host`]）
+//! 与 TCP 宿主（[`tcp_host`]：进程外 Bot 真实 socket 对战的宿主侧）；
 //! 观察过滤（[`observe`]：按 slot 过滤的观察管线 + 经济摘要，官方/第三方 Bot
 //! 同一过滤 API，公平性红线）、地图数据表/放置校验（[`map`]）、规则数据表/`ruleset_hash`（[`ruleset`]）、
 //! 经济系统（[`economy`]：矿车自动采集、电力结算、生产队列/被毁退款）、
@@ -26,6 +27,7 @@ pub mod rng;
 pub mod ruleset;
 pub mod session;
 pub mod state;
+pub mod tcp_host;
 pub mod verdict;
 
 pub use combat::{apply_damage, damage_after_armor, tick_combat};
@@ -63,5 +65,6 @@ pub use state::{
     DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, QueueEntry,
     WorldState,
 };
+pub use tcp_host::run_tcp_host;
 pub use verdict::rout::has_build_means;
 pub use verdict::{evaluate, timeout_score, EndState, Outcome, PlayerResult, Reason, Verdict};

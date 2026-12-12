@@ -141,6 +141,10 @@ pub enum HostError {
     Rules(RulesetError),
     /// Bot 越权提交（`WrongRole`）：宿主会话装配错误，立即中止。
     BotViolation(PlayerId),
+    /// TCP 宿主握手拒连（[`protocol::verify_handshake`] 逐字段校验不符）。
+    Handshake(protocol::HandshakeError),
+    /// TCP 宿主线格式违规（握手行缺失/非法 JSON）。
+    Wire(String),
 }
 
 impl fmt::Display for HostError {
@@ -152,6 +156,8 @@ impl fmt::Display for HostError {
             HostError::Map(e) => write!(f, "地图数据表失败: {e}"),
             HostError::Rules(e) => write!(f, "阵营规则表失败: {e}"),
             HostError::BotViolation(slot) => write!(f, "席位 {slot} 越权提交（协议违规），中止运行"),
+            HostError::Handshake(e) => write!(f, "{e}"),
+            HostError::Wire(what) => write!(f, "TCP 线格式违规: {what}"),
         }
     }
 }
@@ -164,7 +170,8 @@ impl std::error::Error for HostError {
             HostError::Io(e) => Some(e),
             HostError::Map(e) => Some(e),
             HostError::Rules(e) => Some(e),
-            HostError::BotViolation(_) => None,
+            HostError::Handshake(e) => Some(e),
+            HostError::BotViolation(_) | HostError::Wire(_) => None,
         }
     }
 }
