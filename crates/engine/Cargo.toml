@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 protocol = { path = "../protocol" }
+blake3 = "1"
 
 # tests/ 子目录不会被 cargo 自动发现；规约中每个测试文件逐个声明（名字固定，勿改）。
 [[test]]

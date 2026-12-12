@@ -71,3 +71,303 @@ fn test_div_by_zero_flags_not_panics() {
     assert_eq!(Fixed(123).div_trunc(Fixed(0)), Fixed(0));
     assert!(take_overflow_event());
 }
+
+// ===========================================================================
+// M0-UNIT 3/4/6：WorldState 权威字段哈希覆盖（Task 3）
+// ===========================================================================
+
+use std::collections::BTreeMap;
+
+use engine::{hash_state, Entity, MapState, MoveIntegrator, PlayerState, RngState, WorldState};
+use protocol::{CommandKind, GridPos};
+
+/// 基准世界：两个玩家、两个实体（**故意乱序插入**）、一张小图。
+/// 所有权威字段都有代表值；负定点数用于覆盖两补码符号位。
+fn entity_alpha() -> Entity {
+    Entity {
+        id: 7,
+        owner: 1,
+        kind: 3,
+        pos_x: Fixed(2048),
+        pos_y: Fixed(-1024),
+        hp: 25_600,
+        move_int: MoveIntegrator { path_param: 11, remainder: Fixed(-7) },
+        order: Some(CommandKind::Move { to: GridPos { x: 2, y: 3 } }),
+    }
+}
+
+fn entity_beta() -> Entity {
+    Entity {
+        id: 3,
+        owner: 0,
+        kind: 1,
+        pos_x: Fixed(0),
+        pos_y: Fixed(512),
+        hp: 12_800,
+        move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
+        order: None,
+    }
+}
+
+fn baseline() -> WorldState {
+    // 乱序插入：哈希必须与插入顺序无关（BTreeMap 自然键序 + 规范化编码）
+    let mut players = BTreeMap::new();
+    players.insert(1, PlayerState { funds: 4_000 });
+    players.insert(0, PlayerState { funds: 5_000 });
+    let mut entities = BTreeMap::new();
+    entities.insert(7, entity_alpha());
+    entities.insert(3, entity_beta());
+    WorldState {
+        tick: 42,
+        rng: RngState(0xDEAD_BEEF_CAFE_F00D),
+        players,
+        entities,
+        map: MapState { cells: vec![0, 1, 2, 255, 7] },
+    }
+}
+
+/// 规约 M0-UNIT 3：每个权威字段扰动一次 → 哈希必变；同状态必同哈希。
+#[test]
+fn test_hash_changes_on_any_authoritative_field() {
+    let base = baseline();
+    let h0 = hash_state(&base);
+
+    // 同状态重构必同哈希（规范化序列化：同状态必同字节）
+    assert_eq!(h0, hash_state(&baseline()), "同状态必须同哈希");
+    // 插入顺序无关：升序构造同一状态 → 同哈希
+    let mut players = BTreeMap::new();
+    players.insert(0, PlayerState { funds: 5_000 });
+    players.insert(1, PlayerState { funds: 4_000 });
+    let mut entities = BTreeMap::new();
+    entities.insert(3, entity_beta());
+    entities.insert(7, entity_alpha());
+    let ordered = WorldState {
+        tick: 42,
+        rng: RngState(0xDEAD_BEEF_CAFE_F00D),
+        players,
+        entities,
+        map: MapState { cells: vec![0, 1, 2, 255, 7] },
+    };
+    assert_eq!(h0, hash_state(&ordered), "插入顺序不同必须同哈希");
+
+    // ---- 逐字段扰动（每个权威字段至少一次）----
+    let mut w = base.clone();
+    w.tick += 1;
+    assert_ne!(hash_state(&w), h0, "tick 必须进哈希");
+
+    let mut w = base.clone();
+    w.rng = RngState(0xDEAD_BEEF_CAFE_F00D ^ 1);
+    assert_ne!(hash_state(&w), h0, "rng 状态必须进哈希");
+
+    let mut w = base.clone();
+    w.players.get_mut(&0).unwrap().funds += 1;
+    assert_ne!(hash_state(&w), h0, "player.funds 必须进哈希");
+
+    let mut w = base.clone();
+    w.players.insert(2, PlayerState { funds: 0 });
+    assert_ne!(hash_state(&w), h0, "玩家集合（键/基数）必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().id = 4;
+    assert_ne!(hash_state(&w), h0, "entity.id 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().owner = 1;
+    assert_ne!(hash_state(&w), h0, "entity.owner 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().kind = 2;
+    assert_ne!(hash_state(&w), h0, "entity.kind 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().pos_x = Fixed(1);
+    assert_ne!(hash_state(&w), h0, "entity.pos_x 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().pos_y = Fixed(1);
+    assert_ne!(hash_state(&w), h0, "entity.pos_y 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().hp = 12_799;
+    assert_ne!(hash_state(&w), h0, "entity.hp 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().move_int.path_param = 1;
+    assert_ne!(hash_state(&w), h0, "move_int.path_param 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().order = Some(CommandKind::Stop);
+    assert_ne!(hash_state(&w), h0, "entity.order 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.remove(&7);
+    assert_ne!(hash_state(&w), h0, "实体集合（键/基数）必须进哈希");
+
+    let mut w = base.clone();
+    w.map.cells[0] ^= 1;
+    assert_ne!(hash_state(&w), h0, "map.cells 必须进哈希");
+
+    // ---- CommandKind 全变体（含 Mine 的 None/Some）两两不同哈希：枚举标签与载荷都进哈希 ----
+    let kinds = [
+        CommandKind::Move { to: GridPos { x: 2, y: 3 } },
+        CommandKind::Move { to: GridPos { x: 3, y: 3 } },
+        CommandKind::Attack { target: 9 },
+        CommandKind::Stop,
+        CommandKind::Deploy,
+        CommandKind::CancelDeploy,
+        CommandKind::Build { item: 1 },
+        CommandKind::Place { item: 1, at: GridPos { x: 1, y: 1 } },
+        CommandKind::Train { item: 1 },
+        CommandKind::SetRally { at: GridPos { x: 1, y: 1 } },
+        CommandKind::Mine { target: None },
+        CommandKind::Mine { target: Some(9) },
+        CommandKind::Resign,
+    ];
+    for (i, ki) in kinds.iter().enumerate() {
+        for kj in &kinds[i + 1..] {
+            let mut a = base.clone();
+            a.entities.get_mut(&7).unwrap().order = Some(ki.clone());
+            let mut b = base.clone();
+            b.entities.get_mut(&7).unwrap().order = Some(kj.clone());
+            assert_ne!(
+                hash_state(&a),
+                hash_state(&b),
+                "CommandKind 变体必须两两不同哈希: {ki:?} vs {kj:?}"
+            );
+        }
+    }
+}
+
+/// 规约 M0-UNIT 3：移动积分器余数是权威状态，必须进哈希。
+#[test]
+fn test_integrator_remainder_in_state_hash() {
+    let base = baseline();
+    let h0 = hash_state(&base);
+
+    // 只改 remainder（其余字段全不动）→ 哈希必变
+    let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().move_int.remainder = Fixed(1);
+    assert_ne!(hash_state(&w), h0, "move_int.remainder 必须进哈希");
+
+    // 同 path_param、不同 remainder → 哈希不同；±1 不得混淆
+    let mut a = baseline();
+    a.entities.get_mut(&3).unwrap().move_int.remainder = Fixed(-1);
+    let mut b = baseline();
+    b.entities.get_mut(&3).unwrap().move_int.remainder = Fixed(1);
+    assert_ne!(hash_state(&a), hash_state(&b), "±remainder 必须区分");
+
+    // 负余数不得与同绝对值正余数混淆（符号位进哈希）
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().move_int.remainder = Fixed(7);
+    assert_ne!(hash_state(&w), h0, "remainder 符号位必须进哈希");
+}
+
+/// 规约 M0-UNIT 4：日志游标不是世界状态，绝不进哈希。
+/// 结构证明（编译期）：
+/// 1. `hash_state` 只接受 `&WorldState` 一个参数——签名若带游标参数，本测试无法编译；
+/// 2. `WorldState` / `Entity` / `MoveIntegrator` **穷举解构（无 `..`）**——任何新增字段
+///    （包括藏进来的日志游标）都会让本测试编译失败，逼迫维护者来此表态。
+#[test]
+fn test_log_cursor_not_in_world_hash() {
+    let w = baseline();
+    // 编译期：若 hash_state 签名含游标参数，本行无法编译
+    let h: [u8; 32] = hash_state(&w);
+
+    // 编译期：穷举解构证明 WorldState 恰有这五个字段、无日志游标
+    let WorldState { tick, rng, players, entities, map } = w;
+    let RngState(_rng_state) = rng;
+    let _ = (tick, players, map);
+    let e = entities.get(&3).unwrap();
+    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _ } = e;
+    let MoveIntegrator { path_param: _, remainder: _ } = move_int;
+
+    // 运行期：哈希只依赖世界状态本身
+    assert_eq!(h, hash_state(&baseline()), "同状态必须同哈希");
+    let mut w2 = baseline();
+    w2.tick += 1;
+    assert_ne!(hash_state(&w2), h);
+}
+
+/// 编译期标记 trait：只有整数类型有实现，浮点类型没有——
+/// 谁把浮点塞进权威状态字段，下面的 `assert_no_float` 就编译不过。
+trait NoFloat {}
+impl NoFloat for i8 {}
+impl NoFloat for i16 {}
+impl NoFloat for i32 {}
+impl NoFloat for i64 {}
+impl NoFloat for u8 {}
+impl NoFloat for u16 {}
+impl NoFloat for u32 {}
+impl NoFloat for u64 {}
+fn assert_no_float<T: NoFloat>(_: &T) {}
+
+/// 规约 M0-UNIT 6：权威状态禁浮点。
+/// 双重结构证明：
+/// 1. **编译期**：穷举解构（无 `..`）+ 逐字段 `NoFloat` 约束——字段换浮点编译失败，
+///    新增字段解构失败逼迫维护者看到它；
+/// 2. **源码扫描**：权威状态相关源文件去掉行注释后不得出现浮点类型名（`f32`/`f64`）。
+#[test]
+fn test_forbid_float_in_authoritative_state() {
+    // (1) 编译期：逐字段整数约束
+    let w = baseline();
+    let WorldState { tick, rng, players, entities, map } = w;
+    assert_no_float(&tick);
+    let RngState(rng_state) = rng;
+    assert_no_float(&rng_state);
+    for p in players.values() {
+        let PlayerState { funds } = p;
+        assert_no_float(funds);
+    }
+    for e in entities.values() {
+        let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _ } = e;
+        assert_no_float(id);
+        assert_no_float(owner);
+        assert_no_float(kind);
+        assert_no_float(&pos_x.0);
+        assert_no_float(&pos_y.0);
+        assert_no_float(hp);
+        let MoveIntegrator { path_param, remainder } = move_int;
+        assert_no_float(path_param);
+        assert_no_float(&remainder.0);
+    }
+    let MapState { cells } = map;
+    for c in &cells {
+        assert_no_float(c);
+    }
+
+    // (2) 源码扫描：注释里允许出现字样；代码里出现浮点类型名即红
+    for src in [
+        include_str!("../../src/state.rs"),
+        include_str!("../../src/hash.rs"),
+        include_str!("../../src/rng.rs"),
+        include_str!("../../../protocol/src/types.rs"),
+        include_str!("../../../protocol/src/fixed.rs"),
+    ] {
+        let code: String = src.lines().map(|l| l.split("//").next().unwrap_or("")).collect();
+        assert!(!code.contains("f32"), "权威状态禁 f32（代码含 f32）");
+        assert!(!code.contains("f64"), "权威状态禁 f64（代码含 f64）");
+    }
+}
+
+/// xorshift64*：同初值同序列；0 初值必须能前进（0 是不动点，`next` 内确定性播种）。
+#[test]
+fn test_rng_deterministic_and_zero_seed_advances() {
+    // 同初值 → 同序列（跨运行可复现的前提）
+    let mut a = RngState(0xDEAD_BEEF_CAFE_F00D);
+    let mut b = RngState(0xDEAD_BEEF_CAFE_F00D);
+    let seq_a: Vec<u64> = (0..8).map(|_| a.next()).collect();
+    let seq_b: Vec<u64> = (0..8).map(|_| b.next()).collect();
+    assert_eq!(seq_a, seq_b, "同初值必须同序列");
+    assert!(seq_a.iter().all(|&x| x != 0), "输出不得为 0");
+
+    // 不同初值 → 首输出不同
+    assert_ne!(RngState(1).next(), seq_a[0], "不同初值必须不同输出");
+
+    // 0 初值必须前进，且与 ZERO_FIXUP_SEED 播种完全同序列（确定性播种契约）
+    let mut z = RngState(0);
+    let z_seq: Vec<u64> = (0..8).map(|_| z.next()).collect();
+    assert!(z_seq.iter().all(|&x| x != 0), "0 初值不得卡在不动点");
+    let mut seeded = RngState(engine::rng::ZERO_FIXUP_SEED);
+    let s_seq: Vec<u64> = (0..8).map(|_| seeded.next()).collect();
+    assert_eq!(z_seq, s_seq, "0 初值必须等价于 ZERO_FIXUP_SEED 播种");
+}

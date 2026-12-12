@@ -1,0 +1,157 @@
+//! 确定性状态哈希：权威状态规范化序列化 → blake3。
+//!
+//! # 语义契约（编码变更 = 回放/校验破坏性变更）
+//!
+//! - 覆盖 [`WorldState`] 的**全部**权威字段：tick、RNG 状态、玩家、实体（含
+//!   移动积分器余数）、地图。**不含日志游标**——`hash_state` 只接受 `&WorldState`，
+//!   而 [`WorldState`] 结构上没有该字段。
+//! - 规范化编码（手写定长大端）：**同状态必同字节、跨运行/跨平台必同字节**。
+//!   键序稳定：玩家与实体按 `BTreeMap` 自然键序（`PlayerId`/`EntityId` 升序）写出。
+//! - 编码细则：定长整数一律**大端两补码**（`u64`/`i64` 8 字节、`u32`/`i32` 4 字节、
+//!   `u8` 1 字节；[`Fixed`] 写其底层 `i64`）；变长数据（`map.cells`）与集合写 `u64`
+//!   个数前缀；`Option`/枚举写 1 字节标签；字段序为结构体声明序。
+//! - 哈希 = blake3(域分隔前缀 [`DOMAIN`] ‖ 编码字节)，返回 32 字节。
+//!   改编码结构必须同步改 [`DOMAIN`] 或升版本。
+
+use protocol::{CommandKind, Fixed, GridPos};
+
+use crate::state::{Entity, MapState, MoveIntegrator, PlayerState, WorldState};
+
+/// 域分隔前缀：标识编码结构与版本。
+const DOMAIN: &[u8] = b"ra2-world-state-v1";
+
+/// 权威状态哈希（blake3，32 字节）。
+pub fn hash_state(state: &WorldState) -> [u8; 32] {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(DOMAIN);
+    put_world(&mut out, state);
+    *blake3::hash(&out).as_bytes()
+}
+
+// ---- 规范化编码：定长大端 + 个数前缀；全部确定性，无哈希表迭代 ----
+
+fn put_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_fixed(out: &mut Vec<u8>, v: Fixed) {
+    put_i64(out, v.0);
+}
+
+fn put_grid_pos(out: &mut Vec<u8>, g: &GridPos) {
+    put_i32(out, g.x);
+    put_i32(out, g.y);
+}
+
+fn put_command(out: &mut Vec<u8>, c: &CommandKind) {
+    match c {
+        CommandKind::Move { to } => {
+            put_u8(out, 0);
+            put_grid_pos(out, to);
+        }
+        CommandKind::Attack { target } => {
+            put_u8(out, 1);
+            put_u64(out, *target);
+        }
+        CommandKind::Stop => put_u8(out, 2),
+        CommandKind::Deploy => put_u8(out, 3),
+        CommandKind::CancelDeploy => put_u8(out, 4),
+        CommandKind::Build { item } => {
+            put_u8(out, 5);
+            put_u32(out, *item);
+        }
+        CommandKind::Place { item, at } => {
+            put_u8(out, 6);
+            put_u32(out, *item);
+            put_grid_pos(out, at);
+        }
+        CommandKind::Train { item } => {
+            put_u8(out, 7);
+            put_u32(out, *item);
+        }
+        CommandKind::SetRally { at } => {
+            put_u8(out, 8);
+            put_grid_pos(out, at);
+        }
+        CommandKind::Mine { target } => {
+            put_u8(out, 9);
+            match target {
+                None => put_u8(out, 0),
+                Some(t) => {
+                    put_u8(out, 1);
+                    put_u64(out, *t);
+                }
+            }
+        }
+        CommandKind::Resign => put_u8(out, 10),
+    }
+}
+
+fn put_opt_command(out: &mut Vec<u8>, c: &Option<CommandKind>) {
+    match c {
+        None => put_u8(out, 0),
+        Some(k) => {
+            put_u8(out, 1);
+            put_command(out, k);
+        }
+    }
+}
+
+fn put_player(out: &mut Vec<u8>, p: &PlayerState) {
+    put_i64(out, p.funds);
+}
+
+fn put_move_int(out: &mut Vec<u8>, m: &MoveIntegrator) {
+    put_u64(out, m.path_param);
+    put_fixed(out, m.remainder);
+}
+
+fn put_entity(out: &mut Vec<u8>, e: &Entity) {
+    put_u64(out, e.id);
+    put_u8(out, e.owner);
+    put_u32(out, e.kind);
+    put_fixed(out, e.pos_x);
+    put_fixed(out, e.pos_y);
+    put_i64(out, e.hp);
+    put_move_int(out, &e.move_int);
+    put_opt_command(out, &e.order);
+}
+
+fn put_map(out: &mut Vec<u8>, m: &MapState) {
+    put_u64(out, m.cells.len() as u64);
+    out.extend_from_slice(&m.cells);
+}
+
+fn put_world(out: &mut Vec<u8>, w: &WorldState) {
+    put_u64(out, w.tick);
+    put_u64(out, w.rng.0);
+    // BTreeMap 迭代即自然键序（PlayerId 升序）
+    put_u64(out, w.players.len() as u64);
+    for (id, p) in &w.players {
+        put_u8(out, *id);
+        put_player(out, p);
+    }
+    // BTreeMap 迭代即 EntityId 升序
+    put_u64(out, w.entities.len() as u64);
+    for (id, e) in &w.entities {
+        put_u64(out, *id);
+        put_entity(out, e);
+    }
+    put_map(out, &w.map);
+}

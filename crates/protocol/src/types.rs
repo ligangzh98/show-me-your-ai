@@ -11,7 +11,7 @@ pub type ItemId = u32;
 
 /// 定点数（底层 `i64`）。换算比例见 [`COORD_SCALE`] / [`HP_SCALE`] / [`MONEY_SCALE`]。
 /// 算术 impl 见 `fixed.rs`（后续任务），本任务只定结构与常量。
-#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
 pub struct Fixed(#[serde(with = "crate::serde_int::strict_int")] pub i64);
 
 /// 坐标定点换算：每格的定点单位数。
