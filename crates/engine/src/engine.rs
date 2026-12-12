@@ -1,4 +1,4 @@
-//! tick 循环：指令应用 → 电力结算 → 模拟步进 → 终局评估（顺序写死，勿改）。
+//! tick 循环：⓪ 电力结算 → ① 指令应用 → ② 模拟步进 → ③ 终局评估（顺序写死，勿改）。
 //!
 //! # 语义契约（规则变更 = 确定性破坏性变更）
 //!
@@ -11,9 +11,13 @@
 //!   ——超过硬护栏属违约洪泛，以权威日志为准。
 //! - **`seq` 水位**：发送方严格递增；引擎水位只前进，`seq ≤` 水位的跨 tick 重传
 //!   幂等丢弃（`DuplicateSeq`）。
-//! - `step()` 顺序写死：① 应用排队指令 → ② 电力结算 → ③ 模拟步进（矿车自动采集
-//!   [`crate::economy::mining::tick_miners`] + 推进 tick 计数与 RNG）→ ④ 终局评估
-//!   （唯一评估点：tick 末稳定状态）。
+//! - `step()` 顺序写死：⓪ 电力结算（start-of-tick 实体集合）→ ① 应用排队指令
+//!   → ② 模拟步进（矿车自动采集 [`crate::economy::mining::tick_miners`] +
+//!   生产队列 [`crate::economy::production::tick_production`]（队列速度取 ⓪ 的
+//!   [`PowerState`]）+ 推进 tick 计数与 RNG）→ ③ 终局评估（唯一评估点：tick 末
+//!   稳定状态）。**⓪ 先于 ①② 是结构性事实**：放置（① 生效）/建成（② 生效）都在
+//!   结算之后，天然自**下一 tick** 的 ⓪ 起计入供需（不追补）——设计「供需每 tick
+//!   在模拟步进前结算一次，基于该 tick 开始时的实体集合」的机械保证。
 //! - **每 tick 归档一条 [`TickRecord`]**（按生效 tick）：实际应用的指令序列 +
 //!   空操作占位。Task 5 指令日志直接复用，回放只看日志。
 //! - **逻辑时钟**由宿主注入（[`Engine::inject_now]`），引擎自身绝不读墙钟——
@@ -98,7 +102,7 @@ pub struct Engine {
     pending_no_ops: Vec<NoOpRecord>,
     /// 逻辑时钟（毫秒）。`inject_now` 注入；引擎自身绝不读墙钟。
     now_ms: u64,
-    /// 当前 tick 电力结算缓存（阶段②派生；`None` = 构造后尚未经历结算）。
+    /// 当前 tick 电力结算缓存（⓪ 相位（start-of-tick）派生；`None` = 构造后尚未经历结算）。
     /// **按席位**（`PlayerId` → [`PowerState`]，`BTreeMap` 键序稳定；只含拥有实体的
     /// 席位）、**非权威状态**（决议 4：不落 `WorldState`、不入状态哈希）——权威口径为
     /// 每 tick 步进前重算；消费方（生产 Task 12 / 观察 Task 18）经
@@ -114,11 +118,9 @@ impl Engine {
         map: MapState,
         rules: Ruleset,
     ) -> Result<Engine, InitError> {
-        if cfg.tick_hz == 0 {
-            return Err(InitError::InvalidConfig("tick_hz 必须 > 0"));
-        }
-        Ok(Engine {
-            world: WorldState {
+        Self::new_with_world(
+            cfg,
+            WorldState {
                 tick: 0,
                 rng: RngState(seed),
                 players: BTreeMap::new(),
@@ -128,6 +130,24 @@ impl Engine {
                 pending_placement: Vec::new(),
                 next_entity_id: 0,
             },
+            rules,
+        )
+    }
+
+    /// 预置世界构造：与 [`Engine::new`] 同校验（`tick_hz` > 0）、同字段构造，
+    /// 仅世界初值由调用方预置——宿主地图初始实体（[`crate::map::MapData::initial`]）、
+    /// 回放起点、测试夹具的缝合入口。世界内 `tick`/`rng`/`next_entity_id` 等权威
+    /// 初值的自洽由调用方负责（确定性 = 种子 + 预置状态共同决定）。
+    pub fn new_with_world(
+        cfg: EngineConfig,
+        world: WorldState,
+        rules: Ruleset,
+    ) -> Result<Engine, InitError> {
+        if cfg.tick_hz == 0 {
+            return Err(InitError::InvalidConfig("tick_hz 必须 > 0"));
+        }
+        Ok(Engine {
+            world,
             cfg,
             rules,
             pending: BTreeMap::new(),
@@ -186,10 +206,18 @@ impl Engine {
     }
 
     /// 推进一个逻辑 tick。顺序写死：
-    /// ① 应用已生效 tick 的排队指令（`player_id` → `seq` 升序；生效上限
-    /// `cmd_cap_per_tick`，规范序丢更大 `seq` 记空操作）→ ② 电力结算
-    /// → ③ 模拟步进（推进 tick 计数与 RNG）→ ④ 终局评估。
+    /// ⓪ 电力结算（start-of-tick 实体集合）→ ① 应用已生效 tick 的排队指令
+    /// （`player_id` → `seq` 升序；生效上限 `cmd_cap_per_tick`，规范序丢更大 `seq`
+    /// 记空操作）→ ② 模拟步进（推进 tick 计数与 RNG）→ ③ 终局评估。
     pub fn step(&mut self) {
+        // ⓪ 电力结算（Task 11）：每 tick 开头**按席位**结算一次，基于该 tick
+        //    开始时的实体集合（⓪ 先于 ①② = 结构性事实：放置/建成都在结算之后
+        //    生效，天然下一 tick 的 ⓪ 才计入，不追补）；按 `entity.owner` 归集
+        //    （A 的电厂不给 B 供电）、建造中实体不计供需。结果非权威状态
+        //    （决议 4：不落 WorldState、不入哈希），缓存于 [`Engine::power`]，
+        //    ② 的队列推进消费同一份 ⓪ 结算值（低电调制不看本 tick 内变化）。
+        let power = settle_power(&mut self.world, &self.rules);
+
         // ① 应用已生效指令：顺序由队列键序保证，与到达序无关；
         //    上限裁决同在 drain（规范序丢更大 seq），同时推进每席位 seq 水位。
         //    指令的语义效果由 Task 9-15 在 apply_command 内填充。
@@ -205,27 +233,20 @@ impl Engine {
         }
         self.applied_log.push(TickRecord { tick, applied, no_ops });
 
-        // ② 电力结算（Task 11）：每 tick 步进前**按席位**结算一次，基于该 tick
-        //    开始时的实体集合；按 `entity.owner` 归集（A 的电厂不给 B 供电）、
-        //    建造中实体不计供需、建成下 tick 供电（状态判定，不追补）。
-        //    结果非权威状态（决议 4：不落 WorldState、不入哈希），仅作观察/生产
-        //    消费的当 tick 缓存（[`Engine::power`]）。
-        let power = settle_power(&mut self.world, &self.rules);
-
-        // ③ 模拟步进（Task 14/15 填充移动/战斗；生产 Task 12、矿车 Task 10 已接）：
+        // ② 模拟步进（Task 14/15 填充移动/战斗；生产 Task 12、矿车 Task 10 已接）：
         //    tick_miners 驱动 MineOre 自动闭环（模拟步进阶段，与 ① 指令应用阶段分开；
         //    干预边界入口 apply_miner_order 属 ① 指令应用，见下 apply_command）；
-        //    tick_production 推进按席位单队列（取 ② 结算值低电调制；完成出兵创建
-        //    实体 / 进 pending_placement，放置生效点在 ①——结算不追补、下一 tick
-        //    计入电力）；随后推进 tick 计数与 RNG 一次——每 tick 都动 RNG，
-        //    空指令局哈希也逐 tick 前进。
+        //    tick_production 推进「席位 × 类别」队列（取 ⓪ 结算值低电调制；完成
+        //    出兵创建实体 / 进 pending_placement——实体/放置都在 ⓪ 之后出现，
+        //    自下一 tick 的 ⓪ 计入电力）；随后推进 tick 计数与 RNG 一次——每 tick
+        //    都动 RNG，空指令局哈希也逐 tick 前进。
         crate::economy::mining::tick_miners(&mut self.world, &self.rules);
         crate::economy::production::tick_production(&mut self.world, &self.rules, &power);
         self.power = Some(power);
         let _ = self.world.rng.next();
         self.world.tick += 1;
 
-        // ④ 终局评估（Task 17 填充 `verdict::evaluate(world, resigned, disconnected)`：
+        // ③ 终局评估（Task 17 填充 `verdict::evaluate(world, resigned, disconnected)`：
         //    唯一评估点 = tick 末稳定状态，所有败因齐套后一次性裁决；本任务留调用点）。
 
         // 定点溢出「debug 断言」语义（Task 2 移交）：step() 结束时本线程
@@ -263,7 +284,7 @@ impl Engine {
         &self.rules
     }
 
-    /// 当前 tick 电力结算缓存（`step()` 阶段②派生；`None` = 构造后尚未结算）。
+    /// 当前 tick 电力结算缓存（`step()` ⓪ 相位派生；`None` = 构造后尚未结算）。
     ///
     /// **按席位**：`BTreeMap<PlayerId, [`PowerState`]>`（只含拥有实体的席位；
     /// 缺席位 = 无需求 = 充足档）。**非权威状态**（决议 4：`PowerState` 按 tick

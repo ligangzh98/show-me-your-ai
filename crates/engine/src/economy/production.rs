@@ -21,8 +21,12 @@
 //!     [`WorldState::pending_placement`] 追加 `(席位, 条目)`（完成未放置；
 //!     **不是建造手段**、不否决 rout——Task 16 判定口径）→ [`apply_place`]
 //!     **放置即完成**（满血、普通建筑 `deploy: None`）。放置生效的建筑自
-//!     **下一次结算**计入电力（结算不追补，Task 11「下 tick 生效」确定性口径；
-//!     接线纪律：`Place` 生效点放在该 tick 电力结算之后）。
+//!     **下一次**结算计入电力（结算不追补，Task 11「下 tick 生效」确定性口径）。
+//!     **移交指令（可执行方案，Task 13 直接照做）**：`Place` 在 **① 指令应用**
+//!     相位生效、电力在 **⓪ 相位**结算（start-of-tick 实体集合——[`crate::engine::Engine::step`]
+//!     相位序：⓪ 结算 → ① 指令应用 → ② 模拟步进 → ③ 终局评估），放置/建成都在
+//!     ⓪ 之后生效，天然下一 tick 计入——只需把 `Place`/`Deploy`/`Enqueue` 接入 ①，
+//!     **无需任何额外时序处理**（⓪ 先于 ① 是结构性事实，不再是接线纪律）。
 //!   - **单位** → 创建 [`Entity`]：出兵点 = 席位**最小 `EntityId` 实体**锚点格
 //!     （v1 占位集结点，无实体 → (0, 0)；真实出兵点/集结点随移动/寻路接线）；
 //!     `miner`/`deploy` 初值走 [`initial_miner_state`]/[`initial_deploy_state`]
@@ -142,7 +146,7 @@ pub fn apply_enqueue(
     Ok(())
 }
 
-/// 生产队列步进（`Engine::step` ③ 模拟步进阶段，取 ② 电力结算值调制）。
+/// 生产队列步进（`Engine::step` ② 模拟步进阶段，取 ⓪ 电力结算值调制）。
 ///
 /// 队列按 `(PlayerId, ItemCategory)` 键升序推进（席位升序、同席位类别升序）；
 /// 每条类别队列每 tick 只推进**队首**一条，`progress += production_speed_permille`
@@ -203,7 +207,8 @@ fn complete_entry(world: &mut WorldState, rules: &Ruleset, player: PlayerId, ent
 /// `(player, item)` 条目（FIFO 消除**最早**完成的一条；[`CmdError::NoPendingPlacement`]）
 /// → 地形/占地合法（[`can_place`]，[`CmdError::Placement`]——**失败保留条目可重试**）
 /// → 消除条目并创建**完成**实体（满血；普通建筑 `deploy: None`）。返回新实体 id。
-/// 放置生效的建筑自**下一次** `settle_power` 计入电力（结算不追补）。
+/// 放置生效的建筑自**下一次** `settle_power`（下一 tick ⓪ 相位）计入电力
+/// （结算不追补）。
 pub fn apply_place(
     world: &mut WorldState,
     map: &MapData,

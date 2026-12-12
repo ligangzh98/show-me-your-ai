@@ -18,7 +18,7 @@
 //!    钳到 400 而非 250（证明读的是数据不是常量）。
 //!
 //! 结算口径（决议 2）：「建成下一 tick 计入」= **状态判定**的天然时序——结算
-//! 发生在模拟步进前（`step()` 阶段②），施工完成发生在模拟步进阶段（③），
+//! 发生在模拟步进前（`step()` ⓪ 相位），施工完成发生在模拟步进阶段（②），
 //! 当 tick 结算已定格、下一 tick 的结算自然生效（无需完成时间戳）。
 //!
 //! 夹具口径（修正 ③，**诚实夹具**）：世界内「建造中」态只存在于 **MCV 部署链**
@@ -302,7 +302,7 @@ fn test_low_power_non_zero_floor() {
 /// 结算时点（设计写死）：供需每 tick 在模拟步进**之前**结算，基于该 tick
 /// 开始时的实体集合——① 结算纯读不改世界；② 步进中完成的建筑**不追补**
 /// 当 tick 已定格的结算结果；③ 下一 tick 结算才生效（决议 2 的天然时序口径，
-/// 无需完成时间戳）；④ `Engine::step` 阶段②每 tick 调用结算一次。
+/// 无需完成时间戳）；④ `Engine::step` ⓪ 相位每 tick 调用结算一次。
 #[test]
 fn test_power_settle_before_tick_step() {
     // 测试本地规则表：建造厂条目正供电（在建若计 → 供给多 100）。
@@ -343,7 +343,7 @@ fn test_power_settle_before_tick_step() {
         "下一 tick 结算计入供电"
     );
 
-    // ④ Engine 接线：结算只发生在 `step()` 阶段②——构造后尚未结算（None），
+    // ④ Engine 接线：结算只发生在 `step()` ⓪ 相位——构造后尚未结算（None），
     //    每次 `step()` 结算一次并可观察（空世界 → 空席位表）。
     let mut e = Engine::new(
         EngineConfig::default(),
@@ -352,7 +352,7 @@ fn test_power_settle_before_tick_step() {
         Ruleset::default(),
     )
     .expect("构造引擎不应失败");
-    assert_eq!(e.power(), None, "构造后尚未结算（结算只发生在 step 阶段②）");
+    assert_eq!(e.power(), None, "构造后尚未结算（结算只发生在 step ⓪ 相位）");
     e.step();
     assert_eq!(
         e.power(),

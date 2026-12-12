@@ -3,9 +3,10 @@
 //! # 语义契约（规则变更 = 确定性破坏性变更）
 //!
 //! - **结算时点（设计写死）**：供需每 tick 在**模拟步进前**结算一次
-//!   （`Engine::step` 阶段②），基于该 tick 开始时的实体集合。结算是**状态判定**
-//!   （决议 2）：[`settle_power`] 纯读当前世界，施工完成发生在模拟步进阶段（③）
-//!   ——当 tick 的结算已定格、**不追补**，建成自**下一 tick** 的结算起计入供给
+//!   （`Engine::step` ⓪ 相位，先于指令应用 ① 与模拟步进 ②），基于该 tick
+//!   开始时的实体集合（⓪ 先于 ①② = 结构性事实）。结算是**状态判定**
+//!   （决议 2）：[`settle_power`] 纯读当前世界，放置（①）/施工完成（②）都发生在
+//!   结算之后——当 tick 的结算已定格、**不追补**，建成自**下一 tick** 的结算起计入供给
 //!   （「下 tick 生效」确定性口径，无需完成时间戳）。
 //! - **按席位结算（每方独立，正确性口径）**：[`settle_power`] 按 `entity.owner`
 //!   归集供需为 `BTreeMap<PlayerId, PowerState>`——供电只归建方，**A 的电厂不给 B
@@ -63,7 +64,7 @@ pub const POWER_SUFFICIENT_PERMILLE: i64 = 1000;
 /// [`Ruleset::low_power_floor_permille`]（默认取本常量、入 `ruleset_hash`）为准。
 pub const PRODUCTION_SPEED_FLOOR_PERMILLE: i64 = 250;
 
-/// 每 tick **步进前**电力结算（`Engine::step` 阶段②唯一调用点；纯读不改世界）。
+/// 每 tick **步进前**电力结算（`Engine::step` ⓪ 相位唯一调用点；纯读不改世界）。
 ///
 /// **按席位结算**：遍历实体（`BTreeMap` 自然键序，确定性），按 `entity.owner`
 /// 归集到该席位条目，按条目 [`crate::ruleset::ItemDef::power`] 符号分侧累计
@@ -73,7 +74,7 @@ pub const PRODUCTION_SPEED_FLOOR_PERMILLE: i64 = 250;
 /// 条目缺失属不变量违例（实体 `kind` 必在规则表），防御性跳过不 panic
 /// （确定性不破坏）。
 ///
-/// 签名取 `&mut` 为 `step()` 阶段②调用口径（与 Task 4 空钩子一致）；本实现
+/// 签名取 `&mut` 为 `step()` ⓪ 相位调用口径（与 Task 4 空钩子一致）；本实现
 /// **只读**，测试断言结算前后 `hash_state` 不变。
 pub fn settle_power(world: &mut WorldState, rules: &Ruleset) -> BTreeMap<PlayerId, PowerState> {
     // 每席位 (供给, 需求) 累计：i128 中间值——单条目 power 为 i64，条目数受内存

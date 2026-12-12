@@ -6,10 +6,14 @@
 //! 溢出旗标为 false）+ 决议 1（宽限按角色区分）。
 //! 时间一律走 `inject_now` 注入逻辑时钟——测试不碰墙钟（规约硬规则）。
 
+use std::collections::{BTreeMap, VecDeque};
+
 use engine::{
-    take_overflow_event, CommandKind, DropReason, EconomySummary, Engine, EngineConfig, GridPos,
-    MapState, NoOpRecord, ObsQueue, Observation, PlayerCommand, Role, Ruleset, Session,
-    SubmitError, BOT_PLAYER_GRACE_MS, HUMAN_PLAYER_GRACE_MS, OBS_QUEUE_CAP,
+    take_overflow_event, CommandKind, DropReason, EconomySummary, Engine, EngineConfig, Entity,
+    EntityId, Fixed, GridPos, ItemCategory, ItemId, MapState, MoveIntegrator, NoOpRecord, ObsQueue,
+    Observation, PlayerCommand, PlayerId, PlayerState, PowerState, QueueEntry, Role, RngState,
+    Ruleset, Session, SubmitError, WorldState, BOT_PLAYER_GRACE_MS, COORD_SCALE,
+    HUMAN_PLAYER_GRACE_MS, OBS_QUEUE_CAP,
 };
 
 /// 构造席位指令。`tick` 为客户端对齐提示字段，入队判定不读它
@@ -425,4 +429,142 @@ fn test_slow_consumer_never_blocks_tick() {
     assert_eq!(e.submit(&s0, cmd(0, 1, (1, 0))), Ok(()));
     e.step();
     assert_eq!(e.world().tick, 1001, "模拟继续推进");
+}
+
+// ---------------------------------------------------------------------------
+// Task 12：引擎接线（⓪ 电力结算 → ① 指令应用 → ② 模拟步进；brief 测试交付物补齐）
+// ---------------------------------------------------------------------------
+
+/// 真数据表（测试即校验仓库内数据文件可加载且自洽；与 `data/factions/first.toml` 一致）。
+const FIRST_TOML: &str = include_str!("../../../../data/factions/first.toml");
+
+/// 条目 ID 口径（`data/factions/first.toml`）。
+const POWER_PLANT: ItemId = 3;
+const REFINERY: ItemId = 4;
+const VEHICLE: ItemId = 9;
+
+fn rules() -> Ruleset {
+    Ruleset::from_toml(FIRST_TOML).expect("data/factions/first.toml 应加载")
+}
+
+/// 实体构造（`pos` = 占地矩形左上角格；「其它」类实体：`deploy`/`miner` 均 `None`）。
+fn ent(id: EntityId, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity {
+    Entity {
+        id,
+        owner,
+        kind,
+        pos_x: Fixed(gx * COORD_SCALE),
+        pos_y: Fixed(gy * COORD_SCALE),
+        hp: 500,
+        move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
+        order: None,
+        deploy: None,
+        miner: None,
+    }
+}
+
+/// 预置世界（`tick` 0、RNG 播 0、id 水位 = 实体数 + 1）：`Engine::new_with_world`
+/// 缝合——宿主地图初始实体 / 测试夹具入口。
+fn seeded_world(
+    players: BTreeMap<PlayerId, PlayerState>,
+    entities: Vec<Entity>,
+    queues: BTreeMap<(PlayerId, ItemCategory), VecDeque<QueueEntry>>,
+) -> WorldState {
+    let mut ents = BTreeMap::new();
+    for e in entities {
+        ents.insert(e.id, e);
+    }
+    WorldState {
+        tick: 0,
+        rng: RngState(0),
+        players,
+        queues,
+        entities: ents,
+        map: MapState { cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        pending_placement: Vec::new(),
+        next_entity_id: 0,
+    }
+}
+
+/// Task 12 引擎接线（brief 测试交付物）：`Engine::step` ② 的 `tick_production`
+/// 消费 **⓪ 结算值**调制队列进度——两席位不同 power 桌面（席位 0 电厂充足档
+/// 1000‰/tick、席位 1 只有精炼断电走地板 250‰/tick）同条目同 total，穿过
+/// `Engine::step` 跑 3 tick，进度按各自 ⓪ 因子逐 tick 推进、进度差逐 tick 累积；
+/// ⓪ 结算值逐 tick 经 [`Engine::power`] 可观察（`power` 字段构造 + 缓存接线同测）。
+#[test]
+fn test_step_wires_tick_production_with_power() {
+    // 席位 0：电厂（+100 供电、0 需求）→ 充足档；席位 1：只有精炼（-50 耗电）
+    // → 断电走规则表地板（low_power_floor_permille = 250，数据钉死）。
+    let players = BTreeMap::from([
+        (0, PlayerState { funds: 10_000 }),
+        (1, PlayerState { funds: 10_000 }),
+    ]);
+    let entities = vec![ent(1, 0, POWER_PLANT, 0, 0), ent(2, 1, REFINERY, 4, 0)];
+    // total = 700_000 = VEHICLE cost 700 × 1000‰（production 契约换算），3 tick 不完成。
+    let entry = QueueEntry { item: VEHICLE, progress: 0, total: 700_000 };
+    let queues = BTreeMap::from([
+        ((0, ItemCategory::Vehicle), VecDeque::from([entry])),
+        ((1, ItemCategory::Vehicle), VecDeque::from([entry])),
+    ]);
+    let mut e = Engine::new_with_world(EngineConfig::default(), seeded_world(players, entities, queues), rules())
+        .expect("构造引擎不应失败");
+    assert_eq!(e.power(), None, "构造后 power 字段为 None（未经历 ⓪ 结算）");
+
+    for _ in 0..3 {
+        e.step(); // ⓪ 结算 → ② 队列推进（消费 ⓪ 因子）
+    }
+    assert_eq!(e.world().tick, 3, "3 tick 全部推进");
+    assert_eq!(
+        e.power(),
+        Some(BTreeMap::from([
+            (0, PowerState { supply: 100, demand: 0 }),
+            (1, PowerState { supply: 0, demand: 50 }),
+        ])),
+        "⓪ 按席位结算：A 的电厂不给 B 供电"
+    );
+    let progress = |player: PlayerId| e.world().queues[&(player, ItemCategory::Vehicle)][0].progress;
+    assert_eq!(progress(0), 3 * 1000, "充足档 1000‰/tick × 3 tick");
+    assert_eq!(progress(1), 3 * 250, "断电走地板 250‰/tick × 3 tick（含建筑/单位同罚口径）");
+    assert_eq!(progress(0) - progress(1), 2250, "进度差 = 两席位 ⓪ 因子差逐 tick 累积（队列真消费 ⓪ 结算值）");
+}
+
+/// Task 12 时序钉（brief 测试交付物，堵永真断言的坑）：**⓪ 先于 ①② 是结构性
+/// 事实**——本 tick ② 完成出兵的实体（施工完成口径；`Place` 生效点同在 ⓪ 之后的
+/// ①，Task 13 接线后天然同口径）出现在 ⓪ 已定格**之后** → 本 tick 结算**不追补**
+/// 其供给、**下一 tick** 的 ⓪ 才计入。断言全程穿过 `Engine::step` 逐 tick 读
+/// [`Engine::power`]，不许对不可变快照重断言。
+#[test]
+fn test_built_entity_counts_power_from_next_tick() {
+    // 测试本地规则表：给可产出单位条目挂正供电（「⓪ 之后出现的实体何时计入」
+    // 只看实体出现时点，与条目类别无关）。
+    let mut rules = rules();
+    rules.items.get_mut(&VEHICLE).expect("vehicle 条目应存在").power = 100;
+
+    // 起点：已建电厂（+100，tick 开始时实体集合成员）+ 差 1 tick 进度的载具队列
+    //（⓪ 全速 1000‰/tick → ② 首 tick 完成出兵建实体）。
+    let players = BTreeMap::from([(0, PlayerState { funds: 10_000 })]);
+    let entities = vec![ent(1, 0, POWER_PLANT, 0, 0)];
+    let queues = BTreeMap::from([(
+        (0, ItemCategory::Vehicle),
+        VecDeque::from([QueueEntry { item: VEHICLE, progress: 699_000, total: 700_000 }]),
+    )]);
+    let mut e = Engine::new_with_world(EngineConfig::default(), seeded_world(players, entities, queues), rules)
+        .expect("构造引擎不应失败");
+
+    // tick 0：⓪ 结算（只有已建电厂）→ ② 队列完成出兵（+100 供电实体出现）。
+    e.step();
+    assert_eq!(e.world().entities.len(), 2, "② 完成出兵（非永真前提：实体确实出现）");
+    assert_eq!(
+        e.power(),
+        Some(BTreeMap::from([(0, PowerState { supply: 100, demand: 0 })])),
+        "本 tick ⓪ 已定格在出兵之前——完成实体的供给不追补"
+    );
+
+    // tick 1：⓪ 结算含新实体。
+    e.step();
+    assert_eq!(
+        e.power(),
+        Some(BTreeMap::from([(0, PowerState { supply: 200, demand: 0 })])),
+        "下一 tick 的 ⓪ 才计入供给（100 电厂 + 100 完成实体）"
+    );
 }

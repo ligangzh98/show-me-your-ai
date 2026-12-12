@@ -88,7 +88,7 @@ pub fn apply_miner_order(
     Ok(())
 }
 
-/// 模拟步进阶段的矿车自动闭环（[`crate::engine::Engine::step`] ③ 每 tick 调用）：
+/// 模拟步进阶段的矿车自动闭环（[`crate::engine::Engine::step`] ② 每 tick 调用）：
 /// 就近寻矿 → 采集满载 → 返精炼卸货 `funds += load` → 回矿；矿脉储量逐 tick 递减、
 /// 采空即移除。被接管（`override_active`）矿车**冻结**不动。
 ///
