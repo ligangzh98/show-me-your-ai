@@ -33,6 +33,10 @@ name = "unit_mine_ore"
 path = "tests/unit/mine_ore.rs"
 
 [[test]]
+name = "unit_economy_power"
+path = "tests/unit/economy_power.rs"
+
+[[test]]
 name = "integration_tick_loop"
 path = "tests/integration/tick_loop.rs"
 

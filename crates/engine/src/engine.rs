@@ -26,6 +26,7 @@ use std::fmt;
 
 use protocol::{PlayerCommand, PlayerId};
 
+use crate::economy::power::{settle_power, PowerState};
 use crate::hash::hash_state;
 use crate::intake::{self, NoOpRecord, PendingMap};
 use crate::rng::RngState;
@@ -97,6 +98,11 @@ pub struct Engine {
     pending_no_ops: Vec<NoOpRecord>,
     /// 逻辑时钟（毫秒）。`inject_now` 注入；引擎自身绝不读墙钟。
     now_ms: u64,
+    /// 当前 tick 电力结算缓存（阶段②派生；`None` = 构造后尚未经历结算）。
+    /// **非权威状态**（决议 4：不落 `WorldState`、不入状态哈希）——权威口径为
+    /// 每 tick 步进前重算；消费方（生产 Task 12 / 观察 Task 18）经
+    /// [`Engine::power`] 取当 tick 结算值。
+    power: Option<PowerState>,
 }
 
 impl Engine {
@@ -126,6 +132,7 @@ impl Engine {
             applied_log: Vec::new(),
             pending_no_ops: Vec::new(),
             now_ms: 0,
+            power: None,
         })
     }
 
@@ -194,9 +201,12 @@ impl Engine {
         }
         self.applied_log.push(TickRecord { tick, applied, no_ops });
 
-        // ② 电力结算（Task 11 实现 `settle_power(world, rules)`：每 tick 步进前
-        //    结算一次；建造中实体不计供需、建成下 tick 供电）。
-        settle_power(&mut self.world);
+        // ② 电力结算（Task 11）：每 tick 步进前结算一次，基于该 tick 开始时的
+        //    实体集合；建造中实体不计供需、建成下 tick 供电（状态判定，不追补）。
+        //    结果非权威状态（决议 4：不落 WorldState、不入哈希），仅作观察/生产
+        //    消费的当 tick 缓存（[`Engine::power`]）。
+        let power = settle_power(&mut self.world, &self.rules);
+        self.power = Some(power);
 
         // ③ 模拟步进（Task 14/12/15 填充移动/生产/战斗；本任务接矿车自动采集）：
         //    tick_miners 驱动 MineOre 自动闭环（模拟步进阶段，与 ① 指令应用阶段分开；
@@ -243,6 +253,15 @@ impl Engine {
     pub fn rules(&self) -> &Ruleset {
         &self.rules
     }
+
+    /// 当前 tick 电力结算缓存（`step()` 阶段②派生；`None` = 构造后尚未结算）。
+    ///
+    /// **非权威状态**（决议 4：`PowerState` 按 tick 派生、不落 `WorldState`、
+    /// 不入状态哈希）——权威口径 = 每 tick 步进前重算；观察（Task 18 经济摘要）
+    /// 与生产（Task 12 低电调制）从这里取当 tick 结算值。
+    pub fn power(&self) -> Option<PowerState> {
+        self.power
+    }
 }
 
 /// 指令应用语义（Task 9-15 填充：部署/移动/采矿/生产/攻击……）。
@@ -254,9 +273,4 @@ fn apply_command(_world: &mut WorldState, _cmd: &PlayerCommand) {
     // （Move/Stop 接管、Mine 恢复）；派发接线待指令的实体寻址方案定案后随缝合任务补齐
     // （`PlayerCommand` 无实体选择字段，与部署派发同一遗留口）。
     // TODO(Task 14-15)：移动/生产/攻击按 CommandKind 分派；应用只发生在 tick 边界。
-}
-
-/// 电力结算（Task 11 实现：`settle_power(world, rules) -> PowerState`）。
-fn settle_power(_world: &mut WorldState) {
-    // TODO(Task 11)：每 tick 步进前结算供需；建造中实体不计供需、建成下 tick 供电。
 }

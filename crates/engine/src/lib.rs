@@ -24,6 +24,10 @@ pub use deploy::{
     initial_deploy_state, CmdError,
 };
 pub use economy::mining::{apply_miner_order, initial_miner_state, tick_miners};
+pub use economy::power::{
+    production_speed_permille, settle_power, PowerState, POWER_SUFFICIENT_PERMILLE,
+    PRODUCTION_SPEED_FLOOR_PERMILLE,
+};
 pub use engine::{Engine, EngineConfig, InitError, TickRecord};
 pub use hash::hash_state;
 pub use host::{
