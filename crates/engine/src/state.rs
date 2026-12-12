@@ -127,11 +127,22 @@ pub struct Entity {
     /// 当前指令（None = 无）。
     pub order: Option<CommandKind>,
     /// 移动目标格（Task 14；权威字段、入状态哈希）：`Move` 指令设之、
-    /// `Stop`/`Attack`/`Mine` 清之（Attack 接敌移动随 Task 15、矿车行程接管
-    /// 随后续任务）；[`crate::move_::step_movement`] 沿 [`crate::move_::find_path`]
-    /// 结果推进、到达目标格锚点即清（「到达停」）。`order` 只记指令原文不动，
+    /// `Stop`/`Mine` 清之（`Attack` 先清、由 [`crate::combat::tick_combat`] 逐
+    /// tick 按目标当前位置重设——接敌移动 Task 15；矿车行程接管随后续任务）；
+    /// [`crate::move_::step_movement`] 沿 [`crate::move_::find_path`] 结果推进、
+    /// 到达目标格锚点即清（「到达停」）。`order` 只记指令原文不动，
     /// 移动驱动以本字段为唯一权威。
     pub move_target: Option<GridPos>,
+    /// 攻击目标（Task 15；权威字段、入状态哈希）：`Attack` 指令设之、
+    /// `Stop`/`Move`/`Mine` 清之；目标死亡/丢失由 [`crate::combat::tick_combat`]
+    /// 清之（连同追击 [`Self::move_target`]，防悬空引用——确定性红线）。
+    /// 与 [`Self::move_target`] 并列：交战驱动（射程/冷却/开火/追击）以本字段
+    /// 为唯一权威，[`Self::order`] 只记指令原文。
+    pub attack_target: Option<EntityId>,
+    /// 攻击冷却剩余 tick（Task 15；权威字段、入状态哈希）：开火置
+    /// `武器 cooldown_ticks`，交战中（有 [`Self::attack_target`]）每 tick 递减 1、
+    /// 归零方可再开火（脱离交战冻结）。
+    pub attack_cooldown: u64,
     /// 部署链生命周期状态（见 [`DeployState`]；`None` = 非部署链「其它」类）。
     pub deploy: Option<DeployState>,
     /// 矿车自动采集状态（见 [`MinerState`]；`None` = 非矿车「其它」类）。

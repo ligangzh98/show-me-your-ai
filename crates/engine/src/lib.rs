@@ -3,9 +3,11 @@
 //! 本 crate 建立权威世界状态（[`state`]）、确定性 RNG（[`rng`]）、状态哈希（[`hash`]）、
 //! tick 循环 + 指令入队（[`engine`]、[`intake`]）、指令日志/回放（[`log`]）、
 //! 会话边界（[`session`]：角色权限、角色宽限、观察背压）与无头宿主装配（[`host`]）；
-//! 地图数据表/放置校验（[`map`]）、规则数据表/`ruleset_hash`（[`ruleset`]）与
-//! 经济系统（[`economy`]：矿车自动采集、电力结算、生产队列/被毁退款）。
+//! 地图数据表/放置校验（[`map`]）、规则数据表/`ruleset_hash`（[`ruleset`]）、
+//! 经济系统（[`economy`]：矿车自动采集、电力结算、生产队列/被毁退款）与
+//! 战斗系统（[`combat`]：射程/冷却/伤害定点结算/死亡处置，Task 15）。
 
+pub mod combat;
 pub mod deploy;
 pub mod economy;
 pub mod engine;
@@ -20,8 +22,9 @@ pub mod ruleset;
 pub mod session;
 pub mod state;
 
+pub use combat::{apply_damage, damage_after_armor, tick_combat};
 pub use deploy::{
-    advance_construction, apply_cancel_deploy, apply_damage, apply_deploy, complete_construction,
+    advance_construction, apply_cancel_deploy, apply_deploy, complete_construction,
     initial_deploy_state, tick_construction, CmdError,
 };
 pub use economy::mining::{apply_miner_order, initial_miner_state, tick_miners};
@@ -46,7 +49,7 @@ pub use protocol::*;
 pub use rng::RngState;
 pub use ruleset::{
     BuildMethod, Footprint, ItemCategory, ItemDef, MineOreDef, Ruleset, RulesetError, WeaponDef,
-    DEFAULT_STARTING_FUNDS, DEFAULT_TICK_HZ,
+    DEFAULT_ARMOR_PERMILLE, DEFAULT_STARTING_FUNDS, DEFAULT_TICK_HZ,
 };
 pub use session::{ObsQueue, Session, BOT_PLAYER_GRACE_MS, HUMAN_PLAYER_GRACE_MS, OBS_QUEUE_CAP};
 pub use state::{

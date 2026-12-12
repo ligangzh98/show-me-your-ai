@@ -5,7 +5,8 @@
 //! - 覆盖 [`WorldState`] 的**全部**权威字段：tick、RNG 状态、玩家、**生产队列**
 //!   （[`WorldState::queues`] 按「席位 × 类别」键控，键与 [`QueueEntry`]
 //!   item/进度/总量及 FIFO 序都入哈希）、实体（含移动积分器余数、**移动目标**
-//!   [`Entity::move_target`]、**部署状态**
+//!   [`Entity::move_target`]、**攻击目标/攻击冷却** [`Entity::attack_target`] /
+//!   [`Entity::attack_cooldown`]、**部署状态**
 //!   [`DeployState`]、**矿车态** [`MinerState`]）、地图（`w`/`h` 可走层尺寸、含**矿脉储量**
 //!   [`MapState::ore_amounts`]）、**完成未放置建筑** [`WorldState::pending_placement`]
 //!   （完成序即写入序）与**实体 id 分配水位** [`WorldState::next_entity_id`]）。
@@ -34,8 +35,9 @@ use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIn
 ///（单位类指令增实体寻址选择集 `units`、部署链增 `unit`、`Mine.target` 改矿区格
 /// [`GridPos`]）→ v6（`Entity.order` 入编码，布局变更必须升域前缀）；
 /// 增 `Entity.move_target` 移动目标与 `MapState.w`/`h` 可走层尺寸（Task 14
-/// 移动/寻路字段布局变更）→ v7。
-const DOMAIN: &[u8] = b"ra2-world-state-v7";
+/// 移动/寻路字段布局变更）→ v7；增 `Entity.attack_target` 攻击目标与
+/// `Entity.attack_cooldown` 攻击冷却（Task 15 战斗字段布局变更）→ v8。
+const DOMAIN: &[u8] = b"ra2-world-state-v8";
 
 /// 权威状态哈希（blake3，32 字节）。
 pub fn hash_state(state: &WorldState) -> [u8; 32] {
@@ -160,6 +162,16 @@ fn put_opt_grid_pos(out: &mut Vec<u8>, g: &Option<GridPos>) {
     }
 }
 
+fn put_opt_entity_id(out: &mut Vec<u8>, t: &Option<EntityId>) {
+    match t {
+        None => put_u8(out, 0),
+        Some(id) => {
+            put_u8(out, 1);
+            put_u64(out, *id);
+        }
+    }
+}
+
 fn put_deploy_state(out: &mut Vec<u8>, d: &Option<DeployState>) {
     match d {
         None => put_u8(out, 0),
@@ -256,6 +268,8 @@ fn put_entity(out: &mut Vec<u8>, e: &Entity) {
     put_move_int(out, &e.move_int);
     put_opt_command(out, &e.order);
     put_opt_grid_pos(out, &e.move_target);
+    put_opt_entity_id(out, &e.attack_target);
+    put_u64(out, e.attack_cooldown);
     put_deploy_state(out, &e.deploy);
     put_miner(out, &e.miner);
 }

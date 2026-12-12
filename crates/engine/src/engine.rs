@@ -12,7 +12,9 @@
 //! - **`seq` 水位**：发送方严格递增；引擎水位只前进，`seq ≤` 水位的跨 tick 重传
 //!   幂等丢弃（`DuplicateSeq`）。
 //! - `step()` 顺序写死：⓪ 电力结算（start-of-tick 实体集合）→ ① 应用排队指令
-//!   → ② 模拟步进（矿车自动采集 [`crate::economy::mining::tick_miners`] +
+//!   → ② 模拟步进（战斗结算 [`crate::combat::tick_combat`]（**先于**移动：① 设的
+//!   攻击目标同 tick 起追击/开火）+ 移动积分 [`crate::move_::step_movement`] +
+//!   矿车自动采集 [`crate::economy::mining::tick_miners`] +
 //!   生产队列 [`crate::economy::production::tick_production`]（队列速度取 ⓪ 的
 //!   [`PowerState`]）+ 推进 tick 计数与 RNG）→ ③ 终局评估（唯一评估点：tick 末
 //!   稳定状态）。**⓪ 先于 ①② 是结构性事实**：放置（① 生效）/建成（② 生效）都在
@@ -270,9 +272,14 @@ impl Engine {
         }
         self.applied_log.push(TickRecord { tick, applied, no_ops });
 
-        // ② 模拟步进（Task 15 填充战斗；移动 Task 14、施工驱动 Task 13、生产
-        //    Task 12、矿车 Task 10 已接）：step_movement 移动积分器推进
-        //    （沿 find_path 结果连续推进、到达即停；纯运动学、不触碰矿车态）；
+        // ② 模拟步进（Task 15 起含战斗；移动 Task 14、施工驱动 Task 13、生产
+        //    Task 12、矿车 Task 10 已接）：tick_combat 战斗结算（射程判定/冷却
+        //    节奏/伤害定点结算/死亡处置与引用清理；**先于 step_movement**——
+        //    ① 设的攻击目标同 tick 起追击/开火，与 Move 同 tick 起步同口径，
+        //    详见 crate::combat 模块契约）；
+        //    step_movement 移动积分器推进
+        //    （沿 find_path 结果连续推进、到达即停；纯运动学、不触碰矿车态；
+        //    追击移动目标由 tick_combat 逐 tick 重设后在此消费）；
         //    tick_construction 推进部署链施工（每 tick +1，
         //    达 `build_time` 转「建造厂（完成）」——完成的建筑自下一 tick 的 ⓪
         //    计入电力、且 ① 的生产前置从下一 tick 起放行）；
@@ -282,6 +289,7 @@ impl Engine {
         //    出兵创建实体 / 进 pending_placement——实体/放置都在 ⓪ 之后出现，
         //    自下一 tick 的 ⓪ 计入电力）；随后推进 tick 计数与 RNG 一次——每 tick
         //    都动 RNG，空指令局哈希也逐 tick 前进。
+        crate::combat::tick_combat(&mut self.world, &self.rules);
         crate::move_::step_movement(&mut self.world, &self.rules);
         crate::deploy::tick_construction(&mut self.world, &self.rules);
         crate::economy::mining::tick_miners(&mut self.world, &self.rules);
@@ -359,9 +367,11 @@ impl Engine {
 ///
 /// 单位类指令（`Move`/`Attack`/`Stop`/`Mine`）对选择集内每个自有实体：先过
 /// 干预边界（矿车自动采矿的接管/恢复，非矿车透明），再记
-/// [`crate::state::Entity::order`] 当前指令（权威字段、入状态哈希）并按 Task 14
-/// 接线移动目标（`Move` 设 [`crate::state::Entity::move_target`]、其余单位类指令
-/// 清之；移动/交战消费见 [`crate::move_`] 与 Task 15）。`SetRally`/`Resign` 本任务
+/// [`crate::state::Entity::order`] 当前指令（权威字段、入状态哈希）并按 Task 14/15
+/// 接线移动/攻击目标（`Move` 设 [`crate::state::Entity::move_target`]、`Attack` 设
+/// [`crate::state::Entity::attack_target`] 交战目标、其余单位类指令清之；移动
+/// 消费见 [`crate::move_`]、交战/追击消费见 [`crate::combat::tick_combat`]）。
+/// `SetRally`/`Resign` 本任务
 /// 无世界效果（出兵点随移动/寻路接线、离场败因随 Task 17 终局裁决接线）。
 fn apply_command(
     world: &mut WorldState,
@@ -392,23 +402,30 @@ fn apply_command(
                 // 干预边界（方案 A）：Move/Stop 接管、Mine 恢复/指定矿区。
                 let _ = crate::economy::mining::apply_miner_order(world, rules, id, k);
                 if let Some(e) = world.entities.get_mut(&id) {
-                    // Task 14 移动接线：Move 设移动目标（新 leg 清 path_param、
-                    // 积余严格保留）；Stop/Attack/Mine 清目标（Attack 接敌移动随
-                    // Task 15、矿车真实行程接管随后续任务）。
+                    // Task 14/15 移动与交战接线：Move 设移动目标（新 leg 清
+                    // path_param、积余严格保留）；Attack 设攻击目标（权威字段，
+                    // 追击/开火由 tick_combat 逐 tick 驱动、同 tick 起效）；
+                    // Stop/Mine 清移动与攻击目标（矿车真实行程接管随后续任务）。
                     match k {
                         CommandKind::Move { to, .. } => {
                             e.move_target = Some(to.clone());
                             e.move_int.path_param = 0;
+                            e.attack_target = None;
                         }
-                        CommandKind::Stop { .. }
-                        | CommandKind::Attack { .. }
-                        | CommandKind::Mine { .. } => {
+                        CommandKind::Attack { target, .. } => {
                             e.move_target = None;
                             e.move_int.path_param = 0;
+                            e.attack_target = Some(*target);
+                        }
+                        CommandKind::Stop { .. } | CommandKind::Mine { .. } => {
+                            e.move_target = None;
+                            e.move_int.path_param = 0;
+                            e.attack_target = None;
                         }
                         _ => unreachable!("本臂只匹配单位类指令"),
                     }
-                    // 当前指令（权威字段入哈希；Task 14/15 的移动/交战驱动读它）。
+                    // 当前指令（权威字段入哈希；Task 14/15 的移动/交战驱动以
+                    // move_target/attack_target 为唯一权威，order 只记原文）。
                     e.order = Some(k.clone());
                 }
             }

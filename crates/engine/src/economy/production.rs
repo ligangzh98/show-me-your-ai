@@ -112,6 +112,8 @@ fn create_entity(
             move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
             order: None,
             move_target: None,
+            attack_target: None,
+            attack_cooldown: 0,
             deploy: initial_deploy_state(item, def),
             miner: initial_miner_state(def),
         },
@@ -276,7 +278,7 @@ pub fn apply_place(
 /// `produces == None` 的被毁实体（非生产建筑/单位）**不触碰任何队列**。
 ///
 /// **必须在实体移除前调用**（按 `id` 解析归属席位与条目；击毁边在
-/// [`crate::deploy::apply_damage`]，本钩子不负责移除实体）；实体已不在 →
+/// [`crate::combat::apply_damage`]，本钩子不负责移除实体）；实体已不在 →
 /// 防御性无操作；条目缺失规则表属不变量违例，防御性无 `produces` 处理
 /// （不触碰队列）。
 pub fn on_building_destroyed(world: &mut WorldState, id: EntityId, rules: &Ruleset) {

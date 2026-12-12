@@ -31,14 +31,17 @@ use protocol::ItemId;
 /// 占地（宽, 高），单位：格。≥ 1×1。
 pub type Footprint = (u32, u32);
 
-/// 武器条目（第一版最小集：伤害/射程/冷却，全整数）。
+/// 武器条目（第一版最小集：伤害/射程/冷却，全整数；Task 15 消费）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WeaponDef {
     /// 每次命中伤害（HP 原始单位，`HP_SCALE` 换算见 [`Ruleset::hp_scale`]）。
+    /// `from_toml` 校验 **非负**。
     pub damage: i64,
-    /// 射程（格）。
+    /// 射程（格，整数；v1 口径 = 双方 [`crate::move_::cell_at`] 格的切比雪夫距离）。
+    /// `from_toml` 校验 **非负**。
     pub range: i64,
-    /// 攻击冷却（tick）。
+    /// 攻击冷却（tick）：开火后 `cooldown_ticks` tick 方可再开火（0 = 每 tick）。
+    /// `u64` 类型保证非负。
     pub cooldown_ticks: u64,
 }
 
@@ -116,8 +119,16 @@ pub struct ItemDef {
     /// 溢出）；[`crate::move_::step_movement`] 消费。影响胜负的数值 → 参与
     /// [`Ruleset::hash`]。
     pub speed: i64,
-    /// 武器（无则 None）。
+    /// 武器（无则 None）：`damage`/`range`/`cooldown_ticks` 全整数，
+    /// `from_toml` 校验 **damage/range 非负**（`cooldown_ticks` 为 `u64`、
+    /// 类型保证非负）。[`crate::combat`] 消费（Task 15）。
     pub weapon: Option<WeaponDef>,
+    /// 护甲（承受伤害千分比；Task 15）：伤害结算
+    /// `damage × armor_permille / 1000`（trunc 向零，[`crate::combat::damage_after_armor`]）
+    /// ——750 = 承受 75%（减伤 25%）、1000 = 无减伤、0 = 全额格杀。
+    /// TOML 缺省 [`DEFAULT_ARMOR_PERMILLE`]；`from_toml` 校验 **非负**。
+    /// 影响胜负的数值 → 参与 [`Ruleset::hash`]。
+    pub armor_permille: i64,
     /// 精炼/回收建筑：矿车卸货点（`MineOre` 自动循环的返程目标）。
     pub is_refinery: bool,
     /// 采矿能力（`MineOre`，无则 None）：驱动矿车自动采集（[`crate::economy::mining`]）。
@@ -144,6 +155,9 @@ pub const DEFAULT_TICK_HZ: u32 = 20;
 /// 可覆盖）。设计「每方开局拥有基地车（及**数据表规定的**起始单位/资金）」——
 /// 影响胜负的数值 → 参与 [`Ruleset::hash`]。
 pub const DEFAULT_STARTING_FUNDS: i64 = 10_000;
+
+/// 默认护甲（承受伤害千分比 = 1000 = 无减伤）：TOML 缺省 `armor_permille` 取值。
+pub const DEFAULT_ARMOR_PERMILLE: i64 = 1000;
 
 /// 规则集：条目表 + 数值换算常量。权威数值口径经 [`Ruleset::hash`] 对外承诺。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,6 +246,11 @@ fn default_starting_funds() -> i64 {
     DEFAULT_STARTING_FUNDS
 }
 
+/// TOML 缺省护甲 = [`DEFAULT_ARMOR_PERMILLE`]（无减伤）。
+fn default_armor_permille() -> i64 {
+    DEFAULT_ARMOR_PERMILLE
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ItemFile {
@@ -260,6 +279,9 @@ struct ItemFile {
     speed: i64,
     #[serde(default)]
     weapon: Option<WeaponFile>,
+    /// 护甲（承受伤害千分比；缺省 = [`DEFAULT_ARMOR_PERMILLE`] = 无减伤）。
+    #[serde(default = "default_armor_permille")]
+    armor_permille: i64,
     #[serde(default)]
     is_refinery: bool,
     #[serde(default)]
@@ -337,6 +359,20 @@ impl Ruleset {
                     return Err(RulesetError::InvalidDef { item, reason: "mine_ore.amount_per_tick 必须 > 0" });
                 }
             }
+            // 战斗字段取值契约（Task 8 审查 Minor 顺带补上；Task 15）：damage/range
+            // 不得为负（cooldown_ticks 为 u64、类型保证非负，TOML 负值解析即拒）；
+            // 护甲不得为负（承受伤害千分比，0 = 全额格杀合法）。
+            if let Some(w) = &it.weapon {
+                if w.damage < 0 {
+                    return Err(RulesetError::InvalidDef { item, reason: "weapon.damage 不得为负" });
+                }
+                if w.range < 0 {
+                    return Err(RulesetError::InvalidDef { item, reason: "weapon.range 不得为负" });
+                }
+            }
+            if it.armor_permille < 0 {
+                return Err(RulesetError::InvalidDef { item, reason: "armor_permille 不得为负" });
+            }
             rules.items.insert(
                 item,
                 ItemDef {
@@ -356,6 +392,7 @@ impl Ruleset {
                         range: w.range,
                         cooldown_ticks: w.cooldown_ticks,
                     }),
+                    armor_permille: it.armor_permille,
                     is_refinery: it.is_refinery,
                     mine_ore: it.mine_ore.map(|m| MineOreDef {
                         capacity: m.capacity,
@@ -412,6 +449,7 @@ impl Ruleset {
                     put_u64(&mut out, w.cooldown_ticks);
                 }
             }
+            put_i64(&mut out, def.armor_permille);
             put_bool(&mut out, def.is_refinery);
             match &def.mine_ore {
                 None => put_bool(&mut out, false),
@@ -429,8 +467,9 @@ impl Ruleset {
 /// 域分隔前缀：标识 `ruleset_hash` 编码结构与版本（条目增 `is_refinery`/`mine_ore`
 /// 载荷 → v2；顶层增 `low_power_floor_permille` 低电惩罚下限 → v3；条目增
 /// `category`/`produces` 显式类别 → v4；顶层增 `starting_funds` 开局资金 → v5；
-/// 条目增 `build_time` 施工时长 → v6；条目增 `speed` 移动速度 → v7）。
-const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v7";
+/// 条目增 `build_time` 施工时长 → v6；条目增 `speed` 移动速度 → v7；条目增
+/// `armor_permille` 护甲减伤（战斗，Task 15）→ v8）。
+const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v8";
 
 // ---- 规范化编码：定长大端（与 `hash.rs` 同纪律）----
 

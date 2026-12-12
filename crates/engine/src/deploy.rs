@@ -7,7 +7,7 @@
 //! | 可机动基地车 | 部署指令生效（tick 边界） | 建造厂（在建） | [`apply_deploy`] |
 //! | 建造厂（在建） | 施工进度完成（每 tick +1，达 `build_time`） | 建造厂（完成） | [`tick_construction`] → [`complete_construction`] |
 //! | 建造厂（在建） | 玩家取消（非致命中断） | 可机动基地车（带当前血量回退） | [`apply_cancel_deploy`] |
-//! | 建造厂（在建）或（完成） | 血量归零（被击毁） | 实体消失 | [`apply_damage`] |
+//! | 建造厂（在建）或（完成） | 血量归零（被击毁） | 实体消失 | [`crate::combat::apply_damage`] |
 //! | 建造厂（完成） | —— | 第一版**无**回退边 | （边不存在） |
 //!
 //! # 语义契约
@@ -22,8 +22,10 @@
 //!   `from_item` 还原。血量**绝对值保留、钳制**到翻转后条目的 `hp` 上限
 //!   （部署钳到建造厂上限、取消钳回 MCV 上限；≥ 1 约束不变，0 血走击毁边）。
 //! - **取消 ≠ 击毁，两条边分开写死**：取消（[`apply_cancel_deploy`]）是玩家
-//!   主动操作，回退 MCV 且**带当前血量**、不销毁实体；被击毁（[`apply_damage`]）
-//!   是致命中断，`entities.remove` **直接消失**——不存在「被击毁后带血复活」，
+//!   主动操作，回退 MCV 且**带当前血量**、不销毁实体；被击毁
+//!   （[`crate::combat::apply_damage`]）是致命中断，`entities.remove` **直接
+//!   消失**（死亡处置单点在 [`crate::combat`]：移除前 `on_building_destroyed`
+//!   退款 + 死亡引用清理）——不存在「被击毁后带血复活」，
 //!   「打断」一词不存在于语义中。
 //! - **完成态无回退边**：对完成建造厂取消/重复部署一律 [`CmdError::WrongState`]。
 //! - 校验口径（[`apply_deploy`]）：实体存在 → 归属由调用方保证（指令应用阶段按
@@ -275,24 +277,4 @@ pub fn complete_construction(world: &mut WorldState, id: EntityId) -> Result<(),
     };
     e.deploy = Some(DeployState::BuildingComplete { from_item });
     Ok(())
-}
-
-/// 边 4：血量归零（被击毁）--> 实体消失（战斗系统 Task 15 的伤害入口）。
-///
-/// 扣血（整数、饱和）后 `hp ≤ 0` → `entities.remove` **直接消失**——
-/// **不生成 MCV**（取消与击毁是两条分开的边，不存在「被击毁后带血复活」）。
-/// 返回是否死亡：实体不存在或 `dmg ≤ 0` → `false`（非死亡事件，无副作用）。
-pub fn apply_damage(world: &mut WorldState, id: EntityId, dmg: i64) -> bool {
-    let hp = match world.entities.get_mut(&id) {
-        Some(e) if dmg > 0 => {
-            e.hp = e.hp.saturating_sub(dmg);
-            e.hp
-        }
-        _ => return false,
-    };
-    if hp <= 0 {
-        world.entities.remove(&id);
-        return true;
-    }
-    false
 }

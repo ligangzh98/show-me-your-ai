@@ -97,6 +97,9 @@ fn entity_alpha() -> Entity {
         move_int: MoveIntegrator { path_param: 11, remainder: Fixed(-7) },
         order: Some(CommandKind::Move { units: vec![7, 3], to: GridPos { x: 2, y: 3 } }),
         move_target: Some(GridPos { x: 2, y: 3 }),
+        // 战斗态代表值（Task 15）：攻击目标 + 攻击冷却。
+        attack_target: Some(3),
+        attack_cooldown: 5,
         deploy: Some(DeployState::BuildingComplete { from_item: 2 }),
         // 矿车态代表值（Task 10）：override/载量/目标格/阶段全字段占位。
         miner: Some(MinerState {
@@ -119,6 +122,8 @@ fn entity_beta() -> Entity {
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
         move_target: None,
+        attack_target: None,
+        attack_cooldown: 0,
         deploy: Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1 }),
         miner: None,
     }
@@ -267,6 +272,18 @@ fn test_hash_changes_on_any_authoritative_field() {
     assert_ne!(hash_state(&w), h0, "move_target None/Some 区分必须进哈希");
 
     let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().attack_target = Some(3);
+    assert_ne!(hash_state(&w), h0, "entity.attack_target 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().attack_target = None;
+    assert_ne!(hash_state(&w), h0, "attack_target None/Some 区分必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().attack_cooldown = 6;
+    assert_ne!(hash_state(&w), h0, "entity.attack_cooldown 必须进哈希");
+
+    let mut w = base.clone();
     w.entities.get_mut(&3).unwrap().deploy = Some(DeployState::McvMobile);
     assert_ne!(hash_state(&w), h0, "entity.deploy 必须进哈希");
 
@@ -375,6 +392,47 @@ fn test_deploy_state_in_state_hash() {
                 hash_state(&wa),
                 hash_state(&wb),
                 "DeployState 取值必须两两不同哈希: {a:?} vs {b:?}"
+            );
+        }
+    }
+}
+
+/// 规约 M0-UNIT 3（Task 15 扩展）：`Entity.attack_target`（攻击目标）与
+/// `Entity.attack_cooldown`（攻击冷却）是权威字段，必须进哈希——逐字段扰动必变，
+/// 且 `attack_target` 全取值两两不同哈希（None/Some 区分与载荷都进编码）。
+#[test]
+fn test_attack_fields_in_state_hash() {
+    let base = baseline(); // 实体 7: attack_target = Some(3)、attack_cooldown = 5
+    let h0 = hash_state(&base);
+
+    // 逐字段扰动（与基准不同必变哈希；基准 = 实体 7 attack_target = Some(3)）
+    for v in [None, Some(4)] {
+        let mut w = base.clone();
+        w.entities.get_mut(&7).unwrap().attack_target = v;
+        assert_ne!(hash_state(&w), h0, "扰动 attack_target 必须变哈希: {v:?}");
+    }
+    let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().attack_target = Some(3);
+    assert_ne!(hash_state(&w), h0, "扰动 attack_target 必须变哈希（实体 3）");
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().attack_cooldown = 4;
+    assert_ne!(hash_state(&w), h0, "attack_cooldown ±1 必须变哈希");
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().attack_cooldown = 0;
+    assert_ne!(hash_state(&w), h0, "attack_cooldown 归零必须变哈希");
+
+    // 全取值两两不同哈希（编码单射：None/Some 区分与 target 载荷）
+    let variants: [Option<u64>; 4] = [None, Some(0), Some(3), Some(4)];
+    for (i, a) in variants.iter().enumerate() {
+        for b in &variants[i + 1..] {
+            let mut wa = base.clone();
+            wa.entities.get_mut(&7).unwrap().attack_target = *a;
+            let mut wb = base.clone();
+            wb.entities.get_mut(&7).unwrap().attack_target = *b;
+            assert_ne!(
+                hash_state(&wa),
+                hash_state(&wb),
+                "attack_target 取值必须两两不同哈希: {a:?} vs {b:?}"
             );
         }
     }
@@ -566,7 +624,7 @@ fn test_log_cursor_not_in_world_hash() {
     let RngState(_rng_state) = rng;
     let _ = (tick, players, queues, map, pending_placement, next_entity_id);
     let e = entities.get(&3).unwrap();
-    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _, move_target: _, deploy: _, miner: _ } = e;
+    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _, move_target: _, attack_target: _, attack_cooldown: _, deploy: _, miner: _ } = e;
     let MoveIntegrator { path_param: _, remainder: _ } = move_int;
 
     // 运行期：哈希只依赖世界状态本身
@@ -623,7 +681,7 @@ fn test_forbid_float_in_authoritative_state() {
         assert_no_float(&item);
     }
     for e in entities.values() {
-        let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _, move_target, deploy, miner } = e;
+        let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _, move_target, attack_target, attack_cooldown, deploy, miner } = e;
         assert_no_float(id);
         assert_no_float(owner);
         assert_no_float(kind);
@@ -640,6 +698,11 @@ fn test_forbid_float_in_authoritative_state() {
                 assert_no_float(&g.y);
             }
         }
+        match attack_target {
+            None => {}
+            Some(t) => assert_no_float(t),
+        }
+        assert_no_float(attack_cooldown);
         match deploy {
             None | Some(DeployState::McvMobile) => {}
             Some(DeployState::BuildingUnderConstruction { progress, from_item }) => {
@@ -687,6 +750,7 @@ fn test_forbid_float_in_authoritative_state() {
         include_str!("../../src/deploy.rs"),
         include_str!("../../src/move_/path.rs"),
         include_str!("../../src/move_/integrator.rs"),
+        include_str!("../../src/combat.rs"),
         include_str!("../../src/economy/mining.rs"),
         include_str!("../../src/economy/production.rs"),
         include_str!("../../../protocol/src/types.rs"),
@@ -727,7 +791,7 @@ fn map_with(w: u32, h: u32, blocked: &[(i32, i32)]) -> MapState {
     m
 }
 
-/// 移动测试实体（kind 1 = runner 条目；无部署/矿车态）。
+/// 移动测试实体（kind 1 = runner 条目；无部署/矿车/战斗态）。
 fn runner(id: u64, x: i64, y: i64, target: Option<GridPos>) -> Entity {
     Entity {
         id,
@@ -741,6 +805,8 @@ fn runner(id: u64, x: i64, y: i64, target: Option<GridPos>) -> Entity {
         deploy: None,
         miner: None,
         move_target: target,
+        attack_target: None,
+        attack_cooldown: 0,
     }
 }
 
@@ -985,4 +1051,40 @@ fn test_rng_deterministic_and_zero_seed_advances() {
     let mut seeded = RngState(engine::rng::ZERO_FIXUP_SEED);
     let s_seq: Vec<u64> = (0..8).map(|_| seeded.next()).collect();
     assert_eq!(z_seq, s_seq, "0 初值必须等价于 ZERO_FIXUP_SEED 播种");
+}
+
+// ===========================================================================
+// Task 15：伤害定点结算（护甲减伤百分比 trunc 奇对称 + 溢出饱和）
+// ===========================================================================
+
+use engine::damage_after_armor;
+
+/// 规约 M2-UNIT combat 1（brief Step 1）：护甲减伤百分比定点 trunc 舍入——
+/// `damage × armor_permille / 1000` 向零截断（与 `mul_pct_trunc` 同规）；
+/// armor=750‰、damage=3 → 2；负向同规（奇对称）。
+#[test]
+fn test_damage_fixed_point_trunc_rounding() {
+    let _ = take_overflow_event(); // 清残留，保证断言起点干净
+
+    // armor=750‰、damage=3 → 2（3 × 750/1000 = 2.25，trunc 向零）；负向同规
+    assert_eq!(damage_after_armor(3, 750), 2, "3 × 750‰ 应为 2");
+    assert_eq!(damage_after_armor(-3, 750), -2, "负向同规：-3 × 750‰ 应为 -2");
+    assert_eq!(
+        damage_after_armor(-3, 750),
+        -damage_after_armor(3, 750),
+        "trunc 必须奇对称 f(-x) = -f(x)"
+    );
+
+    // 边界：无减伤（1000‰）原值、全额格杀（0‰）归零
+    assert_eq!(damage_after_armor(7, 1000), 7, "1000‰ = 无减伤");
+    assert_eq!(damage_after_armor(7, 0), 0, "0‰ = 全额格杀");
+
+    // 非整除案例同规 trunc 向零（10 × 750/1000 = 7.5 → 7；负向 -7）
+    assert_eq!(damage_after_armor(10, 750), 7);
+    assert_eq!(damage_after_armor(-10, 750), -7);
+
+    // 溢出饱和 + 溢出事件（统一定点乘除与 mul_pct_trunc 同规）
+    assert_eq!(damage_after_armor(i64::MAX, 2000), i64::MAX, "上溢必须饱和到 i64::MAX");
+    assert!(take_overflow_event(), "饱和必须置溢出事件（debug 断言位）");
+    assert!(!take_overflow_event(), "take 必须读取并清除");
 }

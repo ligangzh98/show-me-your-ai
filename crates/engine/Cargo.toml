@@ -41,6 +41,10 @@ name = "unit_movement"
 path = "tests/unit/movement.rs"
 
 [[test]]
+name = "unit_combat"
+path = "tests/unit/combat.rs"
+
+[[test]]
 name = "unit_production"
 path = "tests/unit/production.rs"
 

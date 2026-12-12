@@ -88,6 +88,8 @@ fn ent(id: EntityId, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity 
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
         move_target: None,
+        attack_target: None,
+        attack_cooldown: 0,
         deploy: None,
         miner: None,
     }

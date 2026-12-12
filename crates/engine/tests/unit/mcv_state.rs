@@ -61,6 +61,8 @@ fn ent(
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
         move_target: None,
+        attack_target: None,
+        attack_cooldown: 0,
         deploy,
         // 放置/部署校验与矿车态无关；该 helper 构造的皆为「其它」类实体。
         miner: None,
@@ -146,7 +148,7 @@ fn test_under_construction_cancel_return_mobile_mcv() {
     apply_deploy(&map, &mut w, &r, 1).expect("部署应生效");
 
     // 先打掉一部分血（非致命）：取消边必须继承**当前**血量，而非满血。
-    assert!(!apply_damage(&mut w, 1, 223), "223 伤害不应致死");
+    assert!(!apply_damage(&mut w, &r, 1, 223), "223 伤害不应致死");
     assert_eq!(w.entities[&1].hp, 777, "伤害已生效");
 
     apply_cancel_deploy(&mut w, &r, 1).expect("在建可取消（非致命中断）");
@@ -234,7 +236,7 @@ fn test_under_construction_destroyed_disappear_no_mcv() {
     let mut w = world(vec![mcv(1, 0, 4, 4, 1_000)]);
     apply_deploy(&map, &mut w, &r, 1).expect("部署应生效");
 
-    assert!(apply_damage(&mut w, 1, 1_000_000), "血量归零 → 死亡");
+    assert!(apply_damage(&mut w, &r, 1, 1_000_000), "血量归零 → 死亡");
 
     // 消失就是消失：实体被移除，且**不生成任何 MCV**。
     assert!(!w.entities.contains_key(&1), "被击毁实体必须消失");
@@ -277,7 +279,7 @@ fn test_complete_building_no_revert_to_mcv() {
     );
 
     // 边 4 也覆盖完成态：被击毁 → 消失，不生成 MCV。
-    assert!(apply_damage(&mut w, 1, 10_000), "完成态血量归零 → 死亡");
+    assert!(apply_damage(&mut w, &r, 1, 10_000), "完成态血量归零 → 死亡");
     assert!(w.entities.is_empty(), "完成态被击毁同样消失、不生成 MCV");
 }
 
