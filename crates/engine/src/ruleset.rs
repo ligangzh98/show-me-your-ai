@@ -4,11 +4,12 @@
 //!
 //! - **权威数值禁浮点**：条目字段一律整数（`i64`/`u32`/`bool`）；容器用
 //!   [`BTreeMap`]（`ItemId` 升序即编码序，无哈希表迭代）。
-//! - **`ruleset_hash` 覆盖全部条目字段 + 数值换算常量**（[`Ruleset::coord_scale`] /
-//!   [`Ruleset::hp_scale`] / [`Ruleset::money_scale`] / [`Ruleset::tick_hz`]）：
-//!   换算常量变更即规则破坏性变更，哈希必须变——握手/日志头靠它防
-//!   「Bot 按旧规则写、引擎按新规则跑」（Task 6 移交点验，测试
-//!   `test_ruleset_hash_includes_scale_constants` 钉死）。
+//! - **`ruleset_hash` 覆盖全部条目字段 + 数值换算常量 + 惩罚档位/下限**（[`Ruleset::coord_scale`] /
+//!   [`Ruleset::hp_scale`] / [`Ruleset::money_scale`] / [`Ruleset::tick_hz`] /
+//!   [`Ruleset::low_power_floor_permille`]）：换算常量与影响胜负的惩罚数值变更
+//!   即规则破坏性变更，哈希必须变——握手/日志头靠它防「Bot 按旧规则写、引擎按
+//!   新规则跑」（Task 6 移交点验，测试 `test_ruleset_hash_includes_scale_constants`、
+//!   `test_low_power_floor_ruleset_data_and_hash` 钉死）。
 //! - **`power` 符号约定**：正 = 供电、负 = 耗电。
 //! - **[`BuildMethod`]（建造手段枚举）是同源锚点**：地图初始实体校验
 //!   （[`crate::map::validate_map`]）与击溃判定（Task 16）共用同一判定——
@@ -108,6 +109,10 @@ pub struct Ruleset {
     pub money_scale: i64,
     /// 逻辑 tick 速率（默认 [`DEFAULT_TICK_HZ`]）。
     pub tick_hz: u32,
+    /// 低电惩罚**非零下限**（‰，默认 [`crate::economy::power::PRODUCTION_SPEED_FLOOR_PERMILLE`]
+    /// = 250 = 1/4，设计写死）：断电方生产速度地板，**含建筑生产**。影响胜负的
+    /// 数值 → 参与 [`Ruleset::hash`]（设计「惩罚档位与下限值参与规则集哈希」）。
+    pub low_power_floor_permille: i64,
 }
 
 impl Default for Ruleset {
@@ -118,6 +123,7 @@ impl Default for Ruleset {
             hp_scale: protocol::HP_SCALE,
             money_scale: protocol::MONEY_SCALE,
             tick_hz: DEFAULT_TICK_HZ,
+            low_power_floor_permille: crate::economy::power::PRODUCTION_SPEED_FLOOR_PERMILLE,
         }
     }
 }
@@ -152,6 +158,16 @@ impl std::error::Error for RulesetError {}
 struct RulesetFile {
     #[serde(default)]
     items: Vec<ItemFile>,
+    /// 低电惩罚下限（‰）：缺省 = 设计写死默认
+    ///（[`crate::economy::power::PRODUCTION_SPEED_FLOOR_PERMILLE`]）；
+    /// 拼错/未知顶层字段仍由 `deny_unknown_fields` 拒载。
+    #[serde(default = "default_low_power_floor_permille")]
+    low_power_floor_permille: i64,
+}
+
+/// TOML 缺省低电惩罚下限 = 设计写死 250（1/4）。
+fn default_low_power_floor_permille() -> i64 {
+    crate::economy::power::PRODUCTION_SPEED_FLOOR_PERMILLE
 }
 
 #[derive(serde::Deserialize)]
@@ -200,6 +216,7 @@ impl Ruleset {
         let file: RulesetFile =
             toml::from_str(text).map_err(|e| RulesetError::Parse(e.to_string()))?;
         let mut rules = Ruleset::default();
+        rules.low_power_floor_permille = file.low_power_floor_permille;
         for it in file.items {
             let item = it.id;
             if rules.items.contains_key(&item) {
@@ -248,7 +265,9 @@ impl Ruleset {
         Ok(rules)
     }
 
-    /// `ruleset_hash`（blake3 小写十六进制）：覆盖**全部条目字段 + 数值换算常量**。
+    /// `ruleset_hash`（blake3 小写十六进制）：覆盖**全部条目字段 + 数值换算常量
+    /// + 惩罚档位/下限**（[`Self::low_power_floor_permille`]，设计「影响胜负的
+    /// 数值参与规则集哈希」）。
     ///
     /// 编码与 [`crate::hash::hash_state`] 同纪律（定长大端 + 个数前缀，键序 =
     /// `BTreeMap` 自然序）；改编码结构必须同步改域分隔前缀 `RULESET_DOMAIN`。
@@ -259,6 +278,7 @@ impl Ruleset {
         put_i64(&mut out, self.hp_scale);
         put_i64(&mut out, self.money_scale);
         put_u32(&mut out, self.tick_hz);
+        put_i64(&mut out, self.low_power_floor_permille);
         put_u64(&mut out, self.items.len() as u64);
         for (id, def) in &self.items {
             put_u32(&mut out, *id);
@@ -294,8 +314,8 @@ impl Ruleset {
 }
 
 /// 域分隔前缀：标识 `ruleset_hash` 编码结构与版本（条目增 `is_refinery`/`mine_ore`
-/// 载荷 → v2）。
-const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v2";
+/// 载荷 → v2；顶层增 `low_power_floor_permille` 低电惩罚下限 → v3）。
+const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v3";
 
 // ---- 规范化编码：定长大端（与 `hash.rs` 同纪律）----
 

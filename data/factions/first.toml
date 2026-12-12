@@ -10,6 +10,10 @@
 # - name 仅供人读并参与字段校验（加载器拒绝未知字段/缺字段，防拼写静默失效），
 #   不进 ruleset_hash；其余字段全部计入 ruleset_hash（含换算常量，见 engine::ruleset）。
 
+# 低电惩罚非零下限（‰）= 250（1/4，设计写死）：断电方生产速度地板，含建筑生产。
+# 影响胜负的数值 → 参与 ruleset_hash（engine::ruleset::Ruleset::hash）。
+low_power_floor_permille = 250
+
 [[items]]
 id = 1
 name = "mcv"

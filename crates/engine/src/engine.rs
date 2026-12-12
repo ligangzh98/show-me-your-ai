@@ -99,10 +99,11 @@ pub struct Engine {
     /// 逻辑时钟（毫秒）。`inject_now` 注入；引擎自身绝不读墙钟。
     now_ms: u64,
     /// 当前 tick 电力结算缓存（阶段②派生；`None` = 构造后尚未经历结算）。
-    /// **非权威状态**（决议 4：不落 `WorldState`、不入状态哈希）——权威口径为
+    /// **按席位**（`PlayerId` → [`PowerState`]，`BTreeMap` 键序稳定；只含拥有实体的
+    /// 席位）、**非权威状态**（决议 4：不落 `WorldState`、不入状态哈希）——权威口径为
     /// 每 tick 步进前重算；消费方（生产 Task 12 / 观察 Task 18）经
     /// [`Engine::power`] 取当 tick 结算值。
-    power: Option<PowerState>,
+    power: Option<BTreeMap<PlayerId, PowerState>>,
 }
 
 impl Engine {
@@ -201,8 +202,9 @@ impl Engine {
         }
         self.applied_log.push(TickRecord { tick, applied, no_ops });
 
-        // ② 电力结算（Task 11）：每 tick 步进前结算一次，基于该 tick 开始时的
-        //    实体集合；建造中实体不计供需、建成下 tick 供电（状态判定，不追补）。
+        // ② 电力结算（Task 11）：每 tick 步进前**按席位**结算一次，基于该 tick
+        //    开始时的实体集合；按 `entity.owner` 归集（A 的电厂不给 B 供电）、
+        //    建造中实体不计供需、建成下 tick 供电（状态判定，不追补）。
         //    结果非权威状态（决议 4：不落 WorldState、不入哈希），仅作观察/生产
         //    消费的当 tick 缓存（[`Engine::power`]）。
         let power = settle_power(&mut self.world, &self.rules);
@@ -256,11 +258,16 @@ impl Engine {
 
     /// 当前 tick 电力结算缓存（`step()` 阶段②派生；`None` = 构造后尚未结算）。
     ///
-    /// **非权威状态**（决议 4：`PowerState` 按 tick 派生、不落 `WorldState`、
-    /// 不入状态哈希）——权威口径 = 每 tick 步进前重算；观察（Task 18 经济摘要）
-    /// 与生产（Task 12 低电调制）从这里取当 tick 结算值。
-    pub fn power(&self) -> Option<PowerState> {
-        self.power
+    /// **按席位**：`BTreeMap<PlayerId, [`PowerState`]>`（只含拥有实体的席位；
+    /// 缺席位 = 无需求 = 充足档）。**非权威状态**（决议 4：`PowerState` 按 tick
+    /// 派生、不落 `WorldState`、不入状态哈希）——权威口径 = 每 tick 步进前重算；
+    /// 观察（Task 18 经济摘要按席位）与生产（Task 12 低电调制，按本席位值传
+    /// `production_speed_permille`）从这里取当 tick 结算值。
+    ///
+    /// 返回**克隆的快照**（席位数 = 实体所属席位数，量级极小；调用方拿不到
+    /// `&mut`，缓存本就是每 tick 被整体重算覆盖）。
+    pub fn power(&self) -> Option<BTreeMap<PlayerId, PowerState>> {
+        self.power.clone()
     }
 }
 
