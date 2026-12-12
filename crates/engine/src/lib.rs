@@ -46,7 +46,7 @@ pub use host::{
     HostError, RunSummary, ENGINE_VERSION, M0_MAP_HASH,
 };
 pub use intake::{DropReason, NoOpRecord, SubmitError};
-pub use log::{replay, CommandLog, LogError, LogMeta, Replay};
+pub use log::{replay, CommandLog, LogError, LogMeta, Replay, LOG_FORMAT};
 pub use map::{can_place, validate_map, InitialEntity, MapData, MapError, PlaceError};
 pub use move_::{cell_at, find_path, step_movement};
 pub use protocol::*;

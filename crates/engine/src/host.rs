@@ -62,7 +62,8 @@ pub fn m0_ruleset_hash() -> String {
 }
 
 /// M0 日志头部元数据（seed + 空地图占位哈希 + 真规则集哈希 + 协议换算口径）。
-/// `unit_table_version` 固定 1（HP/资金/坐标换算契约版本，见 [`crate::log`]）。
+/// `unit_table_version` 固定 1（HP/资金/坐标换算契约版本，见 [`crate::log`]）、
+/// `log_format` = [`crate::log::LOG_FORMAT`]（日志格式版本门禁）。
 /// 真地图对局用 [`run_headless`] 内建的真哈希口径（[`MapData::hash`]）。
 pub fn m0_meta(seed: u64, cfg: &EngineConfig) -> LogMeta {
     LogMeta {
@@ -73,11 +74,12 @@ pub fn m0_meta(seed: u64, cfg: &EngineConfig) -> LogMeta {
         tick_hz: cfg.tick_hz,
         coord_scale: protocol::COORD_SCALE as u32,
         unit_table_version: 1,
+        log_format: crate::log::LOG_FORMAT,
     }
 }
 
 /// 对局日志头元数据（**真哈希**口径）：`ruleset_hash` = [`Ruleset::hash`]、
-/// `map_hash` = [`MapData::hash`]。
+/// `map_hash` = [`MapData::hash`]；`log_format` = [`crate::log::LOG_FORMAT`]。
 pub fn game_meta(seed: u64, cfg: &EngineConfig, map: &MapData, rules: &Ruleset) -> LogMeta {
     LogMeta {
         seed,
@@ -87,6 +89,7 @@ pub fn game_meta(seed: u64, cfg: &EngineConfig, map: &MapData, rules: &Ruleset) 
         tick_hz: cfg.tick_hz,
         coord_scale: protocol::COORD_SCALE as u32,
         unit_table_version: 1,
+        log_format: crate::log::LOG_FORMAT,
     }
 }
 

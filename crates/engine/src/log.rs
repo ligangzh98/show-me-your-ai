@@ -6,13 +6,18 @@
 //!   `{"t":..,"cmds":[..],"no_ops":[..],"disconnected":[..],"crc":..}`（`disconnected`
 //!   = 本 tick 生效的席位离场事件，空数组常态）。头部元数据**先落盘**（[`CommandLog::create`]），
 //!   再逐 tick [`CommandLog::append_tick`] 追加 + `flush`——崩溃/断电最多留残行。
-//!   **格式扩键**（`disconnected`，2026-12 终局裁决修正）：缺键的旧行按
-//!   [`LogError::Truncated`] 拒绝（不「尽力兼容」）。
-//! - **头部 7 字段缺一即拒**（[`LogError::MissingField`]）：`seed` /
+//!   **格式扩键**（`disconnected`，2026-12 终局裁决修正）：格式变更即升
+//!   [`LOG_FORMAT`]（= 2）与 crate 版本——旧格式日志在版本门禁处即拒
+//!   （`MissingField`/`VersionMismatch`），不会误报 [`LogError::Truncated`]。
+//! - **头部 8 字段缺一即拒**（[`LogError::MissingField`]）：`seed` /
 //!   `engine_version` / `ruleset_hash` / `map_hash` / `tick_hz` / `coord_scale` /
-//!   `unit_table_version`（数值换算表版本）。[`CommandLog::open`] 逐字段与期望
-//!   比对：缺失 → `MissingField`，不符（含类型不符）→ [`LogError::VersionMismatch`]。
-//!   **不「尽力兼容」**：版本/哈希/换算/seed 不匹配一律拒绝加载，绝不带病回放。
+//!   `unit_table_version`（数值换算表版本）/ `log_format`（**日志格式版本**
+//!   [`LOG_FORMAT`]）。[`CommandLog::open`] 逐字段与期望比对：缺失 →
+//!   `MissingField`，不符（含类型不符）→ [`LogError::VersionMismatch`]。
+//!   **不「尽力兼容」**：版本/哈希/换算/seed/格式版本不匹配一律拒绝加载，
+//!   绝不带病回放。**先判版本再判截断**：头部版本门禁先行于一切行级判定
+//!   （旧行格式误报 `Truncated` 是诊断误导——旧格式日志必须报
+//!   `MissingField`/`VersionMismatch`）。
 //! - **每 tick 最小完整性标记**：`crc` = 该行内容（不含 `crc` 字段本身）的
 //!   blake3 前 8 字节（大端 u64）。内容按规范序序列化（写读两侧同一 serde 口径）。
 //! - **截断/不完整 → 拒绝加载**（[`LogError::Truncated`]），不得跑半截模拟出
@@ -57,8 +62,8 @@ use crate::map::MapData;
 use crate::ruleset::Ruleset;
 use crate::session::Session;
 
-/// 日志头部元数据（7 字段，缺一即 [`LogError::MissingField`]）。
-/// 字段序列化顺序即头部键序（规约口径）。
+/// 日志头部元数据（8 字段，缺一即 [`LogError::MissingField`]）。
+/// 字段序列化顺序即头部键序（规约口径）；`log_format` 恒为**末字段**。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LogMeta {
     pub seed: u64,
@@ -70,7 +75,24 @@ pub struct LogMeta {
     pub coord_scale: u32,
     /// 数值换算表版本（HP/资金/坐标换算契约的版本号）。
     pub unit_table_version: u32,
+    /// **日志格式版本**（[`LOG_FORMAT`]）：显式字段，独立于 crate 版本的隐式
+    /// 纪律。旧格式（= 1，行内无 `disconnected` 键）本来就会被拒——**先判版本
+    /// 再判截断**：旧格式日志报 [`LogError::VersionMismatch`]，不得被行级判定
+    /// 误报 [`LogError::Truncated`]。
+    pub log_format: u32,
 }
+
+/// 日志格式版本（头部 `log_format` 字段的当前值）。
+///
+/// - **2**（当前）：tick 行 `{"t","cmds","no_ops","disconnected","crc"}`
+///   （离场事件入账本，终局裁决 Task 17 修正）。
+/// - 1：行内无 `disconnected` 键的旧格式（无 `log_format` 头字段——旧日志一律
+///   [`LogError::MissingField`] / [`LogError::VersionMismatch`] 拒绝）。
+///
+/// **纪律（写死）**：日志格式或哈希域（[`crate::hash`]）变更必须**同步升
+/// `LOG_FORMAT` 与 crate 版本**——两者是格式契约的显式门禁，不依赖
+/// `engine_version` 的隐式纪律。
+pub const LOG_FORMAT: u32 = 2;
 
 /// 日志读写/回放失败。加载期任何不完整/不匹配一律拒绝（不「尽力兼容」）。
 #[derive(Debug)]
@@ -163,15 +185,18 @@ impl CommandLog {
         let mut segments = content.split(|b| *b == b'\n').collect::<Vec<&[u8]>>();
         // 文件以 \n 收尾 → split 末段为空；非空末段 = 最后一行没写完（残行/截断）。
         let tail = segments.pop().unwrap_or(&[]);
+        // **先判版本再判截断**：头部版本门禁（8 字段，含 `log_format`）先行于
+        // 一切行级判定——旧格式日志必须报 `MissingField`/`VersionMismatch`，
+        // 不得被行级判定误报 [`LogError::Truncated`]（诊断误导 = 静默分叉温床）。
+        let header = segments.first().copied().ok_or(LogError::Truncated)?; // 空文件 = 无头部
+        let meta = parse_header(header, expect)?;
+        // 版本门禁通过后再判截断/逐行完整性。
         if !tail.is_empty() {
             return Err(LogError::Truncated);
         }
-        let mut lines = segments.into_iter();
-        let header = lines.next().ok_or(LogError::Truncated)?; // 空文件 = 无头部
-        let meta = parse_header(header, expect)?;
 
         let mut ticks = Vec::new();
-        for (i, seg) in lines.enumerate() {
+        for (i, seg) in segments[1..].iter().enumerate() {
             let line = std::str::from_utf8(seg).map_err(|_| LogError::Truncated)?;
             ticks.push(decode_tick_line(line, i as u64)?);
         }
@@ -340,6 +365,8 @@ fn parse_header(line: &[u8], expect: &LogMeta) -> Result<LogMeta, LogError> {
         .as_u64()
         .and_then(|n| u32::try_from(n).ok())
         .ok_or(LogError::VersionMismatch)?;
+    let log_format =
+        get("log_format")?.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or(LogError::VersionMismatch)?;
 
     let meta = LogMeta {
         seed,
@@ -349,6 +376,7 @@ fn parse_header(line: &[u8], expect: &LogMeta) -> Result<LogMeta, LogError> {
         tick_hz,
         coord_scale,
         unit_table_version,
+        log_format,
     };
     if &meta != expect {
         return Err(LogError::VersionMismatch);

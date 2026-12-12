@@ -19,6 +19,9 @@
 //!   个数前缀；`Option`/枚举写 1 字节标签；字段序为结构体声明序。
 //! - 哈希 = blake3(域分隔前缀 [`DOMAIN`] ‖ 编码字节)，返回 32 字节。
 //!   改编码结构必须同步改 [`DOMAIN`] 或升版本。
+//! - **纪律（写死）**：日志格式（[`crate::log`]）或哈希域（本文件编码）变更
+//!   必须**同步升 [`crate::log::LOG_FORMAT`] 与 crate 版本**——格式/哈希契约的
+//!   显式门禁，不依赖 `engine_version` 的隐式纪律。
 
 use std::collections::{BTreeMap, VecDeque};
 

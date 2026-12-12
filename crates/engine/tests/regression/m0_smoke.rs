@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use engine::{
     replay, CommandKind, CommandLog, DropReason, Engine, EngineConfig, GridPos, LogError, LogMeta,
-    MapData, NoOpRecord, PlayerCommand, Ruleset, Session, SubmitError, TickRecord,
+    MapData, NoOpRecord, PlayerCommand, Ruleset, Session, SubmitError, TickRecord, LOG_FORMAT,
 };
 
 const SEED: u64 = 0xDEAD_BEEF_CAFE_F00D;
@@ -27,6 +27,7 @@ fn meta() -> LogMeta {
         tick_hz: 20,
         coord_scale: 1024,
         unit_table_version: 1,
+        log_format: LOG_FORMAT,
     }
 }
 
@@ -61,8 +62,9 @@ fn run_and_log(path: &Path, ticks: u64) -> Vec<[u8; 32]> {
 }
 
 /// 手拼头部 JSON（用于缺字段/控制组夹具）；`skip` 为要省略的字段名。
+/// `log_format` 为**末字段**（测试按 `,"log_format":N` 定位删除）。
 fn header_json(meta: &LogMeta, skip: Option<&str>) -> String {
-    let fields: [(&str, String); 7] = [
+    let fields: [(&str, String); 8] = [
         ("seed", meta.seed.to_string()),
         ("engine_version", format!("{:?}", meta.engine_version)),
         ("ruleset_hash", format!("{:?}", meta.ruleset_hash)),
@@ -70,6 +72,7 @@ fn header_json(meta: &LogMeta, skip: Option<&str>) -> String {
         ("tick_hz", meta.tick_hz.to_string()),
         ("coord_scale", meta.coord_scale.to_string()),
         ("unit_table_version", meta.unit_table_version.to_string()),
+        ("log_format", meta.log_format.to_string()),
     ];
     let body: Vec<String> = fields
         .iter()
@@ -91,6 +94,7 @@ fn test_m0_log_header_contains_all_meta() {
         "tick_hz",
         "coord_scale",
         "unit_table_version",
+        "log_format",
     ];
     for name in names {
         let path = log_path(&format!("header_missing_{name}"));
@@ -102,7 +106,7 @@ fn test_m0_log_header_contains_all_meta() {
         let _ = fs::remove_file(&path);
     }
 
-    // 控制组：7 字段全在 → 加载成功（空日志合法：0 条 tick）
+    // 控制组：8 字段全在 → 加载成功（空日志合法：0 条 tick）
     let path = log_path("header_full");
     fs::write(&path, format!("{}\n", header_json(&meta(), None))).unwrap();
     let log = CommandLog::open(&path, &meta()).expect("全字段头部必须加载成功");
@@ -146,6 +150,64 @@ fn test_replay_version_mismatch_rejected() {
     match CommandLog::open(&path, &meta()) {
         Err(LogError::VersionMismatch) => {}
         other => panic!("版本篡改必须 VersionMismatch 拒绝，得到 {other:?}"),
+    }
+    let _ = fs::remove_file(&path);
+}
+
+/// 日志格式版本门禁（修正轮）：`log_format` 显式字段，独立于 crate 版本的隐式
+/// 纪律——① 手改头部 `log_format` → `VersionMismatch`；② 删键 →
+/// `MissingField("log_format")`；③ 伪造「旧格式完整日志」（`log_format:1` +
+/// 缺 `disconnected` 键的**合法**旧行，crc 同步）→ **`VersionMismatch` 而非
+/// `Truncated`**（先判版本再判截断——版本门禁不许被行级判定误报成截断）；
+/// ④ 版本通过的日志真截断（残行）仍 `Truncated`（版本门禁与截断判定的先后序
+/// 用例钉死，既有截断用例不弱化）。
+#[test]
+fn test_log_format_version_gate() {
+    // ① 手改 log_format 值 → VersionMismatch。
+    let path = log_path("format_gate_tamper");
+    run_and_log(&path, 2);
+    let content = fs::read_to_string(&path).unwrap();
+    let tampered = content.replacen("\"log_format\":2", "\"log_format\":1", 1);
+    assert_ne!(tampered, content, "前提：头部必须含 \"log_format\":2");
+    fs::write(&path, &tampered).unwrap();
+    match CommandLog::open(&path, &meta()) {
+        Err(LogError::VersionMismatch) => {}
+        other => panic!("log_format 不符必须 VersionMismatch，得到 {other:?}"),
+    }
+
+    // ② 删键 → MissingField("log_format")（既有缺键语义，不得误报）。
+    let deleted = content.replacen(",\"log_format\":2", "", 1);
+    assert_ne!(deleted, content, "前提：log_format 应为头部末字段（按 ,\"log_format\":N 定位）");
+    fs::write(&path, &deleted).unwrap();
+    match CommandLog::open(&path, &meta()) {
+        Err(LogError::MissingField("log_format")) => {}
+        other => panic!("缺 log_format 键必须 MissingField(\"log_format\")，得到 {other:?}"),
+    }
+    let _ = fs::remove_file(&path);
+
+    // ③ 伪造「旧格式完整日志」：log_format:1 头部 + 缺 disconnected 键的合法旧行
+    //    （crc 同步）→ 版本门禁先行：VersionMismatch 而非 Truncated。
+    let path = log_path("format_gate_v1");
+    let v1 = LogMeta { log_format: 1, ..meta() };
+    let body = r#"{"t":0,"cmds":[],"no_ops":[]}"#;
+    let h = blake3::hash(body.as_bytes());
+    let crc = u64::from_be_bytes(h.as_bytes()[0..8].try_into().expect("blake3 恒 32 字节"));
+    let old_line = format!(r#"{{"t":0,"cmds":[],"no_ops":[],"crc":{crc}}}"#);
+    fs::write(&path, format!("{}\n{old_line}\n", header_json(&v1, None))).unwrap();
+    match CommandLog::open(&path, &meta()) {
+        Err(LogError::VersionMismatch) => {}
+        other => panic!("旧格式日志必须 VersionMismatch（不得误报 Truncated），得到 {other:?}"),
+    }
+    let _ = fs::remove_file(&path);
+
+    // ④ 先后序钉死：版本通过的日志，真截断（残行）仍 Truncated。
+    let path = log_path("format_gate_trunc");
+    run_and_log(&path, 3);
+    let content = fs::read_to_string(&path).unwrap();
+    fs::write(&path, &content[..content.len() - 3]).unwrap();
+    match CommandLog::open(&path, &meta()) {
+        Err(LogError::Truncated) => {}
+        other => panic!("真截断仍必须 Truncated（版本门禁先过），得到 {other:?}"),
     }
     let _ = fs::remove_file(&path);
 }
@@ -256,7 +318,8 @@ fn test_log_tick_line_roundtrip_commands() {
     log.append_tick(&rec1).unwrap();
     drop(log);
 
-    // 格式定死：头部一行 + 每 tick 一行 `{"t":..,"cmds":[..],"no_ops":[..],"crc":..}`
+    // 格式定死：头部一行 + 每 tick 一行
+    // `{"t":..,"cmds":[..],"no_ops":[..],"disconnected":[..],"crc":..}`
     let content = fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = content.lines().collect();
     assert_eq!(lines.len(), 3, "头部 1 行 + tick 2 行");
@@ -268,12 +331,14 @@ fn test_log_tick_line_roundtrip_commands() {
         "\"tick_hz\":",
         "\"coord_scale\":",
         "\"unit_table_version\":",
+        "\"log_format\":",
     ] {
         assert!(lines[0].contains(key), "头部必须含 {key}");
     }
     assert!(lines[1].starts_with("{\"t\":0,\"cmds\":["), "tick 行形状 {{\"t\":..,\"cmds\":[..]}}");
     assert!(lines[1].ends_with('}'), "tick 行以 }} 收尾");
     assert!(lines[1].contains(",\"no_ops\":["), "tick 行必须带空操作槽位");
+    assert!(lines[1].contains(",\"disconnected\":["), "tick 行必须带离场事件槽位");
     assert!(lines[1].contains(",\"crc\":"), "tick 行必须带校验码字段");
 
     // 往返全等（严格整数通道 + 规范序序列化的实质断言）
