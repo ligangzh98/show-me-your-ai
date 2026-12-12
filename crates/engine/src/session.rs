@@ -15,15 +15,18 @@
 //!   （[`Session::grace_ms`]）——同构规则下唯一按角色区分的口径。
 //! - **`seq` 水位不在本模块**：跨 tick 幂等去重在 [`crate::intake`]（Task 4），
 //!   Session 只做角色/slot 校验。
-//! - **观察背压**（[`ObsQueue`] + [`Engine::push_observation`]）：有界队列
-//!   （[`OBS_QUEUE_CAP`]），满则**丢新帧返回 false**，**绝不等待慢消费者**
-//!   ——帧可丢、tick 不能等，模拟永不阻塞。
+//! - **观察背压**（[`ObsQueue`] + [`Engine::push_observation`]）：**宿主侧有界
+//!   发送缓冲**（每席位一队列、挂 [`Session::obs_queue`]）——宿主（无头宿主 /
+//!   未来 TCP 宿主）每 tick 经 [`Engine::push_observation`] 推帧，满则**丢新帧
+//!   返回 false**，**绝不等待慢消费者**——帧可丢、tick 不能等，模拟永不阻塞。
+//!   消费侧出队（[`ObsQueue::pop`]）：内存连接 `recv_obs`（bot_sdk）、无头宿主
+//!   bot 循环、未来 TCP 宿主发送线程。
 //! - 越权提交（`WrongRole`）**不入权威账本**：不入队、不占水位、不记空操作。
 //!   `Err(SubmitError::WrongRole)` 即协议违规信号，由宿主处置（计违规/断连）；
 //!   不为伪造席位记账，防垃圾帧污染权威日志。
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use protocol::{Observation, PlayerCommand, PlayerId, Role};
 
@@ -47,7 +50,7 @@ pub const OBS_QUEUE_CAP: usize = 4;
 /// 一致、`cmd.player == slot`、`role == Player`。`grace_ms` 按角色取值——
 /// [`Session::human_player`] 10ms、[`Session::bot_player`] 0ms、
 /// [`Session::spectator`] 不适用（不能发指令）。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Session {
     /// 席位角色：参赛（[`Role::Player`]）或旁观（[`Role::Spectator`]，只读）。
     pub role: Role,
@@ -55,21 +58,51 @@ pub struct Session {
     pub slot: PlayerId,
     /// 角色宽限（毫秒）：human 10 / Bot 0，[`Engine::submit`] 的迟到判定用。
     pub grace_ms: u64,
+    /// 该席位观察队列句柄（**宿主侧有界发送缓冲**，[`Arc`] 共享）：宿主每 tick
+    /// [`Engine::push_observation`] 推帧（满则丢新帧）、消费侧 [`ObsQueue::pop`]
+    /// 出队（内存连接 `recv_obs` / 无头宿主 bot 循环 / 未来 TCP 宿主发送线程）。
+    /// 每席位一队列、挂会话侧；同席位 [`Clone`] 共享同一队列。**不参与身份相等**
+    /// （见 [`PartialEq`]）：队列是传输句柄，重连换队列不改变会话身份。
+    pub obs_queue: Arc<ObsQueue>,
+}
+
+/// 身份相等 = 角色 + 席位 + 宽限（[`Engine::submit`] 的「已挂载且与传入一致」
+/// 校验口径）；[`Session::obs_queue`] 是传输句柄，**不参与相等**（克隆共享同一
+/// [`Arc`]，重连换队列不改变会话身份）。
+impl PartialEq for Session {
+    fn eq(&self, other: &Self) -> bool {
+        self.role == other.role && self.slot == other.slot && self.grace_ms == other.grace_ms
+    }
 }
 
 impl Session {
-    /// 人类参赛席位（宽限 [`HUMAN_PLAYER_GRACE_MS`] = 10ms）。
+    /// 人类参赛席位（宽限 [`HUMAN_PLAYER_GRACE_MS`] = 10ms；新建席位观察队列）。
     pub fn human_player(slot: PlayerId) -> Session {
-        Session { role: Role::Player, slot, grace_ms: HUMAN_PLAYER_GRACE_MS }
+        Session {
+            role: Role::Player,
+            slot,
+            grace_ms: HUMAN_PLAYER_GRACE_MS,
+            obs_queue: Arc::new(ObsQueue::new()),
+        }
     }
     /// Bot 参赛席位（宽限 [`BOT_PLAYER_GRACE_MS`] = 0ms，无额外宽限）。
     /// 官方电脑 AI 与第三方 Bot 同构造、同权限、同宽限（公平性关键）。
     pub fn bot_player(slot: PlayerId) -> Session {
-        Session { role: Role::Player, slot, grace_ms: BOT_PLAYER_GRACE_MS }
+        Session {
+            role: Role::Player,
+            slot,
+            grace_ms: BOT_PLAYER_GRACE_MS,
+            obs_queue: Arc::new(ObsQueue::new()),
+        }
     }
     /// 旁观席位（只读，不能发指令；宽限不适用，恒 0）。
     pub fn spectator(slot: PlayerId) -> Session {
-        Session { role: Role::Spectator, slot, grace_ms: 0 }
+        Session {
+            role: Role::Spectator,
+            slot,
+            grace_ms: 0,
+            obs_queue: Arc::new(ObsQueue::new()),
+        }
     }
 
     /// 席位校验（Session 只做角色/slot 校验；seq 水位在 [`crate::intake`]）：
@@ -86,9 +119,12 @@ impl Session {
     }
 }
 
-/// 有界观察队列（背压保护）：引擎侧写（[`Engine::push_observation`]）、消费侧读
-/// （[`Self::pop`]，如连接线程发 socket）。内部 `Mutex<VecDeque>` 环形缓冲，
-/// 容量 [`OBS_QUEUE_CAP`]——锁只护 O(1) 队列操作，与消费者速度无关。
+/// 有界观察队列（背压保护，**宿主侧有界发送缓冲**）：宿主侧写
+/// （[`Engine::push_observation`]）、消费侧读（[`Self::pop`]——内存连接
+/// `recv_obs` / 无头宿主 bot 循环 / 未来 TCP 宿主发送线程）。内部
+/// `Mutex<VecDeque>` 环形缓冲，容量 [`OBS_QUEUE_CAP`]——锁只护 O(1) 队列操作，
+/// 与消费者速度无关。挂席位 [`Session::obs_queue`]（每席位一队列）。
+#[derive(Debug)]
 pub struct ObsQueue {
     buf: Mutex<VecDeque<Observation>>,
 }
@@ -128,9 +164,10 @@ impl Engine {
         self.sessions.insert(session.slot, session);
     }
 
-    /// 观察背压：把一帧观察写入该席位的有界队列 [`ObsQueue`]。队列满则
-    /// **丢新帧返回 false**，绝不等待慢消费者——**模拟永不阻塞**（帧可丢、
-    /// tick 不能等）。`&self`：观察写入不进引擎可变状态。
+    /// 观察背压：把一帧观察写入该席位的有界队列 [`ObsQueue`]（宿主侧生产入口：
+    /// 无头宿主 [`crate::host::run_headless`] 与未来 TCP 宿主每 tick 推帧；消费方
+    /// 见 [`ObsQueue`]）。队列满则**丢新帧返回 false**，绝不等待慢消费者——
+    /// **模拟永不阻塞**（帧可丢、tick 不能等）。`&self`：观察写入不进引擎可变状态。
     pub fn push_observation(&self, q: &ObsQueue, obs: Observation) -> bool {
         let mut buf = q.buf.lock().expect("ObsQueue 锁中毒（持有者 panic），按 bug 处理");
         if buf.len() >= OBS_QUEUE_CAP {

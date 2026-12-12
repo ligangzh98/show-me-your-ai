@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use bot_sdk::connect_memory;
 use engine::{
     take_overflow_event, CommandKind, DeployState, DropReason, EconomySummary, Engine,
     EngineConfig, Entity, EntityId, Fixed, GridPos, ItemCategory, ItemId, MapData, MapState,
@@ -365,8 +366,14 @@ fn test_spectator_command_rejected() {
         Err(SubmitError::WrongRole),
         "未挂载 Session 的 slot 提交一律拒"
     );
-    // 伪造会话（与挂载会话不符，如偷宽限）一律拒
-    let forged = Session { role: Role::Player, slot: 0, grace_ms: 0 };
+    // 伪造会话（与挂载会话不符，如偷宽限）一律拒；`obs_queue` 是传输句柄、
+    // 不参与身份相等，伪造判定由 role/slot/grace 决定。
+    let forged = Session {
+        role: Role::Player,
+        slot: 0,
+        grace_ms: 0,
+        obs_queue: std::sync::Arc::new(ObsQueue::new()),
+    };
     assert_eq!(e.submit(&forged, cmd(0, 1, (0, 0))), Err(SubmitError::WrongRole), "伪造会话一律拒");
 
     // 越权一律不入世界、不记空操作
@@ -444,6 +451,88 @@ fn test_slow_consumer_never_blocks_tick() {
     assert_eq!(e.submit(&s0, cmd(0, 1, (1, 0))), Ok(()));
     e.step();
     assert_eq!(e.world().tick, 1001, "模拟继续推进");
+}
+
+// ---------------------------------------------------------------------------
+// Task 18 fix：观察背压接线（宿主侧有界发送缓冲）——真实链路生产/消费对账
+// ---------------------------------------------------------------------------
+
+/// 宿主生产帧（run_headless 生产者同序：`build_observation` → `push_observation`
+/// 到该席位队列）；返回 false = 满则丢新帧（Task 6 语义不变）。
+fn push_frame(e: &Engine, s: &Session) -> bool {
+    let frame = e.observation(s.slot, s.role.clone());
+    e.push_observation(&s.obs_queue, frame)
+}
+
+/// 宿主路径（run_headless 生产者等价装配）**不消费**跑 N tick：每席位入队帧数
+/// == [`OBS_QUEUE_CAP`]、丢帧数逐一对账（`push_observation` 返回 false = 丢新帧）、
+/// 模拟正常完成（绝不因慢消费者阻塞——背压丢帧、tick 不等）。
+#[test]
+fn test_host_push_backpressure_drops_and_never_blocks() {
+    const TICKS: u64 = 10;
+    let mut e = engine();
+    let s0 = seat(&mut e, 0);
+    let s1 = seat(&mut e, 1);
+
+    // 开局首帧 + 每 tick `step()` 后推帧（run_headless 生产者同序）；消费者停摆不取。
+    let mut accepted = 0u64;
+    let mut dropped = 0u64;
+    for s in [&s0, &s1] {
+        if push_frame(&e, s) {
+            accepted += 1;
+        } else {
+            dropped += 1;
+        }
+    }
+    for _ in 0..TICKS {
+        e.step();
+        for s in [&s0, &s1] {
+            if push_frame(&e, s) {
+                accepted += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+    }
+
+    // 各席位入队帧数 == 容量（有界发送缓冲）。
+    assert_eq!(s0.obs_queue.len(), OBS_QUEUE_CAP, "席位 0 入队帧数 = 容量");
+    assert_eq!(s1.obs_queue.len(), OBS_QUEUE_CAP, "席位 1 入队帧数 = 容量");
+    // 丢帧数对账：每席位推 TICKS+1 帧、留 CAP、丢 (TICKS+1) - CAP。
+    assert_eq!(accepted, 2 * OBS_QUEUE_CAP as u64, "只收满容量");
+    assert_eq!(
+        dropped,
+        2 * (TICKS + 1 - OBS_QUEUE_CAP as u64),
+        "丢帧数 = 推帧数 - 容量（满则丢新帧）"
+    );
+    // 模拟正常完成：不被慢消费者阻塞。
+    assert_eq!(e.world().tick, TICKS, "N tick 全部完成");
+    let _ = e.state_hash();
+}
+
+/// 内存连接出队宿主推送帧（Task 18 真链路消费端）：`recv_obs` 按 FIFO 取到宿主
+/// 推的帧、队列空返回「暂无帧」、消费后可续取。
+#[test]
+fn test_memory_connection_dequeues_host_frames() {
+    let mut e = engine();
+    let s0 = seat(&mut e, 0);
+    let q = s0.obs_queue.clone();
+    let mut conn = connect_memory(&mut e, s0).expect("内存连接不应失败");
+
+    // 宿主按序推 3 帧（帧 tick 100/101/102）。
+    for tick in [100, 101, 102] {
+        assert!(e.push_observation(&q, obs(tick)), "空队列必须收帧");
+    }
+    // recv_obs 按 FIFO 出队。
+    for tick in [100, 101, 102] {
+        let got = conn.recv_obs().expect("recv_obs 不应失败").expect("当帧应已入队");
+        assert_eq!(got.tick, tick, "FIFO 按序出队");
+    }
+    // 队列空 = 暂无帧（非错误：宿主丢帧/未推时调用方按 tick 重试）。
+    assert!(conn.recv_obs().expect("recv_obs 不应失败").is_none(), "队列空返回暂无帧");
+    // 消费后可续取（背压是流量控制，不是单向死亡）。
+    assert!(e.push_observation(&q, obs(103)), "消费后恢复收帧");
+    assert_eq!(conn.recv_obs().expect("recv_obs 不应失败").expect("续帧应已入队").tick, 103);
 }
 
 // ---------------------------------------------------------------------------

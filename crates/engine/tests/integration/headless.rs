@@ -6,9 +6,10 @@
 //!   日志落盘 → `replay` 逐 tick 哈希一致（三件套 ② 重放一致），且 echo 指令
 //!   逐 tick 进日志（走通「收观察→发指令→进日志」链路，三件套 ③ 覆盖单测配套）。
 //! - [`test_memory_connection_echo_chain`]：bot_sdk 内存连接（`connect_memory`）
-//!   全链路——`recv_obs` 拉真观察帧（Task 18 过滤管线，`Engine::observation`）
-//!   → echo `send` → `flush_to` 提交 → `step` → `append_tick`，日志账本每席位
-//!   每 tick 恰一条指令，回放哈希逐 tick 一致。
+//!   全链路——宿主推帧（`push_frame`：`build_observation` → `push_observation`
+//!   入席位 [`ObsQueue`]）→ `recv_obs` **出队**观察帧（Task 18 fix：帧经宿主侧
+//!   有界发送缓冲）→ echo `send` → `flush_to` 提交 → `step` → `append_tick`，
+//!   日志账本每席位每 tick 恰一条指令，回放哈希逐 tick 一致。
 //!
 //! 全程逻辑时钟、内存接口；不碰墙钟、不起真实 TCP（真实 TCP 仅手动冒烟）。
 
@@ -32,6 +33,13 @@ fn echo_seats() -> Vec<(Session, Box<dyn HeadlessBot>)> {
         (Session::bot_player(0), Box::new(EchoBot::new(0))),
         (Session::bot_player(1), Box::new(EchoBot::new(1))),
     ]
+}
+
+/// 宿主生产帧（`run_headless` 生产者同序）：`Engine::observation`（过滤管线）
+/// → `Engine::push_observation` 入该席位 [`ObsQueue`]（满则丢新帧、模拟永不阻塞）。
+fn push_frame(engine: &Engine, s: &Session) -> bool {
+    let frame = engine.observation(s.slot, s.role.clone());
+    engine.push_observation(&s.obs_queue, frame)
 }
 
 /// **M0 验收闸**：headless 装配 2 个内存 echo Bot 跑 200 tick——
@@ -79,8 +87,9 @@ fn test_m0_headless_engine_echo() {
     let _ = std::fs::remove_file(&path_b);
 }
 
-/// 内存连接全链路（决议 2 集成测试主路径）：`connect_memory` 挂载会话 →
-/// `recv_obs` 按 tick 调 [`Engine::observation`] 拉真观察帧（Task 18 过滤管线；
+/// 内存连接全链路（决议 2 集成测试主路径）：`connect_memory` 挂载会话并绑定
+/// 席位 [`ObsQueue`] → 宿主推帧（开局首帧 + 每 tick `step()` 后，[`push_frame`]）
+/// → `recv_obs` **出队**当 tick 观察帧（Task 18 fix：帧经宿主侧有界发送缓冲，
 /// M0 空图 → 无实体、无席位经济）→ echo `send`
 /// → `flush_to` 提交进引擎（会话校验同 TCP 路径）→ `step` → `append_tick`，
 /// 日志账本每席位每 tick 恰一条指令，且回放哈希逐 tick 一致。
@@ -91,20 +100,27 @@ fn test_memory_connection_echo_chain() {
     let ticks: u64 = 8;
 
     let mut engine = Engine::new(cfg, seed, m0_map(), m0_rules()).expect("构造引擎不应失败");
-    let mut c0 = connect_memory(&mut engine, Session::bot_player(0)).expect("内存连接不应失败");
-    let mut c1 = connect_memory(&mut engine, Session::bot_player(1)).expect("内存连接不应失败");
+    let s0 = Session::bot_player(0);
+    let s1 = Session::bot_player(1);
+    let mut c0 = connect_memory(&mut engine, s0.clone()).expect("内存连接不应失败");
+    let mut c1 = connect_memory(&mut engine, s1.clone()).expect("内存连接不应失败");
     let mut e0 = EchoBot::new(0);
     let mut e1 = EchoBot::new(1);
 
     let path = log_path("m0_mem_chain");
     let mut log = CommandLog::create(&path, &m0_meta(seed, &cfg)).expect("创建日志不应失败");
     let mut hashes = Vec::new();
+
+    // 宿主生产者：开局推首帧（tick 0 状态）。
+    assert!(push_frame(&engine, &s0), "空队列必须收帧");
+    assert!(push_frame(&engine, &s1), "空队列必须收帧");
+
     for t in 0..ticks {
-        // 收观察（真帧：tick = 世界 tick、you = 席位；M0 空图无实体）。
-        let o0 = c0.recv_obs(Some(&engine)).expect("recv_obs 不应失败");
+        // 消费者：出队当 tick 观察帧（真帧：tick = 世界 tick、you = 席位；M0 空图无实体）。
+        let o0 = c0.recv_obs().expect("recv_obs 不应失败").expect("当 tick 帧应已入队");
         assert_eq!((o0.tick, o0.you), (t, 0), "观察 tick = 世界 tick（逐帧推进）、you = 席位");
         assert!(o0.entities.is_empty(), "M0 空图观察无实体");
-        let o1 = c1.recv_obs(Some(&engine)).expect("recv_obs 不应失败");
+        let o1 = c1.recv_obs().expect("recv_obs 不应失败").expect("当 tick 帧应已入队");
         assert_eq!((o1.tick, o1.you), (t, 1));
 
         // 发指令（echo：无害 Stop，seq 严格递增）。
@@ -115,6 +131,9 @@ fn test_memory_connection_echo_chain() {
         c0.flush_to(&mut engine).expect("提交不应失败");
         c1.flush_to(&mut engine).expect("提交不应失败");
         engine.step();
+        // 宿主生产者：`step()` 后推新帧（消费跟上时必收）。
+        assert!(push_frame(&engine, &s0), "消费跟上时必须收帧");
+        assert!(push_frame(&engine, &s1), "消费跟上时必须收帧");
         let rec = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
         assert_eq!(rec.applied.len(), 2, "tick {t} 每席位一条 echo 指令进日志");
         log.append_tick(rec).expect("追加 tick 不应失败");

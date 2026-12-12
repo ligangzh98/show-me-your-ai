@@ -123,9 +123,13 @@ pub fn build_observation(
 }
 
 impl Engine {
-    /// 按 tick 构建该席位的观察帧（Task 18：**替换 M0 占位帧**——`recv_obs`/内存
-    /// 连接按 tick 调本方法）。`viewer` = 席位号、`role` = 席位角色（参赛走同一
-    /// 过滤 API，官方/第三方同构）。[`VisionState`] 按 tick 派生、不落世界状态。
+    /// 按 tick 构建该席位的观察帧（Task 18 过滤管线；**替换 M0 占位帧**）。
+    /// **宿主**每 tick（开局首帧 + `step()` 后）构建并经
+    /// [`Engine::push_observation`] 推入席位
+    /// [`crate::session::ObsQueue`]（宿主侧有界发送缓冲，满则丢新帧、模拟
+    /// 永不阻塞），消费方出队（内存连接 `recv_obs` / 无头宿主 bot 循环 /
+    /// 未来 TCP 宿主发送线程）。`viewer` = 席位号、`role` = 席位角色（参赛走
+    /// 同一过滤 API，官方/第三方同构）。[`VisionState`] 按 tick 派生、不落世界状态。
     ///
     /// **信任边界**：`role` 由调用方（宿主）按挂载 [`crate::session::Session`]
     /// 的角色传入——观察分级是**角色权限**，防伪造边界在宿主会话层/进程隔离

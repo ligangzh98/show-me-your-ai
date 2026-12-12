@@ -7,12 +7,17 @@
 //!   **空地图/空规则**（[`m0_map`] / [`m0_rules`]，M0 兼容）；`--map <path>` 经
 //!   [`load_data`] 装载真地图 + 阵营数据表（Task 13 接管真哈希，见下）。
 //! - **每 tick 顺序**：注入逻辑时钟（`t * tick_len_ms`，引擎绝不读墙钟）→
-//!   每席位「收观察 → bot 出指令 → [`Engine::submit`] 入队」（N = 1，下一
-//!   `step()` 应用阶段生效）→ `step()` → 账本 [`CommandLog::append_tick`] 落盘
-//!   → 记录状态哈希。
-//! - **观察为真帧**（[`Engine::observation`]，Task 18 过滤管线）：每席位按
-//!   tick 拉取**过滤后**观察（参赛走同一过滤 API + 己方经济；旁观 = 角色权限
-//!   上帝全图 + 全部经济），替换 Task 7 的 M0 占位帧。
+//!   每席位「**出队观察帧**（席位 [`crate::session::ObsQueue`]，背压丢帧 =
+//!   该 tick 无观察）→ bot 出指令 → [`Engine::submit`] 入队」（N = 1，下一
+//!   `step()` 应用阶段生效）→ `step()` → **推新帧**（`push_frame`：
+//!   `build_observation` → `push_observation`，满则丢新帧、模拟永不阻塞）→
+//!   账本 [`CommandLog::append_tick`] 落盘 → 记录状态哈希。
+//! - **观察交付 = 宿主侧有界发送缓冲**（[`crate::session::ObsQueue`]，每席位一
+//!   队列挂会话侧）：宿主是生产者（开局首帧 + 每 tick `step()` 后推帧），消费方
+//!   出队（本宿主 bot 循环 / 内存连接 `recv_obs` / 未来 TCP 宿主发送线程）；
+//!   帧可丢、tick 不能等。帧内容为**过滤后真帧**（[`Engine::observation`]，
+//!   Task 18 过滤管线：参赛走同一过滤 API + 己方经济；旁观 = 角色权限上帝全图
+//!   + 全部经济），替换 Task 7 的 M0 占位帧。
 //! - **提交失败处置**：丢弃类（TooLate/OverCap/DuplicateSeq）不中止——引擎已
 //!   记空操作进权威日志（丢弃集合确定性由 [`crate::intake`] 保证）；
 //!   [`SubmitError::WrongRole`] = 协议违规（装配错误），立即
@@ -179,6 +184,16 @@ pub struct RunSummary {
     pub end_state: Option<crate::EndState>,
 }
 
+/// 观察生产帧（观察管线唯一交付路径）：[`Engine::observation`]（Task 18 过滤
+/// 管线）→ [`Engine::push_observation`] 入该席位 [`crate::session::ObsQueue`]
+/// （宿主侧有界发送缓冲；满则丢**新**帧返回 false、模拟永不阻塞——Task 6 语义
+/// 不变）。消费方：内存连接 `recv_obs`（bot_sdk）/ 本宿主 bot 循环 / 未来 TCP
+/// 宿主发送线程。
+fn push_frame(engine: &Engine, session: &Session) -> bool {
+    let obs = engine.observation(session.slot, session.role.clone());
+    engine.push_observation(&session.obs_queue, obs)
+}
+
 /// 无头宿主装配（**纯函数**，M0/M1 验收路径）：构造引擎（`map`/`rules`——缺省
 /// 传 [`m0_map`]/[`m0_rules`] 跑 M0 空图；`--map` 路径传 [`load_data`] 装载的
 /// 真数据，`Engine::new` 内 `validate_map` 失败即拒绝开局）→ 挂载各 bot 席位会话
@@ -203,15 +218,21 @@ pub fn run_headless(
     for (session, _) in &seats {
         engine.attach_session(session.clone());
     }
+    // 生产者：开局推首帧（tick 0 状态）——此后每 tick `step()` 后推帧（见下）。
+    for (session, _) in &seats {
+        let _ = push_frame(&engine, session);
+    }
 
     let mut hashes = Vec::with_capacity(ticks as usize);
     for t in 0..ticks {
         // 逻辑时钟（宿主注入；引擎自身绝不读墙钟）：tick T 起点 = T * tick_len。
         engine.inject_now(t * tick_len_ms);
-        // 收观察（[`Engine::observation`] 过滤管线，按 tick 构建）→ bot 出指令 →
-        // 提交入队（N = 1）。
+        // 消费者：从席位 [`ObsQueue`] 出队当 tick 观察帧（背压丢帧 = 该 tick 无
+        // 观察，Bot 按「暂无帧」跳过一轮）→ bot 出指令 → 提交入队（N = 1）。
         for (session, brain) in seats.iter_mut() {
-            let obs = engine.observation(session.slot, session.role.clone());
+            let Some(obs) = session.obs_queue.pop() else {
+                continue;
+            };
             if let Some(cmd) = brain.on_observation(&obs) {
                 match engine.submit(session, cmd) {
                     Ok(()) => {}
@@ -223,6 +244,10 @@ pub fn run_headless(
             }
         }
         engine.step();
+        // 生产者：`step()` 后为每席位推新帧（满则丢新帧、模拟永不阻塞）。
+        for (session, _) in &seats {
+            let _ = push_frame(&engine, session);
+        }
         let rec = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
         log.append_tick(rec).map_err(HostError::Io)?;
         hashes.push(engine.state_hash());

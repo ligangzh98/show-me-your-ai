@@ -53,13 +53,15 @@ fn main() -> ExitCode {
     };
     let mut bot = EchoBot::new(slot);
     loop {
-        // TCP 帧来自远端宿主（宿主侧由 `Engine::observation` 构建），无本地引擎。
-        match conn.recv_obs(None) {
-            Ok(obs) => {
+        // TCP 帧来自远端宿主（宿主侧经 `Engine::observation` 构建、按 tick 下发）。
+        match conn.recv_obs() {
+            Ok(Some(obs)) => {
                 if let Err(e) = conn.send(bot.reply(&obs)) {
                     return fail(&e.to_string());
                 }
             }
+            // TCP 阻塞读不返回「暂无帧」（防御分支）。
+            Ok(None) => continue,
             // 对端关闭 = 正常收尾（宿主结束对局）。
             Err(BotError::UnexpectedEnd) => return ExitCode::SUCCESS,
             Err(e) => return fail(&e.to_string()),
