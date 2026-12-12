@@ -1,0 +1,272 @@
+//! 规约 M1-UNIT mcv 1/4：MCV 部署原子状态机（Task 9）。
+//!
+//! 严格对齐设计「部署过渡态」状态转移表（每条边一个断言组）：
+//!
+//! | 从 | 触发 | 到 |
+//! |----|------|----|
+//! | 可机动基地车 | 部署指令生效（tick 边界） | 建造厂（在建） |
+//! | 建造厂（在建） | 施工进度完成 | 建造厂（完成） |
+//! | 建造厂（在建） | 玩家取消（非致命中断） | 可机动基地车（带当前血量回退） |
+//! | 建造厂（在建）或（完成） | 血量归零（被击毁） | 实体消失 |
+//! | 建造厂（完成） | —— | 第一版无回退边 |
+//!
+//! 纪律：测试禁 `HashMap`/墙钟——容器一律 `BTreeMap`，时间只用逻辑量。
+
+use std::collections::BTreeMap;
+
+use engine::{
+    advance_construction, apply_cancel_deploy, apply_damage, apply_deploy, complete_construction,
+    hash_state, initial_deploy_state, CmdError, DeployState, Entity, EntityId, Fixed, ItemId,
+    MapData, MapState, MoveIntegrator, PlaceError, PlayerId, RngState, Ruleset, WorldState,
+    COORD_SCALE,
+};
+
+/// 真数据表（测试即校验仓库内数据文件可加载且自洽）。
+const FIRST_TOML: &str = include_str!("../../../../data/factions/first.toml");
+
+/// 条目 ID 口径（与 `data/factions/first.toml` 一致）。
+const MCV: ItemId = 1;
+const INFANTRY: ItemId = 8;
+
+fn rules() -> Ruleset {
+    Ruleset::from_toml(FIRST_TOML).expect("data/factions/first.toml 应可加载")
+}
+
+/// 全可走/可建的小地图。
+fn blank_map(w: u32, h: u32) -> MapData {
+    let n = (w * h) as usize;
+    MapData { w, h, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], initial: Vec::new() }
+}
+
+/// 实体构造（`pos` = 占地矩形左上角格；部署态显式传入）。
+fn ent(
+    id: EntityId,
+    owner: PlayerId,
+    kind: ItemId,
+    gx: i64,
+    gy: i64,
+    hp: i64,
+    deploy: Option<DeployState>,
+) -> Entity {
+    Entity {
+        id,
+        owner,
+        kind,
+        pos_x: Fixed(gx * COORD_SCALE),
+        pos_y: Fixed(gy * COORD_SCALE),
+        hp,
+        move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
+        order: None,
+        deploy,
+    }
+}
+
+/// 可机动 MCV。
+fn mcv(id: EntityId, owner: PlayerId, gx: i64, gy: i64, hp: i64) -> Entity {
+    ent(id, owner, MCV, gx, gy, hp, Some(DeployState::McvMobile))
+}
+
+fn world(entities: Vec<Entity>) -> WorldState {
+    let mut ents = BTreeMap::new();
+    for e in entities {
+        ents.insert(e.id, e);
+    }
+    WorldState {
+        tick: 0,
+        rng: RngState(0),
+        players: BTreeMap::new(),
+        entities: ents,
+        map: MapState { cells: Vec::new() },
+    }
+}
+
+// ===========================================================================
+// 转移表边 1：可机动基地车 --部署指令生效（tick 边界）--> 建造厂（在建）
+// ===========================================================================
+
+/// 规约 M1-UNIT mcv 1/4-①：可机动 MCV 执行部署，**同一 tick 边界原子变成
+/// 在建建造厂**；tick 中间不允许第三种状态。
+#[test]
+fn test_mcv_deploy_transition_atomically() {
+    let map = blank_map(16, 16);
+    let r = rules();
+    let mut w = world(vec![mcv(1, 0, 4, 4, 1_000)]);
+    assert_eq!(w.entities[&1].deploy, Some(DeployState::McvMobile), "起点：可机动 MCV");
+    // 不变量建立点：`initial_deploy_state` 按建造手段类给初值（Some ⟺ build_method().is_some()）。
+    assert_eq!(initial_deploy_state(&r.items[&MCV]), Some(DeployState::McvMobile));
+    assert_eq!(initial_deploy_state(&r.items[&INFANTRY]), None);
+    let h_before = hash_state(&w);
+
+    // 部署指令生效 = tick 边界的原子转移（apply_deploy 是指令应用阶段的唯一入口）。
+    apply_deploy(&map, &mut w, &r, 1).expect("可机动 MCV 部署应生效");
+
+    let e = &w.entities[&1];
+    // 调用返回后即「建造厂（在建）」，施工进度从 0 开始——无第三种中间态：
+    // 枚举结构上只有三态，观察点上只见过边的两个端点。
+    assert_eq!(
+        e.deploy,
+        Some(DeployState::BuildingUnderConstruction { progress: 0 }),
+        "部署生效即原子归类为建造厂（在建），progress 从 0 起"
+    );
+    assert_ne!(hash_state(&w), h_before, "转移必须真实改变权威状态");
+    // 「带血量与施工进度」：血量/身份/位置原样携带（kind 不变，身份保留）。
+    assert_eq!(e.hp, 1_000, "血量随实体携带");
+    assert_eq!((e.owner, e.kind), (0, MCV), "实体身份保留");
+    // 任意稳定状态实体必属三类之一（机动 MCV / 建造厂 / 其它），无「两者皆非」真空。
+    assert!(matches!(e.deploy, Some(_)), "部署链实体不得落入「其它」类（None）真空");
+}
+
+// ===========================================================================
+// 转移表边 2 + 3：施工完成 / 玩家取消
+// ===========================================================================
+
+/// 规约 M1-UNIT mcv 1/4-②：在建建造厂执行玩家取消 → 变回可机动 MCV，**血量继承**；
+/// **不会销毁实体**。取消 ≠ 击毁（两条边分开）。
+#[test]
+fn test_under_construction_cancel_return_mobile_mcv() {
+    let map = blank_map(16, 16);
+    let r = rules();
+    let mut w = world(vec![mcv(1, 0, 4, 4, 1_000)]);
+    apply_deploy(&map, &mut w, &r, 1).expect("部署应生效");
+
+    // 先打掉一部分血（非致命）：取消边必须继承**当前**血量，而非满血。
+    assert!(!apply_damage(&mut w, 1, 223), "223 伤害不应致死");
+    assert_eq!(w.entities[&1].hp, 777, "伤害已生效");
+
+    apply_cancel_deploy(&mut w, 1).expect("在建可取消（非致命中断）");
+
+    let e = &w.entities[&1];
+    assert_eq!(e.deploy, Some(DeployState::McvMobile), "取消 → 回可机动 MCV");
+    assert_eq!(e.hp, 777, "取消后血量继承（显式断言：继承当前血量，非满血）");
+    assert_eq!(e.id, 1, "取消不销毁实体：同一实体原地回退");
+    assert_eq!(w.entities.len(), 1, "实体数不变（不销毁、不新生成）");
+}
+
+/// 转移表边 2：在建 --施工进度完成--> 建造厂（完成）；进度饱和不回绕；
+/// 各边的源态守卫（无自环、无越权转移）。
+#[test]
+fn test_construction_progress_advances_and_completes() {
+    let map = blank_map(16, 16);
+    let r = rules();
+    let mut w = world(vec![mcv(1, 0, 4, 4, 1_000)]);
+    apply_deploy(&map, &mut w, &r, 1).expect("部署应生效");
+
+    // 施工进度推进（骨架钩子：推进量由生产系统供给，本任务只建状态与转移）。
+    assert_eq!(advance_construction(&mut w, 1, 300), Ok(300), "推进应返回新进度");
+    assert_eq!(
+        w.entities[&1].deploy,
+        Some(DeployState::BuildingUnderConstruction { progress: 300 }),
+        "进度累积进权威状态"
+    );
+    assert_eq!(advance_construction(&mut w, 1, u32::MAX), Ok(u32::MAX), "进度饱和不回绕");
+    assert_eq!(
+        w.entities[&1].deploy,
+        Some(DeployState::BuildingUnderConstruction { progress: u32::MAX })
+    );
+
+    // 边 2：施工完成 → 建造厂（完成）。
+    complete_construction(&mut w, 1).expect("施工完成边应生效");
+    assert_eq!(w.entities[&1].deploy, Some(DeployState::BuildingComplete));
+
+    // 源态守卫：完成态无推进/无完成边；机动态无取消自环（转移表逐边封闭）。
+    assert_eq!(advance_construction(&mut w, 1, 1), Err(CmdError::WrongState { id: 1 }));
+    assert_eq!(complete_construction(&mut w, 1), Err(CmdError::WrongState { id: 1 }));
+    let mut w2 = world(vec![mcv(2, 0, 4, 4, 1_000)]);
+    assert_eq!(apply_cancel_deploy(&mut w2, 2), Err(CmdError::WrongState { id: 2 }));
+}
+
+// ===========================================================================
+// 转移表边 4：在建或完成 --血量归零（被击毁）--> 实体消失
+// ===========================================================================
+
+/// 规约 M1-UNIT mcv 1/4-③：在建建造厂被击毁 → 实体直接消失，**不会产出 MCV**。
+/// 取消 ≠ 击毁：不存在「被击毁后带血复活」。
+#[test]
+fn test_under_construction_destroyed_disappear_no_mcv() {
+    let map = blank_map(16, 16);
+    let r = rules();
+    let mut w = world(vec![mcv(1, 0, 4, 4, 1_000)]);
+    apply_deploy(&map, &mut w, &r, 1).expect("部署应生效");
+
+    assert!(apply_damage(&mut w, 1, 1_000_000), "血量归零 → 死亡");
+
+    // 消失就是消失：实体被移除，且**不生成任何 MCV**。
+    assert!(!w.entities.contains_key(&1), "被击毁实体必须消失");
+    assert!(w.entities.is_empty(), "不生成 MCV：世界中不得出现任何新实体");
+    assert!(
+        !w.entities.values().any(|e| e.deploy == Some(DeployState::McvMobile)),
+        "不存在带血复活的可机动 MCV"
+    );
+    // 取消与击毁是两条分开的边：被击毁的实体不可再被任何指令触达。
+    assert_eq!(apply_cancel_deploy(&mut w, 1), Err(CmdError::NoSuchEntity { id: 1 }));
+}
+
+// ===========================================================================
+// 转移表边 5：完成态无回退边（第一版不可变回 MCV）
+// ===========================================================================
+
+/// 规约 M1-UNIT mcv 1/4-④：完成建造厂不允许回退 MCV（第一版约束）；
+/// 完成态被击毁同样消失、不生成 MCV（边 4 覆盖「在建或完成」两态）。
+#[test]
+fn test_complete_building_no_revert_to_mcv() {
+    let map = blank_map(16, 16);
+    let r = rules();
+    let mut w = world(vec![mcv(1, 0, 4, 4, 1_000)]);
+    apply_deploy(&map, &mut w, &r, 1).expect("部署应生效");
+    advance_construction(&mut w, 1, 100).expect("推进应成功");
+    complete_construction(&mut w, 1).expect("施工完成边应生效");
+    assert_eq!(w.entities[&1].deploy, Some(DeployState::BuildingComplete));
+
+    // 无回退边：对完成态取消/重复部署一律拒绝，状态不变。
+    assert_eq!(apply_cancel_deploy(&mut w, 1), Err(CmdError::WrongState { id: 1 }));
+    assert_eq!(apply_deploy(&map, &mut w, &r, 1), Err(CmdError::WrongState { id: 1 }));
+    assert_eq!(
+        w.entities[&1].deploy,
+        Some(DeployState::BuildingComplete),
+        "被拒的转移尝试不得改变状态（完成态无回退边）"
+    );
+
+    // 边 4 也覆盖完成态：被击毁 → 消失，不生成 MCV。
+    assert!(apply_damage(&mut w, 1, 10_000), "完成态血量归零 → 死亡");
+    assert!(w.entities.is_empty(), "完成态被击毁同样消失、不生成 MCV");
+}
+
+// ===========================================================================
+// 校验与原子性：失败的转移尝试整体拒绝，世界不变
+// ===========================================================================
+
+/// 部署校验（实体存在 / `DeployableFactory` 类 / 转移表源态 / 地形占地）失败
+/// 一律整体拒绝：**世界哈希不变**（tick 边界原子性——不存在半完成的转移）。
+#[test]
+fn test_deploy_validation_rejects_and_leaves_world_unchanged() {
+    let mut map = blank_map(16, 16);
+    let r = rules();
+
+    // ① 实体不存在。
+    let mut w = world(vec![]);
+    assert_eq!(apply_deploy(&map, &mut w, &r, 9), Err(CmdError::NoSuchEntity { id: 9 }));
+
+    // ② 非 `BuildMethod::DeployableFactory` 类（步兵）→ 无部署边。
+    let mut w = world(vec![ent(1, 0, INFANTRY, 4, 4, 100, None)]);
+    assert_eq!(apply_deploy(&map, &mut w, &r, 1), Err(CmdError::NotDeployable { id: 1 }));
+
+    // ③ 地形不可建 → 放置校验拒绝；失败原子：世界哈希逐字节不变。
+    let mut w = world(vec![mcv(1, 0, 4, 4, 1_000)]);
+    map.build[(4 * 16 + 4) as usize] = 0; // (4,4) 格不可建（MCV 2×2 占地含该格）
+    let h_before = hash_state(&w);
+    let res = apply_deploy(&map, &mut w, &r, 1);
+    assert!(
+        matches!(res, Err(CmdError::Placement(PlaceError::BlockedCell { .. }))),
+        "压不可建格必须拒绝: {res:?}"
+    );
+    assert_eq!(hash_state(&w), h_before, "失败的转移尝试必须整体拒绝：世界不变");
+    assert_eq!(w.entities[&1].deploy, Some(DeployState::McvMobile), "仍为可机动 MCV");
+    map.build[(4 * 16 + 4) as usize] = 1;
+
+    // ④ 转移表源态：在建态无第二次部署边（不产生第二个在建态/不重置进度）。
+    apply_deploy(&map, &mut w, &r, 1).expect("部署应生效");
+    advance_construction(&mut w, 1, 50).expect("推进应成功");
+    let h_before = hash_state(&w);
+    assert_eq!(apply_deploy(&map, &mut w, &r, 1), Err(CmdError::WrongState { id: 1 }));
+    assert_eq!(hash_state(&w), h_before, "被拒的重复部署不得改变进度/状态");
+}

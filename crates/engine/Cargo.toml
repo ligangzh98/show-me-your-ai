@@ -25,6 +25,10 @@ name = "unit_map"
 path = "tests/unit/map.rs"
 
 [[test]]
+name = "unit_mcv_state"
+path = "tests/unit/mcv_state.rs"
+
+[[test]]
 name = "integration_tick_loop"
 path = "tests/integration/tick_loop.rs"
 

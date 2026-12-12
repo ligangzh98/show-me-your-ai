@@ -16,6 +16,37 @@ use protocol::{CommandKind, EntityId, Fixed, PlayerId};
 
 use crate::rng::RngState;
 
+/// 部署链生命周期状态（设计「部署过渡态」**状态转移表**的代码化，Task 9）。
+///
+/// 挂 [`Entity::deploy`]，取值对应设计三分类：
+/// - `None` = **其它**（非部署链实体：普通单位/普通建筑——它们从不进转移表，
+///   也**绝不**取 `BuildingComplete`，否则击溃判定会把兵营误当建造厂）；
+/// - `Some(_)` = 部署链实体（建造手段类），**必属三态之一**，任意稳定状态
+///   无「两者皆非」真空 tick。
+///
+/// **不变量**：`Some(_)` ⟺ 实体 `kind` 条目的 `ItemDef::build_method().is_some()`
+/// （[`crate::ruleset::BuildMethod`] 建造手段类）。由
+/// [`crate::deploy::initial_deploy_state`] 在实体创建时建立，由
+/// [`crate::deploy`] 状态机转移保持；`kind` 不随部署改变（枚举无源条目载荷，
+/// 血量/位置/身份随实体携带）。
+///
+/// 转移表（唯一入口 [`crate::deploy`]，只在 `step()` 指令应用阶段发生）：
+/// 可机动 --部署--> 在建（progress 0）；在建 --施工完成--> 完成；
+/// 在建 --玩家取消--> 可机动（带当前血量回退）；在建或完成 --血量归零-->
+/// 实体消失（**不生成 MCV**）；完成态**无回退边**。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeployState {
+    /// 可机动 MCV（建造手段）。
+    McvMobile,
+    /// 建造厂（在建）：带血量与施工进度，可被攻击。
+    BuildingUnderConstruction {
+        /// 施工进度（整数；推进量由生产系统供给，饱和不回绕）。
+        progress: u32,
+    },
+    /// 建造厂（完成）：第一版无回退边（不可变回 MCV）。
+    BuildingComplete,
+}
+
 /// 移动积分器：路径参数 + 每 tick 位移积分余数。
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct MoveIntegrator {
@@ -37,6 +68,8 @@ pub struct Entity {
     pub move_int: MoveIntegrator,
     /// 当前指令（None = 无）。
     pub order: Option<CommandKind>,
+    /// 部署链生命周期状态（见 [`DeployState`]；`None` = 非部署链「其它」类）。
+    pub deploy: Option<DeployState>,
 }
 
 /// 玩家权威状态（本任务最小字段，后续任务扩充）。

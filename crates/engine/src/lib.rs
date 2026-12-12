@@ -5,6 +5,7 @@
 //! 会话边界（[`session`]：角色权限、角色宽限、观察背压）与无头宿主装配（[`host`]）；
 //! 地图数据表/放置校验（[`map`]）与规则数据表/`ruleset_hash`（[`ruleset`]）。
 
+pub mod deploy;
 pub mod engine;
 pub mod hash;
 pub mod host;
@@ -16,6 +17,10 @@ pub mod ruleset;
 pub mod session;
 pub mod state;
 
+pub use deploy::{
+    advance_construction, apply_cancel_deploy, apply_damage, apply_deploy, complete_construction,
+    initial_deploy_state, CmdError,
+};
 pub use engine::{Engine, EngineConfig, InitError, TickRecord};
 pub use hash::hash_state;
 pub use host::{
@@ -29,4 +34,4 @@ pub use protocol::*;
 pub use rng::RngState;
 pub use ruleset::{BuildMethod, Footprint, ItemDef, Ruleset, RulesetError, WeaponDef};
 pub use session::{ObsQueue, Session, BOT_PLAYER_GRACE_MS, HUMAN_PLAYER_GRACE_MS, OBS_QUEUE_CAP};
-pub use state::{Entity, MapState, MoveIntegrator, PlayerState, WorldState};
+pub use state::{DeployState, Entity, MapState, MoveIntegrator, PlayerState, WorldState};

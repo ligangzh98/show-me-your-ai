@@ -3,8 +3,8 @@
 //! # 语义契约（编码变更 = 回放/校验破坏性变更）
 //!
 //! - 覆盖 [`WorldState`] 的**全部**权威字段：tick、RNG 状态、玩家、实体（含
-//!   移动积分器余数）、地图。**不含日志游标**——`hash_state` 只接受 `&WorldState`，
-//!   而 [`WorldState`] 结构上没有该字段。
+//!   移动积分器余数、**部署状态** [`DeployState`]）、地图。**不含日志游标**——
+//!   `hash_state` 只接受 `&WorldState`，而 [`WorldState`] 结构上没有该字段。
 //! - 规范化编码（手写定长大端）：**同状态必同字节、跨运行/跨平台必同字节**。
 //!   键序稳定：玩家与实体按 `BTreeMap` 自然键序（`PlayerId`/`EntityId` 升序）写出。
 //! - 编码细则：定长整数一律**大端两补码**（`u64`/`i64` 8 字节、`u32`/`i32` 4 字节、
@@ -15,7 +15,7 @@
 
 use protocol::{CommandKind, Fixed, GridPos};
 
-use crate::state::{Entity, MapState, MoveIntegrator, PlayerState, WorldState};
+use crate::state::{DeployState, Entity, MapState, MoveIntegrator, PlayerState, WorldState};
 
 /// 域分隔前缀：标识编码结构与版本。
 const DOMAIN: &[u8] = b"ra2-world-state-v1";
@@ -113,6 +113,18 @@ fn put_opt_command(out: &mut Vec<u8>, c: &Option<CommandKind>) {
     }
 }
 
+fn put_deploy_state(out: &mut Vec<u8>, d: &Option<DeployState>) {
+    match d {
+        None => put_u8(out, 0),
+        Some(DeployState::McvMobile) => put_u8(out, 1),
+        Some(DeployState::BuildingUnderConstruction { progress }) => {
+            put_u8(out, 2);
+            put_u32(out, *progress);
+        }
+        Some(DeployState::BuildingComplete) => put_u8(out, 3),
+    }
+}
+
 fn put_player(out: &mut Vec<u8>, p: &PlayerState) {
     put_i64(out, p.funds);
 }
@@ -131,6 +143,7 @@ fn put_entity(out: &mut Vec<u8>, e: &Entity) {
     put_i64(out, e.hp);
     put_move_int(out, &e.move_int);
     put_opt_command(out, &e.order);
+    put_deploy_state(out, &e.deploy);
 }
 
 fn put_map(out: &mut Vec<u8>, m: &MapState) {

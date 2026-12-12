@@ -244,7 +244,9 @@ impl Engine {
 /// 指令应用语义（Task 9-15 填充：部署/移动/采矿/生产/攻击……）。
 /// 本任务只保证调用顺序 = `player_id` → `seq` 升序（与到达序无关）。
 fn apply_command(_world: &mut WorldState, _cmd: &PlayerCommand) {
-    // TODO(Task 9-15)：按 CommandKind 分派到各状态机；应用只发生在 tick 边界。
+    // TODO(Task 9 起)：部署/取消部署语义已建于 `crate::deploy`（状态机 + 转移表）；
+    // 派发接线待 `MapData` 入引擎后随缝合任务补齐（部署地形校验需要它）。
+    // TODO(Task 10-15)：移动/采矿/生产/攻击按 CommandKind 分派；应用只发生在 tick 边界。
 }
 
 /// 电力结算（Task 11 实现：`settle_power(world, rules) -> PowerState`）。

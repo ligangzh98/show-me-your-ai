@@ -78,7 +78,7 @@ fn test_div_by_zero_flags_not_panics() {
 
 use std::collections::BTreeMap;
 
-use engine::{hash_state, Entity, MapState, MoveIntegrator, PlayerState, RngState, WorldState};
+use engine::{hash_state, DeployState, Entity, MapState, MoveIntegrator, PlayerState, RngState, WorldState};
 use protocol::{CommandKind, GridPos};
 
 /// 基准世界：两个玩家、两个实体（**故意乱序插入**）、一张小图。
@@ -93,6 +93,7 @@ fn entity_alpha() -> Entity {
         hp: 25_600,
         move_int: MoveIntegrator { path_param: 11, remainder: Fixed(-7) },
         order: Some(CommandKind::Move { to: GridPos { x: 2, y: 3 } }),
+        deploy: Some(DeployState::BuildingComplete),
     }
 }
 
@@ -106,6 +107,7 @@ fn entity_beta() -> Entity {
         hp: 12_800,
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
+        deploy: Some(DeployState::BuildingUnderConstruction { progress: 5 }),
     }
 }
 
@@ -200,6 +202,10 @@ fn test_hash_changes_on_any_authoritative_field() {
     assert_ne!(hash_state(&w), h0, "entity.order 必须进哈希");
 
     let mut w = base.clone();
+    w.entities.get_mut(&3).unwrap().deploy = Some(DeployState::McvMobile);
+    assert_ne!(hash_state(&w), h0, "entity.deploy 必须进哈希");
+
+    let mut w = base.clone();
     w.entities.remove(&7);
     assert_ne!(hash_state(&w), h0, "实体集合（键/基数）必须进哈希");
 
@@ -233,6 +239,49 @@ fn test_hash_changes_on_any_authoritative_field() {
                 hash_state(&a),
                 hash_state(&b),
                 "CommandKind 变体必须两两不同哈希: {ki:?} vs {kj:?}"
+            );
+        }
+    }
+}
+
+/// 规约 M0-UNIT 3（Task 9 扩展）：`Entity.deploy` 是权威字段，必须进哈希——
+/// 逐变体扰动必变哈希，且全取值两两不同哈希（标签、`progress` 载荷、
+/// `None`/`Some` 区分都进编码）。
+#[test]
+fn test_deploy_state_in_state_hash() {
+    let base = baseline(); // 实体 3 的 deploy = Some(BuildingUnderConstruction { progress: 5 })
+    let h0 = hash_state(&base);
+
+    // 逐变体扰动（与基准不同必变哈希）
+    for v in [
+        Some(DeployState::McvMobile),
+        Some(DeployState::BuildingUnderConstruction { progress: 6 }),
+        Some(DeployState::BuildingComplete),
+        None,
+    ] {
+        let mut w = base.clone();
+        w.entities.get_mut(&3).unwrap().deploy = v;
+        assert_ne!(hash_state(&w), h0, "扰动 deploy 必须变哈希: {v:?}");
+    }
+
+    // 全取值两两不同哈希（编码单射：含 progress 载荷 ±1、None/Some 区分）
+    let variants = [
+        None,
+        Some(DeployState::McvMobile),
+        Some(DeployState::BuildingUnderConstruction { progress: 0 }),
+        Some(DeployState::BuildingUnderConstruction { progress: 5 }),
+        Some(DeployState::BuildingComplete),
+    ];
+    for (i, a) in variants.iter().enumerate() {
+        for b in &variants[i + 1..] {
+            let mut wa = base.clone();
+            wa.entities.get_mut(&3).unwrap().deploy = *a;
+            let mut wb = base.clone();
+            wb.entities.get_mut(&3).unwrap().deploy = *b;
+            assert_ne!(
+                hash_state(&wa),
+                hash_state(&wb),
+                "DeployState 取值必须两两不同哈希: {a:?} vs {b:?}"
             );
         }
     }
@@ -278,7 +327,7 @@ fn test_log_cursor_not_in_world_hash() {
     let RngState(_rng_state) = rng;
     let _ = (tick, players, map);
     let e = entities.get(&3).unwrap();
-    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _ } = e;
+    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _, deploy: _ } = e;
     let MoveIntegrator { path_param: _, remainder: _ } = move_int;
 
     // 运行期：哈希只依赖世界状态本身
@@ -319,7 +368,7 @@ fn test_forbid_float_in_authoritative_state() {
         assert_no_float(funds);
     }
     for e in entities.values() {
-        let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _ } = e;
+        let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _, deploy } = e;
         assert_no_float(id);
         assert_no_float(owner);
         assert_no_float(kind);
@@ -329,6 +378,10 @@ fn test_forbid_float_in_authoritative_state() {
         let MoveIntegrator { path_param, remainder } = move_int;
         assert_no_float(path_param);
         assert_no_float(&remainder.0);
+        match deploy {
+            None | Some(DeployState::McvMobile) | Some(DeployState::BuildingComplete) => {}
+            Some(DeployState::BuildingUnderConstruction { progress }) => assert_no_float(progress),
+        }
     }
     let MapState { cells } = map;
     for c in &cells {
@@ -340,6 +393,7 @@ fn test_forbid_float_in_authoritative_state() {
         include_str!("../../src/state.rs"),
         include_str!("../../src/hash.rs"),
         include_str!("../../src/rng.rs"),
+        include_str!("../../src/deploy.rs"),
         include_str!("../../../protocol/src/types.rs"),
         include_str!("../../../protocol/src/fixed.rs"),
     ] {
