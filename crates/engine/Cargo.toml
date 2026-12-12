@@ -49,6 +49,10 @@ name = "unit_production"
 path = "tests/unit/production.rs"
 
 [[test]]
+name = "unit_rout_judge"
+path = "tests/unit/rout_judge.rs"
+
+[[test]]
 name = "integration_tick_loop"
 path = "tests/integration/tick_loop.rs"
 

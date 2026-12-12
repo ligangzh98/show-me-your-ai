@@ -4,8 +4,9 @@
 //! tick 循环 + 指令入队（[`engine`]、[`intake`]）、指令日志/回放（[`log`]）、
 //! 会话边界（[`session`]：角色权限、角色宽限、观察背压）与无头宿主装配（[`host`]）；
 //! 地图数据表/放置校验（[`map`]）、规则数据表/`ruleset_hash`（[`ruleset`]）、
-//! 经济系统（[`economy`]：矿车自动采集、电力结算、生产队列/被毁退款）与
-//! 战斗系统（[`combat`]：射程/冷却/伤害定点结算/死亡处置，Task 15）。
+//! 经济系统（[`economy`]：矿车自动采集、电力结算、生产队列/被毁退款）、
+//! 战斗系统（[`combat`]：射程/冷却/伤害定点结算/死亡处置，Task 15）与
+//! 击溃判定（[`verdict`]：`has_build_means` 建造手段谓词，终局裁决 Task 17 消费）。
 
 pub mod combat;
 pub mod deploy;
@@ -21,6 +22,7 @@ pub mod rng;
 pub mod ruleset;
 pub mod session;
 pub mod state;
+pub mod verdict;
 
 pub use combat::{apply_damage, damage_after_armor, tick_combat};
 pub use deploy::{
@@ -56,3 +58,4 @@ pub use state::{
     DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, QueueEntry,
     WorldState,
 };
+pub use verdict::rout::has_build_means;
