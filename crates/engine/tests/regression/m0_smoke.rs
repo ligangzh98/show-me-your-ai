@@ -3,15 +3,17 @@
 //! 覆盖：日志头部 7 字段缺一即拒（`MissingField`）、尾部截断拒绝（`Truncated`，
 //! 加载期就拒、不产生任何哈希）、版本篡改拒绝（`VersionMismatch`，不「尽力兼容」）、
 //! 同 seed 两跑逐 tick `state_hash` 全等、空操作日志回放哈希 == 原局；另补
-//! 校验码篡改拒绝（`ChecksumMismatch`）、tick 行 JSON 往返与含指令日志回放一致。
+//! 校验码篡改拒绝（`ChecksumMismatch`）、tick 行 JSON 往返与含指令日志回放一致，
+//! 以及 no_ops 落盘（含 reason）与回放稳定（no_ops 不扰动世界）、`TickRecord`
+//! 行往返（reason 枚举序列化往返）。
 //! 全程 `inject_now`/逻辑时间；日志文件名用测试名区分，不依赖墙钟。
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use engine::{
-    replay, CommandKind, CommandLog, Engine, EngineConfig, GridPos, LogError, LogMeta, MapState,
-    PlayerCommand, Ruleset,
+    replay, CommandKind, CommandLog, DropReason, Engine, EngineConfig, GridPos, LogError, LogMeta,
+    MapState, NoOpRecord, PlayerCommand, Ruleset, SubmitError, TickRecord,
 };
 
 const SEED: u64 = 0xDEAD_BEEF_CAFE_F00D;
@@ -45,7 +47,7 @@ fn run_and_log(path: &Path, ticks: u64) -> Vec<[u8; 32]> {
     for _ in 0..ticks {
         engine.step();
         let rec = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
-        log.append_tick(rec.tick, &rec.applied).expect("追加 tick 不应失败");
+        log.append_tick(rec).expect("追加 tick 不应失败");
         hashes.push(engine.state_hash());
     }
     hashes
@@ -171,7 +173,7 @@ fn test_m0_replay_empty_log_yield_same_hash() {
     for _ in 0..5 {
         engine.step();
         let rec = engine.applied_log().last().unwrap();
-        log.append_tick(rec.tick, &rec.applied).unwrap();
+        log.append_tick(rec).unwrap();
         run_hashes.push(engine.state_hash());
     }
     drop(log);
@@ -200,8 +202,9 @@ fn test_log_checksum_mismatch_rejected() {
     let _ = fs::remove_file(&path);
 }
 
-/// 文件格式与指令 JSON 往返：头部一行 meta、每 tick 一行 `{"t","cmds","crc"}`；
-/// `ticks()` 还原出与写入完全一致的指令序列（含各 CommandKind 形态）。
+/// 文件格式与指令 JSON 往返：头部一行 meta、每 tick 一行
+/// `{"t","cmds","no_ops","crc"}`；`ticks()` 还原出与写入完全一致的账本
+/// （含各 CommandKind 形态、空操作空槽）。
 #[test]
 fn test_log_tick_line_roundtrip_commands() {
     let path = log_path("roundtrip");
@@ -228,13 +231,15 @@ fn test_log_tick_line_roundtrip_commands() {
         },
         PlayerCommand { player: 1, seq: 2, tick: 1, kind: CommandKind::Resign },
     ];
+    let rec0 = TickRecord { tick: 0, applied: cmds_tick0.clone(), no_ops: Vec::new() };
+    let rec1 = TickRecord { tick: 1, applied: cmds_tick1.clone(), no_ops: Vec::new() };
 
     let mut log = CommandLog::create(&path, &meta()).unwrap();
-    log.append_tick(0, &cmds_tick0).unwrap();
-    log.append_tick(1, &cmds_tick1).unwrap();
+    log.append_tick(&rec0).unwrap();
+    log.append_tick(&rec1).unwrap();
     drop(log);
 
-    // 格式定死：头部一行 + 每 tick 一行 `{"t":..,"cmds":[..],"crc":..}`
+    // 格式定死：头部一行 + 每 tick 一行 `{"t":..,"cmds":[..],"no_ops":[..],"crc":..}`
     let content = fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = content.lines().collect();
     assert_eq!(lines.len(), 3, "头部 1 行 + tick 2 行");
@@ -251,16 +256,15 @@ fn test_log_tick_line_roundtrip_commands() {
     }
     assert!(lines[1].starts_with("{\"t\":0,\"cmds\":["), "tick 行形状 {{\"t\":..,\"cmds\":[..]}}");
     assert!(lines[1].ends_with('}'), "tick 行以 }} 收尾");
+    assert!(lines[1].contains(",\"no_ops\":["), "tick 行必须带空操作槽位");
     assert!(lines[1].contains(",\"crc\":"), "tick 行必须带校验码字段");
 
     // 往返全等（严格整数通道 + 规范序序列化的实质断言）
     let opened = CommandLog::open(&path, &meta()).unwrap();
     let ticks = opened.ticks();
     assert_eq!(ticks.len(), 2);
-    let (t0, c0) = ticks[0].as_ref().expect("tick 0 必 Ok");
-    let (t1, c1) = ticks[1].as_ref().expect("tick 1 必 Ok");
-    assert_eq!((*t0, c0), (0, &cmds_tick0));
-    assert_eq!((*t1, c1), (1, &cmds_tick1));
+    assert_eq!(*ticks[0].as_ref().expect("tick 0 必 Ok"), rec0);
+    assert_eq!(*ticks[1].as_ref().expect("tick 1 必 Ok"), rec1);
     let _ = fs::remove_file(&path);
 }
 
@@ -289,17 +293,111 @@ fn test_replay_commands_log_reproduce_run() {
         }
         engine.step();
         let rec = engine.applied_log().last().unwrap();
-        log.append_tick(rec.tick, &rec.applied).unwrap();
+        log.append_tick(rec).unwrap();
         run_hashes.push(engine.state_hash());
     }
     drop(log);
 
     let opened = CommandLog::open(&path, &meta()).unwrap();
     assert!(
-        opened.ticks().iter().any(|r| r.as_ref().map(|(_, c)| !c.is_empty()).unwrap_or(false)),
+        opened.ticks().iter().any(|r| r.as_ref().map(|rec| !rec.applied.is_empty()).unwrap_or(false)),
         "夹具日志必须含真实指令（非空跑）"
     );
     let replayed = replay(&opened, &cfg, &map, &Ruleset::default()).unwrap();
     assert_eq!(replayed, run_hashes, "含指令日志回放的逐 tick 哈希必须 == 原局");
+    let _ = fs::remove_file(&path);
+}
+
+/// Task 5 修正：no_ops 必须落盘（含 reason），且回放哈希与原局逐 tick 相等
+/// （no_ops 不扰动世界——回放只消费 `cmds`）。构造一局含超限丢弃（cap=1 规范序
+/// 丢更大 seq → OverCap）与重复 seq（DuplicateSeq）空操作的对局。
+#[test]
+fn test_no_ops_recorded_and_replay_stable() {
+    let path = log_path("no_ops_stable");
+    let cfg = EngineConfig { cmd_cap_per_tick: 1, ..EngineConfig::default() };
+    let map = map();
+    let mut engine = Engine::new(cfg, SEED, map.clone(), Ruleset::default()).unwrap();
+    let mut log = CommandLog::create(&path, &meta()).unwrap();
+    let mut run_hashes = Vec::new();
+    let cmd = |player, seq, tick| PlayerCommand { player, seq, tick, kind: CommandKind::Stop };
+
+    // tick 0：(0,1) 生效；(0,2) 超限规范序丢弃（cap=1 → OverCap）；
+    // (0,1) 重发 → DuplicateSeq 空操作。三条都进 TickRecord。
+    engine.submit(cmd(0, 1, 0)).unwrap();
+    engine.submit(cmd(0, 2, 0)).unwrap();
+    assert_eq!(engine.submit(cmd(0, 1, 0)), Err(SubmitError::DuplicateSeq));
+    engine.step();
+    let rec0 = engine.applied_log().last().unwrap().clone();
+    log.append_tick(&rec0).unwrap();
+    run_hashes.push(engine.state_hash());
+
+    // tick 1：正常一条；tick 2：空 tick（空操作局也逐 tick 落盘）。
+    engine.submit(cmd(1, 3, 1)).unwrap();
+    engine.step();
+    let rec1 = engine.applied_log().last().unwrap();
+    log.append_tick(rec1).unwrap();
+    run_hashes.push(engine.state_hash());
+    engine.step();
+    let rec2 = engine.applied_log().last().unwrap();
+    log.append_tick(rec2).unwrap();
+    run_hashes.push(engine.state_hash());
+    drop(log);
+
+    // ① 日志行含 no_ops 与 reason。
+    let content = fs::read_to_string(&path).unwrap();
+    let line0 = content.lines().nth(1).expect("tick 0 行必在");
+    assert!(line0.contains("\"no_ops\":["), "tick 0 行必须含空操作槽位");
+    assert!(line0.contains("\"reason\":\"OverCap\""), "超限丢弃必须记 reason=OverCap");
+    assert!(line0.contains("\"reason\":\"DuplicateSeq\""), "重复 seq 必须记 reason=DuplicateSeq");
+
+    // ② 读回账本含空操作（含 reason），与引擎权威账本一致。
+    let opened = CommandLog::open(&path, &meta()).unwrap();
+    let ticks = opened.ticks();
+    assert_eq!(ticks.len(), 3);
+    assert_eq!(*ticks[0].as_ref().expect("tick 0 必 Ok"), rec0, "读回账本须 == 引擎权威账本");
+    let mut got = ticks[0].as_ref().unwrap().no_ops.clone();
+    got.sort_by_key(|n| (n.player, n.seq));
+    assert_eq!(
+        got,
+        vec![
+            NoOpRecord { player: 0, seq: 1, reason: DropReason::DuplicateSeq },
+            NoOpRecord { player: 0, seq: 2, reason: DropReason::OverCap },
+        ]
+    );
+
+    // ③ 回放哈希与原局逐 tick 相等（no_ops 不扰动世界）。
+    let replayed = replay(&opened, &cfg, &map, &Ruleset::default()).unwrap();
+    assert_eq!(replayed, run_hashes, "含空操作日志回放的逐 tick 哈希必须 == 原局");
+    let _ = fs::remove_file(&path);
+}
+
+/// `append_tick` → `open` → 读回 `TickRecord` 与写入相等（含 reason 枚举序列化往返）。
+#[test]
+fn test_log_line_roundtrip_tickrecord() {
+    let path = log_path("roundtrip_tickrecord");
+    let rec0 = TickRecord {
+        tick: 0,
+        applied: vec![
+            PlayerCommand { player: 0, seq: 1, tick: 0, kind: CommandKind::Stop },
+            PlayerCommand { player: 1, seq: 1, tick: 0, kind: CommandKind::Resign },
+        ],
+        no_ops: vec![
+            NoOpRecord { player: 0, seq: 2, reason: DropReason::TooLate },
+            NoOpRecord { player: 1, seq: 2, reason: DropReason::OverCap },
+            NoOpRecord { player: 2, seq: 2, reason: DropReason::DuplicateSeq },
+        ],
+    };
+    let rec1 = TickRecord { tick: 1, applied: Vec::new(), no_ops: Vec::new() };
+
+    let mut log = CommandLog::create(&path, &meta()).unwrap();
+    log.append_tick(&rec0).unwrap();
+    log.append_tick(&rec1).unwrap();
+    drop(log);
+
+    let opened = CommandLog::open(&path, &meta()).unwrap();
+    let ticks = opened.ticks();
+    assert_eq!(ticks.len(), 2);
+    assert_eq!(*ticks[0].as_ref().expect("tick 0 必 Ok"), rec0);
+    assert_eq!(*ticks[1].as_ref().expect("tick 1 必 Ok"), rec1);
     let _ = fs::remove_file(&path);
 }

@@ -28,6 +28,7 @@
 use std::collections::BTreeMap;
 
 use protocol::{PlayerCommand, PlayerId};
+use serde::{Deserialize, Serialize};
 
 use crate::engine::EngineConfig;
 
@@ -60,7 +61,8 @@ pub enum SubmitError {
 }
 
 /// 空操作原因（与 [`SubmitError`] 的丢弃分支一一对应）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 序列化为变体名字符串（指令日志行 `"reason":"TooLate"` 等口径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DropReason {
     TooLate,
     /// 生效上限规范序丢弃（丢更大 `seq`）或硬护栏拒收——记空操作。
@@ -79,10 +81,13 @@ impl From<DropReason> for SubmitError {
     }
 }
 
-/// 空操作记录：被丢弃指令的占位条目（Task 5 日志复用；不影响世界）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 空操作记录：被丢弃指令的占位条目（Task 5 指令日志落盘；不影响世界）。
+/// 日志行线格式 `{"player":..,"seq":..,"reason":..}`（键序即字段序，
+/// `seq` 走严格整数通道）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoOpRecord {
     pub player: PlayerId,
+    #[serde(with = "protocol::serde_int::strict_int")]
     pub seq: u64,
     pub reason: DropReason,
 }

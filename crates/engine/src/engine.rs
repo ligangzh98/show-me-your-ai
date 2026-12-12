@@ -68,7 +68,8 @@ impl fmt::Display for InitError {
 impl std::error::Error for InitError {}
 
 /// 一个 tick 的指令应用记录（挂**生效 tick**，不记到达墙钟）。
-/// Task 5 指令日志按 tick 逐条复用 [`Self::applied`]，[`Self::no_ops`] 为丢弃占位。
+/// Task 5 指令日志按 tick 逐条落盘整条记录：[`Self::applied`]（生效指令）+
+/// [`Self::no_ops`]（显式空操作，含丢弃原因）——日志是对局完整权威记录。
 #[derive(Clone, Debug, PartialEq)]
 pub struct TickRecord {
     pub tick: u64,

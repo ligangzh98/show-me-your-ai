@@ -3,7 +3,7 @@
 //! # 语义契约（规则变更 = 确定性破坏性变更）
 //!
 //! - **文件格式（行式 JSON）**：头部一行 meta JSON → 每 tick 一行
-//!   `{"t":..,"cmds":[..],"crc":..}`。头部元数据**先落盘**（[`CommandLog::create`]），
+//!   `{"t":..,"cmds":[..],"no_ops":[..],"crc":..}`。头部元数据**先落盘**（[`CommandLog::create`]），
 //!   再逐 tick [`CommandLog::append_tick`] 追加 + `flush`——崩溃/断电最多留残行。
 //! - **头部 7 字段缺一即拒**（[`LogError::MissingField`]）：`seed` /
 //!   `engine_version` / `ruleset_hash` / `map_hash` / `tick_hz` / `coord_scale` /
@@ -19,15 +19,13 @@
 //! - **回放只重放日志**（[`replay`]）：`seed + 指令日志 → 逐 tick 状态一致`。
 //!   seed 取自日志头；逐 tick「submit → step → 比对生效账本 → 全状态哈希」。
 //!   **跨 Hz 回放拒绝**（[`LogError::VersionMismatch`]）——静默错位 = 假绿。
-//! - **日志按生效 tick 记录**：[`CommandLog::append_tick`] 落盘的是
-//!   [`crate::engine::TickRecord`] 最终账本的**生效部分**——调用方传
-//!   `record.tick`（生效 tick）与 `&record.applied`（`player_id` → `seq` 规范序、
-//!   含 cap 裁决后的最终生效集），**落盘原样**；空操作占位（`record.no_ops`，
-//!   含两路径同名 `OverCap` 的已知接受项）留在引擎
-//!   [`crate::engine::Engine::applied_log`] 权威账本——行格式 `{"t","cmds","crc"}`
-//!   无空操作槽位，`append_tick` 入参 `&[PlayerCommand]` 亦无法携带丢弃原因。
-//!   若后续规约要求空操作落盘（设计正文「超限丢弃并记日志」），属行格式扩展，
-//!   须另立契约（破坏性变更）。
+//! - **日志按生效 tick 记录完整账本**：[`CommandLog::append_tick`] 落盘的是
+//!   [`crate::engine::TickRecord`] 整条最终账本——生效指令（`applied`，`player_id`
+//!   → `seq` 规范序、含 cap 裁决后的最终生效集）**落盘原样** + **显式空操作**
+//!   （`no_ops`，含 `player/seq/reason`，设计：「注入世界的结果必须记入指令日志
+//!   （含显式空操作与离场事件）」）。**no_ops 必须落盘**：日志是对局的完整权威
+//!   记录，不只是回放输入。**回放只消费 `cmds`**（[`replay`]）——空操作不影响
+//!   世界、不参与世界复现；`open` 结构校验（截断/crc/版本）对整行生效。
 //! - **已知边界（写死，勿当 bug）**：① 校验码是行内独立码、非链式（规约如此），
 //!   行边界整行砍掉尾部与「更短的合法日志」不可区分——崩溃/断电截断必留残行，
 //!   残行即拒；② `EngineConfig` 除 `tick_hz`（头部有）外不在头部，回放配置
@@ -44,7 +42,8 @@ use serde_json::Value;
 
 use protocol::PlayerCommand;
 
-use crate::engine::{Engine, EngineConfig, Ruleset};
+use crate::engine::{Engine, EngineConfig, Ruleset, TickRecord};
+use crate::intake::NoOpRecord;
 use crate::state::MapState;
 
 /// 日志头部元数据（7 字段，缺一即 [`LogError::MissingField`]）。
@@ -103,8 +102,8 @@ impl std::error::Error for LogError {
 #[derive(Debug)]
 pub struct CommandLog {
     meta: LogMeta,
-    /// 已落盘的逐 tick 账本（生效 tick → 生效指令，规范序）。
-    ticks: Vec<(u64, Vec<PlayerCommand>)>,
+    /// 已落盘的逐 tick 账本（生效 tick → 生效指令 + 显式空操作，规范序）。
+    ticks: Vec<TickRecord>,
     /// 追加写句柄；`open` 打开的日志为 `None`（只读）。
     writer: Option<BufWriter<File>>,
 }
@@ -121,26 +120,27 @@ impl CommandLog {
     }
 
     /// 追加一个 tick 的条目（**生效 tick** 口径）：调用方传
-    /// [`crate::engine::TickRecord`] 最终账本的生效部分（`record.tick` +
-    /// `&record.applied`，规范序、含 cap 裁决），落盘原样（空操作占位不落盘，
-    /// 见模块 doc）。
+    /// [`crate::engine::TickRecord`] 整条最终账本——`record.tick`（生效 tick）+
+    /// `record.applied`（`player_id` → `seq` 规范序、含 cap 裁决）+ `record.no_ops`
+    /// （显式空操作，含丢弃原因），**落盘原样**（设计：指令日志含显式空操作，
+    /// 是对局的完整权威记录）。
     ///
-    /// 每条 `writeln!` + `flush`，行内带 `crc` 完整性标记；`tick` 必须从 0
+    /// 每条 `writeln!` + `flush`，行内带 `crc` 完整性标记；`record.tick` 必须从 0
     /// 连续递增（回放逐 tick 对齐的前置，违例属调用方错误）。
-    pub fn append_tick(&mut self, tick: u64, cmds: &[PlayerCommand]) -> io::Result<()> {
-        if tick != self.ticks.len() as u64 {
+    pub fn append_tick(&mut self, record: &TickRecord) -> io::Result<()> {
+        if record.tick != self.ticks.len() as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("tick 必须从 0 连续递增：期望 {}，得到 {tick}", self.ticks.len()),
+                format!("tick 必须从 0 连续递增：期望 {}，得到 {}", self.ticks.len(), record.tick),
             ));
         }
         let writer = self.writer.as_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, "open 打开的日志只读；追加须用 create")
         })?;
-        let line = encode_tick_line(tick, cmds)?;
+        let line = encode_tick_line(record)?;
         writeln!(writer, "{line}")?;
         writer.flush()?;
-        self.ticks.push((tick, cmds.to_vec()));
+        self.ticks.push(record.clone());
         Ok(())
     }
 
@@ -161,18 +161,17 @@ impl CommandLog {
         let mut ticks = Vec::new();
         for (i, seg) in lines.enumerate() {
             let line = std::str::from_utf8(seg).map_err(|_| LogError::Truncated)?;
-            let (t, cmds) = decode_tick_line(line, i as u64)?;
-            ticks.push((t, cmds));
+            ticks.push(decode_tick_line(line, i as u64)?);
         }
         Ok(CommandLog { meta, ticks, writer: None })
     }
 
-    /// 逐 tick 账本（生效 tick → 生效指令，规范序）。
+    /// 逐 tick 账本（生效 tick → 生效指令 + 显式空操作，规范序）。
     ///
     /// `open` 已全量校验，条目恒为 `Ok`（`Result` 位按规约签名保留，供未来
     /// 惰性加载扩展）；`create` 追加路径返回已写入的条目。
-    pub fn ticks(&self) -> Vec<Result<(u64, Vec<PlayerCommand>), LogError>> {
-        self.ticks.iter().map(|(t, cmds)| Ok((*t, cmds.clone()))).collect()
+    pub fn ticks(&self) -> Vec<Result<TickRecord, LogError>> {
+        self.ticks.iter().map(|rec| Ok(rec.clone())).collect()
     }
 }
 
@@ -181,9 +180,11 @@ impl CommandLog {
 /// 只重放日志、不重驱 Bot；seed 取自日志头。逐 tick 走唯一生效路径
 /// （`submit` → `step`），并**比对生效账本**：提交被拒或账本与日志不符 =
 /// 该 tick 不可复现，[`LogError::ChecksumMismatch`] 中止（语义完整性第二道），
-/// 不静默续跑出假哈希序列。**跨 Hz 回放拒绝**（[`LogError::VersionMismatch`]）
-/// ——指令会落到不同 tick 序列、逐 tick 校验静默错位，必须报警。
-/// `cfg` 其余参数（cap 等）须与原局一致，由宿主保证（不在头部）。
+/// 不静默续跑出假哈希序列。**回放只消费 `cmds`**：`no_ops` 是丢弃占位、不
+/// 影响世界，不参与世界复现（账本比对也只比 `applied`）。**跨 Hz 回放拒绝**
+/// （[`LogError::VersionMismatch`]）——指令会落到不同 tick 序列、逐 tick 校验
+/// 静默错位，必须报警。`cfg` 其余参数（cap 等）须与原局一致，由宿主保证
+/// （不在头部）。
 pub fn replay(
     log: &CommandLog,
     cfg: &EngineConfig,
@@ -196,13 +197,13 @@ pub fn replay(
     let mut engine = Engine::new(*cfg, log.meta.seed, map.clone(), rules.clone())
         .map_err(|e| LogError::Io(io::Error::new(io::ErrorKind::InvalidInput, e.to_string())))?;
     let mut hashes = Vec::with_capacity(log.ticks.len());
-    for (tick, cmds) in &log.ticks {
-        for cmd in cmds {
+    for rec in &log.ticks {
+        for cmd in &rec.applied {
             engine.submit(cmd.clone()).map_err(|_| LogError::ChecksumMismatch)?;
         }
         engine.step();
-        let rec = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
-        if rec.tick != *tick || rec.applied != *cmds {
+        let applied = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
+        if applied.tick != rec.tick || applied.applied != rec.applied {
             return Err(LogError::ChecksumMismatch);
         }
         hashes.push(engine.state_hash());
@@ -210,19 +211,25 @@ pub fn replay(
     Ok(hashes)
 }
 
-/// tick 行内容（校验码覆盖对象）：`{"t":..,"cmds":[..]}`。
+/// tick 行内容（校验码覆盖对象）：`{"t":..,"cmds":[..],"no_ops":[..]}`。
 /// 字段顺序即规范序序列化键序（写读两侧同一 serde 口径）。
 #[derive(Serialize, Deserialize)]
 struct TickLineBody {
     t: u64,
     cmds: Vec<PlayerCommand>,
+    no_ops: Vec<NoOpRecord>,
 }
 
-/// 行编码：`body = {"t":..,"cmds":[..]}`，`crc` = body 字节的 blake3 前 8 字节
-/// （大端 u64）；整行 = body 原样合入 `crc` 字段（磁盘 body 前缀 == 规范序列化）。
-fn encode_tick_line(tick: u64, cmds: &[PlayerCommand]) -> io::Result<String> {
-    let body = serde_json::to_string(&TickLineBody { t: tick, cmds: cmds.to_vec() })
-        .map_err(json_io_err)?;
+/// 行编码：`body = {"t":..,"cmds":[..],"no_ops":[..]}`，`crc` = body 字节的
+/// blake3 前 8 字节（大端 u64）；整行 = body 原样合入 `crc` 字段（磁盘 body
+/// 前缀 == 规范序列化）。
+fn encode_tick_line(record: &TickRecord) -> io::Result<String> {
+    let body = serde_json::to_string(&TickLineBody {
+        t: record.tick,
+        cmds: record.applied.clone(),
+        no_ops: record.no_ops.clone(),
+    })
+    .map_err(json_io_err)?;
     let crc = crc_of(body.as_bytes());
     let prefix = body.strip_suffix('}').expect("serde_json 对象序列化以 } 收尾");
     Ok(format!("{prefix},\"crc\":{crc}}}"))
@@ -232,8 +239,9 @@ fn encode_tick_line(tick: u64, cmds: &[PlayerCommand]) -> io::Result<String> {
 /// 缺完整性标记/残行/损坏 → [`LogError::Truncated`]；crc 不符 →
 /// [`LogError::ChecksumMismatch`]；行序不连续 → [`LogError::Truncated`]
 /// （「行数与内容不符」）。
-fn decode_tick_line(line: &str, expect_t: u64) -> Result<(u64, Vec<PlayerCommand>), LogError> {
-    // ① crc 是行内最后一个键（写入序保证；cmds 无自由字符串字段，分隔安全）。
+fn decode_tick_line(line: &str, expect_t: u64) -> Result<TickRecord, LogError> {
+    // ① crc 是行内最后一个键（写入序保证；cmds/no_ops 无自由字符串字段
+    //    ——reason 为固定变体名——分隔安全）。
     let split = line.rfind(",\"crc\":").ok_or(LogError::Truncated)?;
     let suffix = &line[split + ",\"crc\":".len()..];
     let crc_str = suffix.strip_suffix('}').ok_or(LogError::Truncated)?;
@@ -243,13 +251,13 @@ fn decode_tick_line(line: &str, expect_t: u64) -> Result<(u64, Vec<PlayerCommand
     if crc_of(body.as_bytes()) != crc {
         return Err(LogError::ChecksumMismatch);
     }
-    // ③ 规范序反序列化（严格整数通道随 `PlayerCommand`）。
+    // ③ 规范序反序列化（严格整数通道随 `PlayerCommand`/`NoOpRecord`）。
     let parsed: TickLineBody = serde_json::from_str(&body).map_err(|_| LogError::Truncated)?;
     // ④ 行序连续性：第 i 行必须是 tick i。
     if parsed.t != expect_t {
         return Err(LogError::Truncated);
     }
-    Ok((parsed.t, parsed.cmds))
+    Ok(TickRecord { tick: parsed.t, applied: parsed.cmds, no_ops: parsed.no_ops })
 }
 
 /// 校验码：内容字节的 blake3 前 8 字节，大端解释为 u64。
