@@ -93,7 +93,7 @@ fn entity_alpha() -> Entity {
         hp: 25_600,
         move_int: MoveIntegrator { path_param: 11, remainder: Fixed(-7) },
         order: Some(CommandKind::Move { to: GridPos { x: 2, y: 3 } }),
-        deploy: Some(DeployState::BuildingComplete),
+        deploy: Some(DeployState::BuildingComplete { from_item: 2 }),
     }
 }
 
@@ -107,7 +107,7 @@ fn entity_beta() -> Entity {
         hp: 12_800,
         move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
         order: None,
-        deploy: Some(DeployState::BuildingUnderConstruction { progress: 5 }),
+        deploy: Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1 }),
     }
 }
 
@@ -245,18 +245,19 @@ fn test_hash_changes_on_any_authoritative_field() {
 }
 
 /// 规约 M0-UNIT 3（Task 9 扩展）：`Entity.deploy` 是权威字段，必须进哈希——
-/// 逐变体扰动必变哈希，且全取值两两不同哈希（标签、`progress` 载荷、
+/// 逐变体扰动必变哈希，且全取值两两不同哈希（标签、`progress`/`from_item` 载荷、
 /// `None`/`Some` 区分都进编码）。
 #[test]
 fn test_deploy_state_in_state_hash() {
-    let base = baseline(); // 实体 3 的 deploy = Some(BuildingUnderConstruction { progress: 5 })
+    let base = baseline(); // 实体 3 的 deploy = Some(BuildingUnderConstruction { progress: 5, from_item: 1 })
     let h0 = hash_state(&base);
 
-    // 逐变体扰动（与基准不同必变哈希）
+    // 逐变体扰动（与基准不同必变哈希；`progress`、`from_item` 各扰动一次）
     for v in [
         Some(DeployState::McvMobile),
-        Some(DeployState::BuildingUnderConstruction { progress: 6 }),
-        Some(DeployState::BuildingComplete),
+        Some(DeployState::BuildingUnderConstruction { progress: 6, from_item: 1 }),
+        Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 2 }),
+        Some(DeployState::BuildingComplete { from_item: 1 }),
         None,
     ] {
         let mut w = base.clone();
@@ -264,13 +265,15 @@ fn test_deploy_state_in_state_hash() {
         assert_ne!(hash_state(&w), h0, "扰动 deploy 必须变哈希: {v:?}");
     }
 
-    // 全取值两两不同哈希（编码单射：含 progress 载荷 ±1、None/Some 区分）
+    // 全取值两两不同哈希（编码单射：含 progress/from_item 载荷 ±1、None/Some 区分）
     let variants = [
         None,
         Some(DeployState::McvMobile),
-        Some(DeployState::BuildingUnderConstruction { progress: 0 }),
-        Some(DeployState::BuildingUnderConstruction { progress: 5 }),
-        Some(DeployState::BuildingComplete),
+        Some(DeployState::BuildingUnderConstruction { progress: 0, from_item: 1 }),
+        Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1 }),
+        Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 2 }),
+        Some(DeployState::BuildingComplete { from_item: 1 }),
+        Some(DeployState::BuildingComplete { from_item: 2 }),
     ];
     for (i, a) in variants.iter().enumerate() {
         for b in &variants[i + 1..] {
@@ -379,8 +382,12 @@ fn test_forbid_float_in_authoritative_state() {
         assert_no_float(path_param);
         assert_no_float(&remainder.0);
         match deploy {
-            None | Some(DeployState::McvMobile) | Some(DeployState::BuildingComplete) => {}
-            Some(DeployState::BuildingUnderConstruction { progress }) => assert_no_float(progress),
+            None | Some(DeployState::McvMobile) => {}
+            Some(DeployState::BuildingUnderConstruction { progress, from_item }) => {
+                assert_no_float(progress);
+                assert_no_float(from_item);
+            }
+            Some(DeployState::BuildingComplete { from_item }) => assert_no_float(from_item),
         }
     }
     let MapState { cells } = map;

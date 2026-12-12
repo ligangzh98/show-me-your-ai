@@ -17,8 +17,8 @@ use protocol::{CommandKind, Fixed, GridPos};
 
 use crate::state::{DeployState, Entity, MapState, MoveIntegrator, PlayerState, WorldState};
 
-/// 域分隔前缀：标识编码结构与版本。
-const DOMAIN: &[u8] = b"ra2-world-state-v1";
+/// 域分隔前缀：标识编码结构与版本（`DeployState` 增 `from_item` 载荷 → v2）。
+const DOMAIN: &[u8] = b"ra2-world-state-v2";
 
 /// 权威状态哈希（blake3，32 字节）。
 pub fn hash_state(state: &WorldState) -> [u8; 32] {
@@ -117,11 +117,15 @@ fn put_deploy_state(out: &mut Vec<u8>, d: &Option<DeployState>) {
     match d {
         None => put_u8(out, 0),
         Some(DeployState::McvMobile) => put_u8(out, 1),
-        Some(DeployState::BuildingUnderConstruction { progress }) => {
+        Some(DeployState::BuildingUnderConstruction { progress, from_item }) => {
             put_u8(out, 2);
             put_u32(out, *progress);
+            put_u32(out, *from_item);
         }
-        Some(DeployState::BuildingComplete) => put_u8(out, 3),
+        Some(DeployState::BuildingComplete { from_item }) => {
+            put_u8(out, 3);
+            put_u32(out, *from_item);
+        }
     }
 }
 

@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use protocol::{CommandKind, EntityId, Fixed, PlayerId};
+use protocol::{CommandKind, EntityId, Fixed, ItemId, PlayerId};
 
 use crate::rng::RngState;
 
@@ -27,8 +27,13 @@ use crate::rng::RngState;
 /// **不变量**：`Some(_)` ⟺ 实体 `kind` 条目的 `ItemDef::build_method().is_some()`
 /// （[`crate::ruleset::BuildMethod`] 建造手段类）。由
 /// [`crate::deploy::initial_deploy_state`] 在实体创建时建立，由
-/// [`crate::deploy`] 状态机转移保持；`kind` 不随部署改变（枚举无源条目载荷，
-/// 血量/位置/身份随实体携带）。
+/// [`crate::deploy`] 状态机转移保持。**部署是身份翻转，不是「MCV 套个状态」**：
+/// [`crate::deploy::apply_deploy`] 校验通过后 `kind` 原子换成建造厂条目
+/// （footprint/满血/电力/生产语义自然随条目），`from_item` 记住来源 MCV 条目；
+/// [`crate::deploy::apply_cancel_deploy`] 按 `from_item` 还原。细化不变量：
+/// `McvMobile` 的 `kind` 为 `DeployableFactory` 条目；`BuildingUnderConstruction`
+/// / `BuildingComplete` 的 `kind` 为 `Conyard` 条目。血量绝对值保留、只**钳制**
+/// 到翻转后条目的 `hp` 上限（≥ 1 约束不变，0 血走击毁边）。
 ///
 /// 转移表（唯一入口 [`crate::deploy`]，只在 `step()` 指令应用阶段发生）：
 /// 可机动 --部署--> 在建（progress 0）；在建 --施工完成--> 完成；
@@ -42,9 +47,15 @@ pub enum DeployState {
     BuildingUnderConstruction {
         /// 施工进度（整数；推进量由生产系统供给，饱和不回绕）。
         progress: u32,
+        /// 来源 MCV 条目 id（部署前的 `kind`）：取消回退用它还原条目。
+        from_item: ItemId,
     },
     /// 建造厂（完成）：第一版无回退边（不可变回 MCV）。
-    BuildingComplete,
+    BuildingComplete {
+        /// 来源 MCV 条目 id（部署前的 `kind`）；直接创建的建造厂 = 自身条目 id
+        /// （无来源 MCV，完成态无回退边，该值不参与还原，仅保持编码完整）。
+        from_item: ItemId,
+    },
 }
 
 /// 移动积分器：路径参数 + 每 tick 位移积分余数。
