@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use protocol::{CommandKind, Fixed, GridPos, PlayerId};
+use protocol::{CommandKind, EntityId, Fixed, GridPos, PlayerId};
 
 use crate::ruleset::ItemCategory;
 use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, QueueEntry, WorldState};
@@ -29,8 +29,10 @@ use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIn
 /// 增 `Entity.miner` 矿车态与 `MapState.ore_amounts` 矿脉储量 → v3；
 /// 增 `PlayerState.queue` 生产队列、`WorldState.pending_placement`/`next_entity_id`
 /// → v4；生产队列改「席位 × 类别」键控（`PlayerState.queue` 移为
-/// `WorldState.queues`，键含 `ItemCategory`）→ v5）。
-const DOMAIN: &[u8] = b"ra2-world-state-v5";
+/// `WorldState.queues`，键含 `ItemCategory`）→ v5；`CommandKind` 布局变更
+///（单位类指令增实体寻址选择集 `units`、部署链增 `unit`、`Mine.target` 改矿区格
+/// [`GridPos`]）→ v6（`Entity.order` 入编码，布局变更必须升域前缀）。
+const DOMAIN: &[u8] = b"ra2-world-state-v6";
 
 /// 权威状态哈希（blake3，32 字节）。
 pub fn hash_state(state: &WorldState) -> [u8; 32] {
@@ -71,19 +73,38 @@ fn put_grid_pos(out: &mut Vec<u8>, g: &GridPos) {
     put_i32(out, g.y);
 }
 
+/// 实体寻址选择集：`u64` 个数前缀 + 逐 id（顺序本身是权威语义，原样入编码）。
+fn put_entity_ids(out: &mut Vec<u8>, ids: &[EntityId]) {
+    put_u64(out, ids.len() as u64);
+    for &id in ids {
+        put_u64(out, id);
+    }
+}
+
 fn put_command(out: &mut Vec<u8>, c: &CommandKind) {
     match c {
-        CommandKind::Move { to } => {
+        CommandKind::Move { units, to } => {
             put_u8(out, 0);
+            put_entity_ids(out, units);
             put_grid_pos(out, to);
         }
-        CommandKind::Attack { target } => {
+        CommandKind::Attack { units, target } => {
             put_u8(out, 1);
+            put_entity_ids(out, units);
             put_u64(out, *target);
         }
-        CommandKind::Stop => put_u8(out, 2),
-        CommandKind::Deploy => put_u8(out, 3),
-        CommandKind::CancelDeploy => put_u8(out, 4),
+        CommandKind::Stop { units } => {
+            put_u8(out, 2);
+            put_entity_ids(out, units);
+        }
+        CommandKind::Deploy { unit } => {
+            put_u8(out, 3);
+            put_u64(out, *unit);
+        }
+        CommandKind::CancelDeploy { unit } => {
+            put_u8(out, 4);
+            put_u64(out, *unit);
+        }
         CommandKind::Build { item } => {
             put_u8(out, 5);
             put_u32(out, *item);
@@ -101,13 +122,14 @@ fn put_command(out: &mut Vec<u8>, c: &CommandKind) {
             put_u8(out, 8);
             put_grid_pos(out, at);
         }
-        CommandKind::Mine { target } => {
+        CommandKind::Mine { units, target } => {
             put_u8(out, 9);
+            put_entity_ids(out, units);
             match target {
                 None => put_u8(out, 0),
-                Some(t) => {
+                Some(g) => {
                     put_u8(out, 1);
-                    put_u64(out, *t);
+                    put_grid_pos(out, g);
                 }
             }
         }

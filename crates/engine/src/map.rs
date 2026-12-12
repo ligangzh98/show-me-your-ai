@@ -23,10 +23,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use protocol::{GridPos, ItemId, PlayerId, COORD_SCALE};
+use protocol::{Fixed, GridPos, ItemId, PlayerId, COORD_SCALE};
 
 use crate::ruleset::{Footprint, Ruleset};
-use crate::state::{MapState, WorldState};
+use crate::state::{Entity, MapState, MoveIntegrator, WorldState};
 
 /// 静态地图定义（64×64 为第一版对局图；结构本身不限尺寸）。
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +56,9 @@ pub struct InitialEntity {
     /// 占地矩形左上角格。
     pub at: GridPos,
 }
+
+/// 地图哈希域分隔前缀（[`MapData::hash`] 编码结构版本）。
+const MAP_DOMAIN: &[u8] = b"ra2-map-v1";
 
 /// 地图加载/校验失败（失败即拒绝开局）。
 #[derive(Clone, Debug, PartialEq)]
@@ -282,6 +285,63 @@ impl MapData {
             }
         }
         MapState { cells: Vec::new(), ore_amounts }
+    }
+
+    /// 地图初始实体 → [`Entity`]（**不变量生产端**之一：`deploy`/`miner` 初值
+    /// 一律走 [`crate::deploy::initial_deploy_state`] /
+    /// [`crate::economy::mining::initial_miner_state`]——「地图初始实体与出兵创建
+    /// `Entity` 一律走 `initial_miner_state`」红线，`miner: Some ⟺ mine_ore` 由此建立）。
+    ///
+    /// id 按 `initial` 文件内顺序分配（文件序即确定性输入的一部分）；满血
+    /// （条目 `hp`）、无指令、零积分器。条目缺失规则表属不变量违例
+    /// （[`validate_map`] 前置已拒），防御性跳过不 panic。席位与开局资金由
+    /// [`crate::engine::Engine::new`] 按 `owner` 建立（[`Ruleset::starting_funds`]）。
+    pub fn initial_entities(&self, rules: &Ruleset) -> Vec<Entity> {
+        self.initial
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let def = rules.items.get(&e.item)?;
+                Some(Entity {
+                    id: i as u64,
+                    owner: e.owner,
+                    kind: e.item,
+                    pos_x: Fixed(i64::from(e.at.x) * COORD_SCALE),
+                    pos_y: Fixed(i64::from(e.at.y) * COORD_SCALE),
+                    hp: def.hp,
+                    move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
+                    order: None,
+                    deploy: crate::deploy::initial_deploy_state(e.item, def),
+                    miner: crate::economy::mining::initial_miner_state(def),
+                })
+            })
+            .collect()
+    }
+
+    /// 地图哈希（blake3 小写十六进制）：日志头/握手 `map_hash` 的**真哈希**口径
+    ///（覆盖 `w`/`h`/`walk`/`build`/`ore`/`initial` 全部静态定义）。编码纪律同
+    /// [`crate::ruleset::Ruleset::hash`]（定长大端 + 个数前缀；层为行主序原样字节）。
+    pub fn hash(&self) -> String {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(MAP_DOMAIN);
+        out.extend_from_slice(&self.w.to_be_bytes());
+        out.extend_from_slice(&self.h.to_be_bytes());
+        out.extend_from_slice(&(self.walk.len() as u64).to_be_bytes());
+        out.extend_from_slice(&self.walk);
+        out.extend_from_slice(&(self.build.len() as u64).to_be_bytes());
+        out.extend_from_slice(&self.build);
+        out.extend_from_slice(&(self.ore.len() as u64).to_be_bytes());
+        for &a in &self.ore {
+            out.extend_from_slice(&a.to_be_bytes());
+        }
+        out.extend_from_slice(&(self.initial.len() as u64).to_be_bytes());
+        for e in &self.initial {
+            out.push(e.owner);
+            out.extend_from_slice(&e.item.to_be_bytes());
+            out.extend_from_slice(&e.at.x.to_be_bytes());
+            out.extend_from_slice(&e.at.y.to_be_bytes());
+        }
+        blake3::hash(&out).to_hex().to_string()
     }
 
     /// 从 TOML 文本加载地图定义（**不含规则校验**——加载后必须走

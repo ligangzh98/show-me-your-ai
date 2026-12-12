@@ -1,19 +1,20 @@
-//! 无头宿主入口（M0）：**只做参数解析**，装配逻辑在 [`engine::run_headless`]
-//! （测试测装配函数、不测进程）。
+//! 无头宿主入口（M0/M1）：**只做参数解析**，装配逻辑在 [`engine::run_headless`]
+//!（测试测装配函数、不测进程）。
 //!
-//! 用法：`headless --seed <u64> --ticks <N> --log <out.ndjson>`
+//! 用法：`headless --seed <u64> --ticks <N> --log <out.ndjson> [--map <map.toml>]`
 //!
-//! M0 只接 `--seed --ticks --log`（决议 1）：`--map`/`--bots` 旗标 Task 13/22
-//! 再加——本阶段跑空地图/空规则、0 个 Bot。终局评估 Task 17 填充前打印
-//! `end_state: none`。
+//! `--map <path>`（决议 4）：加载 `<path>` 地图 TOML + 同数据根
+//! `factions/first.toml` 阵营规则表（`data/maps/duel_64.toml` →
+//! `data/factions/first.toml`）；缺省仍空地图/空规则（M0 兼容）。
+//! `--bots` 仍留 Task 22。终局评估 Task 17 填充前打印 `end_state: none`。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use engine::{run_headless, EngineConfig};
+use engine::{load_data, m0_map, m0_rules, run_headless, EngineConfig};
 
 fn usage() -> &'static str {
-    "用法: headless --seed <u64> --ticks <N> --log <out.ndjson>"
+    "用法: headless --seed <u64> --ticks <N> --log <out.ndjson> [--map <map.toml>]"
 }
 
 fn main() -> ExitCode {
@@ -21,6 +22,7 @@ fn main() -> ExitCode {
     let mut seed: Option<u64> = None;
     let mut ticks: Option<u64> = None;
     let mut log: Option<PathBuf> = None;
+    let mut map: Option<PathBuf> = None;
 
     let take = |i: usize, flag: &str| -> Result<String, String> {
         args.get(i + 1).cloned().ok_or_else(|| format!("{flag} 缺参数值"))
@@ -36,6 +38,7 @@ fn main() -> ExitCode {
             "--seed" => parse_u64(i, "--seed").map(|v| seed = Some(v)),
             "--ticks" => parse_u64(i, "--ticks").map(|v| ticks = Some(v)),
             "--log" => take(i, "--log").map(|v| log = Some(PathBuf::from(v))),
+            "--map" => take(i, "--map").map(|v| map = Some(PathBuf::from(v))),
             other => Err(format!("未知旗标: {other}")),
         };
         if let Err(e) = parsed {
@@ -48,7 +51,16 @@ fn main() -> ExitCode {
         return fail(usage());
     };
 
-    match run_headless(EngineConfig::default(), seed, ticks, &log, Vec::new()) {
+    // 缺省空地图/空规则（M0 兼容）；`--map` 装载真地图 + 阵营数据表。
+    let (map, rules) = match &map {
+        None => (m0_map(), m0_rules()),
+        Some(path) => match load_data(Path::new(path)) {
+            Ok(data) => data,
+            Err(e) => return fail(&e.to_string()),
+        },
+    };
+
+    match run_headless(EngineConfig::default(), seed, ticks, &log, Vec::new(), map, rules) {
         Ok(summary) => {
             println!("ticks: {}", summary.ticks);
             let final_hash =

@@ -19,6 +19,10 @@
 # 影响胜负的数值 → 参与 ruleset_hash（engine::ruleset::Ruleset::hash）。
 low_power_floor_permille = 250
 
+# 开局资金（每席位）：地图初始实体建立席位时入账（设计「数据表规定的起始单位/资金」）。
+# 影响胜负的数值 → 参与 ruleset_hash。
+starting_funds = 10000
+
 [[items]]
 id = 1
 name = "mcv"

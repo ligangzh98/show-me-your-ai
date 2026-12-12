@@ -226,7 +226,7 @@ mod tests {
             player: 1,
             seq: 2,
             tick: 3,
-            kind: CommandKind::Move { to: GridPos { x: 4, y: -5 } },
+            kind: CommandKind::Move { units: vec![7], to: GridPos { x: 4, y: -5 } },
         }
     }
 

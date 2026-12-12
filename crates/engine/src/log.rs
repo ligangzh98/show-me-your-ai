@@ -44,9 +44,9 @@ use protocol::PlayerCommand;
 
 use crate::engine::{Engine, EngineConfig, TickRecord};
 use crate::intake::NoOpRecord;
+use crate::map::MapData;
 use crate::ruleset::Ruleset;
 use crate::session::Session;
-use crate::state::MapState;
 
 /// 日志头部元数据（7 字段，缺一即 [`LogError::MissingField`]）。
 /// 字段序列化顺序即头部键序（规约口径）。
@@ -190,7 +190,7 @@ impl CommandLog {
 pub fn replay(
     log: &CommandLog,
     cfg: &EngineConfig,
-    map: &MapState,
+    map: &MapData,
     rules: &Ruleset,
 ) -> Result<Vec<[u8; 32]>, LogError> {
     if cfg.tick_hz != log.meta.tick_hz {

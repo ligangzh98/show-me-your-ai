@@ -51,3 +51,7 @@ path = "tests/integration/headless.rs"
 [[test]]
 name = "regression_m0_smoke"
 path = "tests/regression/m0_smoke.rs"
+
+[[test]]
+name = "regression_m1_economic"
+path = "tests/regression/m1_economic.rs"

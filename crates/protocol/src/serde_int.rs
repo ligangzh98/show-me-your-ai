@@ -110,7 +110,7 @@ pub mod strict_int {
         deserializer.deserialize_any(StrictVisitor(PhantomData))
     }
 
-    /// `Option<u64>` 字段（如 `CommandKind::Mine`）的严格通道：
+    /// `Option<u64>` 字段的严格通道：
     /// `None` → JSON `null`；`Some(v)` 走与 [`serialize`] / [`deserialize`] 相同的整数契约。
     pub mod opt_u64 {
         use std::fmt;
@@ -164,6 +164,63 @@ pub mod strict_int {
             }
 
             deserializer.deserialize_option(OptVisitor)
+        }
+    }
+
+    /// `Vec<u64>` 字段（如 `CommandKind` 的实体寻址选择集 `units`）的严格通道：
+    /// 元素逐个走与 [`serialize`] / [`deserialize`] 相同的 ±2^53 整数契约（浮点一律拒）。
+    pub mod vec_u64 {
+        use std::fmt;
+
+        use serde::de::{Deserialize, Deserializer, SeqAccess, Visitor};
+        use serde::ser::{SerializeSeq, Serializer};
+
+        /// 元素包装：复用 [`super::serialize`] / [`super::deserialize`] 单值契约。
+        struct Element(u64);
+
+        impl serde::Serialize for Element {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                super::serialize(&self.0, serializer)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for Element {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                super::deserialize(deserializer).map(Element)
+            }
+        }
+
+        /// `#[serde(with)]` 序列化入口：JSON 整数数组，元素逐个 ±2^53 检查。
+        pub fn serialize<S: Serializer>(value: &Vec<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(value.len()))?;
+            for &v in value {
+                seq.serialize_element(&Element(v))?;
+            }
+            seq.end()
+        }
+
+        /// `#[serde(with)]` 反序列化入口：JSON 整数数组，元素逐个严格整数契约。
+        /// （键缺失由字段级 `#[serde(default)]` 兜成空 Vec；显式 `null` 不属本通道契约。）
+        pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u64>, D::Error> {
+            struct VecVisitor;
+
+            impl<'de> Visitor<'de> for VecVisitor {
+                type Value = Vec<u64>;
+
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a sequence of integer JSON numbers within ±2^53")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u64>, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(Element(v)) = seq.next_element::<Element>()? {
+                        out.push(v);
+                    }
+                    Ok(out)
+                }
+            }
+
+            deserializer.deserialize_seq(VecVisitor)
         }
     }
 }

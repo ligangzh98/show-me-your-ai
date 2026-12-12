@@ -212,7 +212,7 @@ fn test_miner_explicit_move_command_override_auto_mine() {
     );
 
     // 显式移动指令必须被接受（合法指令不得拒绝），且接管退出自动。
-    apply_miner_order(&mut w, &r, 1, &CommandKind::Move { to: GridPos { x: 9, y: 9 } })
+    apply_miner_order(&mut w, &r, 1, &CommandKind::Move { units: vec![], to: GridPos { x: 9, y: 9 } })
         .expect("引擎不得拒绝合法移动指令");
     let st = miner_state(&w, 1);
     assert!(st.override_active, "Move → miner_override = true（方案 A 接管）");
@@ -228,11 +228,11 @@ fn test_miner_explicit_move_command_override_auto_mine() {
     assert_eq!(w.players[&0].funds, 1_000, "接管期间不得卸货入账");
 
     // `Stop` 同 `Move`（方案 A：同样接管退出）。
-    apply_miner_order(&mut w, &r, 1, &CommandKind::Mine { target: None }).expect("Mine 应接受");
+    apply_miner_order(&mut w, &r, 1, &CommandKind::Mine { units: vec![], target: None }).expect("Mine 应接受");
     for _ in 0..3 {
         tick_miners(&mut w, &r);
     }
-    apply_miner_order(&mut w, &r, 1, &CommandKind::Stop).expect("Stop 应接受");
+    apply_miner_order(&mut w, &r, 1, &CommandKind::Stop { units: vec![] }).expect("Stop 应接受");
     assert!(miner_state(&w, 1).override_active, "Stop 同 Move：接管退出自动");
     let h = hash_state(&w);
     tick_miners(&mut w, &r);
@@ -240,11 +240,11 @@ fn test_miner_explicit_move_command_override_auto_mine() {
 
     // 边界：无 MineOre 能力实体对采矿层透明（Ok 无副作用）；未知实体报 NoSuchEntity。
     let h = hash_state(&w);
-    apply_miner_order(&mut w, &r, 9, &CommandKind::Move { to: GridPos { x: 1, y: 1 } })
+    apply_miner_order(&mut w, &r, 9, &CommandKind::Move { units: vec![], to: GridPos { x: 1, y: 1 } })
         .expect("非矿车对采矿层透明，不得报错");
     assert_eq!(hash_state(&w), h, "透明指令不得改状态");
     assert_eq!(
-        apply_miner_order(&mut w, &r, 42, &CommandKind::Stop),
+        apply_miner_order(&mut w, &r, 42, &CommandKind::Stop { units: vec![] }),
         Err(CmdError::NoSuchEntity { id: 42 }),
         "未知实体必须报错"
     );
@@ -272,12 +272,12 @@ fn test_miner_resume_auto_mine_after_mine_command() {
         }),
         "起点 = 已采到部分矿"
     );
-    apply_miner_order(&mut w, &r, 1, &CommandKind::Move { to: GridPos { x: 6, y: 6 } })
+    apply_miner_order(&mut w, &r, 1, &CommandKind::Move { units: vec![], to: GridPos { x: 6, y: 6 } })
         .expect("移动应接受");
     let load = miner_state(&w, 1).load;
 
     // `Mine` 恢复自动：解除接管、自动循环重新运转（载量保留）。
-    apply_miner_order(&mut w, &r, 1, &CommandKind::Mine { target: None }).expect("Mine 应接受");
+    apply_miner_order(&mut w, &r, 1, &CommandKind::Mine { units: vec![], target: None }).expect("Mine 应接受");
     let st = miner_state(&w, 1);
     assert!(!st.override_active, "Mine → 解除接管（恢复自动）");
     assert_eq!(st.load, load, "载量跨接管保留");
@@ -289,6 +289,56 @@ fn test_miner_resume_auto_mine_after_mine_command() {
     // 恢复后闭环继续：满载返精炼卸货入账（经济结果）。
     assert!(run_until(&mut w, &r, 300, |w| w.players[&0].funds > 1_000), "恢复后必须完成卸货");
     assert_eq!(w.players[&0].funds, 1_000 + i64::from(CAPACITY), "整轮卸货入账");
+}
+
+// ===========================================================================
+// 决议 2：`Mine{target}` 语义定案（Task 13 协议变更）
+// ===========================================================================
+
+/// `Mine { target }` 语义定案：`target = Some(cell)` = **指定矿区**——即使已在
+/// 自动也重设目标（解除接管、目标/阶段复位到指定矿格）；`target = None` =
+/// 恢复/继续自动寻矿（已自动时**幂等不打断**）。穿 `apply_miner_order`
+///（干预边界唯一入口），断言状态转移 + 幂等哈希。
+#[test]
+fn test_miner_mine_with_target_resets_target_cell() {
+    let r = rules();
+    // 两处矿：近格 (1,0) 与远格 (3,0)——自动就近必选 (1,0)，指定矿区指向 (3,0)。
+    let mut w = world(
+        1_000,
+        vec![miner_ent(1, 0, 0, 0), refinery_ent(2, 0, 10, 0)],
+        ore_of(&[((1, 0), 10_000), ((3, 0), 10_000)]),
+    );
+    assert!(
+        run_until(&mut w, &r, 50, |w| miner_state(w, 1).phase == MinerPhase::Mining),
+        "自动寻矿应进入开采"
+    );
+    assert_eq!(miner_state(&w, 1).target_ore, Some((1, 0)), "自动就近取 (1,0)");
+
+    // 指定矿区：已在自动也**重设目标**到 (3,0)，按格距转行程阶段。
+    apply_miner_order(
+        &mut w,
+        &r,
+        1,
+        &CommandKind::Mine { units: vec![1], target: Some(GridPos { x: 3, y: 0 }) },
+    )
+    .expect("Mine 应接受");
+    let st = miner_state(&w, 1);
+    assert!(!st.override_active, "指定矿区不留在接管态（自动继续）");
+    assert_eq!(st.target_ore, Some((3, 0)), "target = Some(cell) 必须重设目标矿格");
+    assert_eq!(st.phase, MinerPhase::TravelingToOre { ticks_left: 3 }, "按格距转行程阶段");
+    assert!(
+        run_until(&mut w, &r, 50, |w| {
+            let st = miner_state(w, 1);
+            st.phase == MinerPhase::Mining && st.target_ore == Some((3, 0))
+        }),
+        "必须按指定矿格开采（不回就近格）"
+    );
+
+    // 已自动时 `Mine{target: None}` 幂等不打断（状态零触碰，哈希不动）。
+    let h = hash_state(&w);
+    apply_miner_order(&mut w, &r, 1, &CommandKind::Mine { units: vec![], target: None })
+        .expect("Mine 应接受");
+    assert_eq!(hash_state(&w), h, "已自动时 Mine{{None}} 幂等无操作");
 }
 
 // ===========================================================================

@@ -1,7 +1,8 @@
 //! 核心消息与世界量类型。
 //!
 //! 名字与字段为协议契约（后续任务全部依赖），勿改。
-//! 所有 `i64` / `u64` / `Option<u64>` 字段走 [`crate::serde_int::strict_int`] 严格整数通道。
+//! 所有 `i64` / `u64` / `Option<u64>` / `Vec<u64>` 字段走 [`crate::serde_int::strict_int`]
+//! 严格整数通道（`Vec` 元素逐个过通道，见 `strict_int::vec_u64`）。
 
 use serde::{Deserialize, Serialize};
 
@@ -36,24 +37,53 @@ pub enum Role {
 }
 
 /// 指令种类。
+///
+/// # 实体寻址定案（Task 13 协议变更）
+///
+/// 单位类指令携带**选择集** [`CommandKind::Move::units`]（`Vec<EntityId>`），
+/// 席位级指令（`Build`/`Train`/`Place`/`SetRally`/`Resign`）不变；
+/// 部署链为单实体指令（`Deploy`/`CancelDeploy` 携带 `unit`）。
+/// `units` 元素走 [`crate::serde_int::strict_int::vec_u64`] 严格整数通道
+/// （±2^53、拒浮点），**缺键 = 空选择集 = 无操作**（`#[serde(default)]`，
+/// 跨语言对手写 JSON 友好）。引擎应用阶段只对**归属 `player` 席位**的实体生效
+/// （越权/不存在的 id 静默跳过，绝不冒充他人单位）。
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 pub enum CommandKind {
-    Move { to: GridPos },
+    Move {
+        #[serde(default, with = "crate::serde_int::strict_int::vec_u64")]
+        units: Vec<EntityId>,
+        to: GridPos,
+    },
     Attack {
+        #[serde(default, with = "crate::serde_int::strict_int::vec_u64")]
+        units: Vec<EntityId>,
         #[serde(with = "crate::serde_int::strict_int")]
         target: EntityId,
     },
-    Stop,
-    Deploy,
-    CancelDeploy,
+    Stop {
+        #[serde(default, with = "crate::serde_int::strict_int::vec_u64")]
+        units: Vec<EntityId>,
+    },
+    Deploy {
+        #[serde(with = "crate::serde_int::strict_int")]
+        unit: EntityId,
+    },
+    CancelDeploy {
+        #[serde(with = "crate::serde_int::strict_int")]
+        unit: EntityId,
+    },
     Build { item: ItemId },
     Place { item: ItemId, at: GridPos },
     Train { item: ItemId },
     SetRally { at: GridPos },
     Mine {
-        // 缺键与显式 null 均为 None（跨语言对手写 JSON 友好，与 serde 标准 Option 语义一致）
-        #[serde(default, with = "crate::serde_int::strict_int::opt_u64")]
-        target: Option<EntityId>,
+        #[serde(default, with = "crate::serde_int::strict_int::vec_u64")]
+        units: Vec<EntityId>,
+        // `target`：`Some(cell)` = 指定矿区（即使已在自动也重设目标）；
+        // `None` = 恢复/继续自动寻矿（已自动时幂等不打断）。
+        // 缺键与显式 null 均为 None（跨语言对手写 JSON 友好，与 serde 标准 Option 语义一致）。
+        #[serde(default)]
+        target: Option<GridPos>,
     },
     Resign,
 }

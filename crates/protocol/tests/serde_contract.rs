@@ -54,10 +54,24 @@ fn test_json_reject_float_values() {
         "PlayerCommand.seq=1.0 必须被拒绝"
     );
 
-    let cmd_move = r#"{"player":0,"seq":1,"tick":1,"kind":{"Move":{"to":{"x":1.5,"y":2}}}}"#;
+    let cmd_move = r#"{"player":0,"seq":1,"tick":1,"kind":{"Move":{"units":[7],"to":{"x":1.5,"y":2}}}}"#;
     assert!(
         serde_json::from_str::<PlayerCommand>(cmd_move).is_err(),
         "CommandKind::Move.to.x=1.5 必须被拒绝"
+    );
+
+    // 选择集 `units` 元素同样走严格整数通道：浮点元素一律拒绝。
+    let cmd_units_float =
+        r#"{"player":0,"seq":1,"tick":1,"kind":{"Move":{"units":[1.5],"to":{"x":1,"y":2}}}}"#;
+    assert!(
+        serde_json::from_str::<PlayerCommand>(cmd_units_float).is_err(),
+        "CommandKind::Move.units 元素=1.5 必须被拒绝"
+    );
+
+    let cmd_deploy_float = r#"{"player":0,"seq":1,"tick":1,"kind":{"Deploy":{"unit":1.0}}}"#;
+    assert!(
+        serde_json::from_str::<PlayerCommand>(cmd_deploy_float).is_err(),
+        "CommandKind::Deploy.unit=1.0 必须被拒绝"
     );
 
     let cmd_train = r#"{"player":0,"seq":1,"tick":1,"kind":{"Train":{"item":1.0}}}"#;
@@ -97,15 +111,29 @@ fn test_message_roundtrip_all_core_types() {
     roundtrip(&Role::Player);
     roundtrip(&Role::Spectator);
 
-    // CommandKind 全部 11 个变体
+    // CommandKind 全部变体（含实体寻址选择集 units / Deploy.unit / Mine.target 格）
     let kinds = [
         CommandKind::Move {
+            units: vec![3, 7],
             to: GridPos { x: -2, y: 3 },
         },
-        CommandKind::Attack { target: 7 },
-        CommandKind::Stop,
-        CommandKind::Deploy,
-        CommandKind::CancelDeploy,
+        CommandKind::Move {
+            units: vec![],
+            to: GridPos { x: -2, y: 3 },
+        },
+        CommandKind::Attack {
+            units: vec![5],
+            target: 7,
+        },
+        CommandKind::Stop {
+            units: vec![9],
+        },
+        CommandKind::Deploy {
+            unit: 4,
+        },
+        CommandKind::CancelDeploy {
+            unit: 4,
+        },
         CommandKind::Build { item: 2 },
         CommandKind::Place {
             item: 3,
@@ -115,23 +143,46 @@ fn test_message_roundtrip_all_core_types() {
         CommandKind::SetRally {
             at: GridPos { x: 0, y: 0 },
         },
-        CommandKind::Mine { target: Some(9) },
-        CommandKind::Mine { target: None },
+        CommandKind::Mine {
+            units: vec![11],
+            target: Some(GridPos { x: 6, y: -1 }),
+        },
+        CommandKind::Mine {
+            units: vec![],
+            target: None,
+        },
         CommandKind::Resign,
     ];
     for kind in &kinds {
         roundtrip(kind);
     }
 
-    // 契约钉死：Mine 空目标——缺键与显式 null 都是 None，且可 round-trip
+    // 契约钉死：Mine 空目标——缺键与显式 null 都是 None，且可 round-trip。
+    // `units` 缺键 = 空选择集（跨语言对手写 JSON 友好）。
     let mine_missing: CommandKind =
-        serde_json::from_str(r#"{"Mine":{}}"#).expect("Mine 缺 target 键应解析为 None");
-    assert_eq!(mine_missing, CommandKind::Mine { target: None });
+        serde_json::from_str(r#"{"Mine":{}}"#).expect("Mine 缺 target/units 键应解析为 None + 空选择集");
+    assert_eq!(mine_missing, CommandKind::Mine { units: vec![], target: None });
     roundtrip(&mine_missing);
-    let mine_null: CommandKind = serde_json::from_str(r#"{"Mine":{"target":null}}"#)
+    let mine_null: CommandKind = serde_json::from_str(r#"{"Mine":{"units":[2],"target":null}}"#)
         .expect("Mine 显式 null 应解析为 None");
-    assert_eq!(mine_null, CommandKind::Mine { target: None });
+    assert_eq!(mine_null, CommandKind::Mine { units: vec![2], target: None });
     roundtrip(&mine_null);
+
+    // 契约钉死：单位类指令 `units` 缺键 = 空选择集（空选择集 = 无操作）。
+    let stop_missing: CommandKind =
+        serde_json::from_str(r#"{"Stop":{}}"#).expect("Stop 缺 units 键应解析为空选择集");
+    assert_eq!(stop_missing, CommandKind::Stop { units: vec![] });
+    roundtrip(&stop_missing);
+    let move_missing: CommandKind = serde_json::from_str(r#"{"Move":{"to":{"x":1,"y":2}}}"#)
+        .expect("Move 缺 units 键应解析为空选择集");
+    assert_eq!(move_missing, CommandKind::Move { units: vec![], to: GridPos { x: 1, y: 2 } });
+    roundtrip(&move_missing);
+
+    // 选择集元素同样受 ±2^53 世界量边界（序列化报错）。
+    let big = CommandKind::Stop { units: vec![MAX_SAFE as u64 + 1] };
+    assert!(serde_json::to_string(&big).is_err(), "units 元素 2^53+1 序列化必须报错");
+    let big_deploy = CommandKind::Deploy { unit: MAX_SAFE as u64 + 1 };
+    assert!(serde_json::to_string(&big_deploy).is_err(), "Deploy.unit 2^53+1 序列化必须报错");
 
     let cmd = PlayerCommand {
         player: 1,
@@ -229,7 +280,7 @@ fn test_protocol_ints_within_53_bits() {
         player: 0,
         seq,
         tick: 0,
-        kind: CommandKind::Stop,
+        kind: CommandKind::Stop { units: vec![] },
     };
     assert!(
         serde_json::to_string(&cmd(MAX_SAFE as u64 + 1)).is_err(),

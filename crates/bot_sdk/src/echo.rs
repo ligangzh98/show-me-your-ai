@@ -18,13 +18,13 @@ impl EchoBot {
     }
 
     /// 对一帧观察给出 echo 指令：`player` = 席位、`tick` 跟随观察（对齐提示
-    /// 字段，引擎判定不读它）、`kind` = 无害 `Stop`。
+    /// 字段，引擎判定不读它）、`kind` = 无害 `Stop`（空选择集 = 无世界效果）。
     pub fn reply(&mut self, obs: &Observation) -> PlayerCommand {
         let cmd = PlayerCommand {
             player: self.player,
             seq: self.next_seq,
             tick: obs.tick,
-            kind: CommandKind::Stop,
+            kind: CommandKind::Stop { units: Vec::new() },
         };
         self.next_seq += 1;
         cmd

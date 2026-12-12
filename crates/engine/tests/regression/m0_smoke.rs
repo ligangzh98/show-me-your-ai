@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use engine::{
     replay, CommandKind, CommandLog, DropReason, Engine, EngineConfig, GridPos, LogError, LogMeta,
-    MapState, NoOpRecord, PlayerCommand, Ruleset, Session, SubmitError, TickRecord,
+    MapData, NoOpRecord, PlayerCommand, Ruleset, Session, SubmitError, TickRecord,
 };
 
 const SEED: u64 = 0xDEAD_BEEF_CAFE_F00D;
@@ -30,8 +30,15 @@ fn meta() -> LogMeta {
     }
 }
 
-fn map() -> MapState {
-    MapState { cells: vec![0; 16], ore_amounts: std::collections::BTreeMap::new() }
+fn map() -> MapData {
+    MapData {
+        w: 4,
+        h: 4,
+        walk: vec![1; 16],
+        build: vec![1; 16],
+        ore: vec![0; 16],
+        initial: Vec::new(),
+    }
 }
 
 fn log_path(name: &str) -> PathBuf {
@@ -213,13 +220,13 @@ fn test_log_tick_line_roundtrip_commands() {
             player: 0,
             seq: 1,
             tick: 0,
-            kind: CommandKind::Move { to: GridPos { x: 3, y: -4 } },
+            kind: CommandKind::Move { units: vec![3, 4], to: GridPos { x: 3, y: -4 } },
         },
         PlayerCommand {
             player: 1,
             seq: 1,
             tick: 0,
-            kind: CommandKind::Mine { target: Some(42) },
+            kind: CommandKind::Mine { units: vec![5], target: Some(GridPos { x: 42, y: 7 }) },
         },
     ];
     let cmds_tick1 = vec![
@@ -227,7 +234,7 @@ fn test_log_tick_line_roundtrip_commands() {
             player: 0,
             seq: 2,
             tick: 1,
-            kind: CommandKind::Mine { target: None },
+            kind: CommandKind::Mine { units: vec![], target: None },
         },
         PlayerCommand { player: 1, seq: 2, tick: 1, kind: CommandKind::Resign },
     ];
@@ -293,7 +300,10 @@ fn test_replay_commands_log_reproduce_run() {
                         player,
                         seq,
                         tick: i,
-                        kind: CommandKind::Move { to: GridPos { x: i as i32, y: player as i32 } },
+                        kind: CommandKind::Move {
+                            units: vec![],
+                            to: GridPos { x: i as i32, y: player as i32 },
+                        },
                     },
                 )
                 .unwrap();
@@ -330,7 +340,12 @@ fn test_no_ops_recorded_and_replay_stable() {
     }
     let mut log = CommandLog::create(&path, &meta()).unwrap();
     let mut run_hashes = Vec::new();
-    let cmd = |player, seq, tick| PlayerCommand { player, seq, tick, kind: CommandKind::Stop };
+    let cmd = |player, seq, tick| PlayerCommand {
+        player,
+        seq,
+        tick,
+        kind: CommandKind::Stop { units: vec![] },
+    };
 
     // tick 0：(0,1) 生效；(0,2) 超限规范序丢弃（cap=1 → OverCap）；
     // (0,1) 重发 → DuplicateSeq 空操作。三条都进 TickRecord。
@@ -389,7 +404,7 @@ fn test_log_line_roundtrip_tickrecord() {
     let rec0 = TickRecord {
         tick: 0,
         applied: vec![
-            PlayerCommand { player: 0, seq: 1, tick: 0, kind: CommandKind::Stop },
+            PlayerCommand { player: 0, seq: 1, tick: 0, kind: CommandKind::Stop { units: vec![] } },
             PlayerCommand { player: 1, seq: 1, tick: 0, kind: CommandKind::Resign },
         ],
         no_ops: vec![

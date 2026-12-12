@@ -207,6 +207,102 @@ fn test_ruleset_hash_includes_scale_constants() {
     assert_ne!(r.hash(), h0, "条目数值必须计入 ruleset_hash");
 }
 
+/// 开局资金数据驱动 + 计入 `ruleset_hash`（影响胜负的数值，决议 5/设计
+/// 「数据表规定的起始单位/资金」）：真表 10000、缺省同默认、负值拒载、扰动必变哈希。
+#[test]
+fn test_starting_funds_ruleset_data_and_hash() {
+    let r = rules();
+    assert_eq!(r.starting_funds, 10_000, "first.toml 开局资金钉死 10000");
+    assert_eq!(
+        r.starting_funds,
+        engine::DEFAULT_STARTING_FUNDS,
+        "数据表值与缺省口径一致"
+    );
+
+    // 缺省 = 默认；显式覆盖生效。
+    let def = Ruleset::from_toml("").expect("空表应可加载");
+    assert_eq!(def.starting_funds, engine::DEFAULT_STARTING_FUNDS, "缺键取默认开局资金");
+    let custom = Ruleset::from_toml("starting_funds = 500\n").expect("覆盖值应可加载");
+    assert_eq!(custom.starting_funds, 500, "数据表覆盖生效");
+
+    // 负值拒载（起点倒欠 = 非法数据）。
+    assert!(
+        Ruleset::from_toml("starting_funds = -1\n").is_err(),
+        "starting_funds 为负必须拒载"
+    );
+
+    // 扰动必变哈希（影响胜负的数值入 ruleset_hash）。
+    let h0 = r.hash();
+    let mut r2 = r.clone();
+    r2.starting_funds += 1;
+    assert_ne!(r2.hash(), h0, "starting_funds 必须计入 ruleset_hash");
+}
+
+/// [`MapData::hash`] 覆盖全部静态定义：`w`/`h`/`walk`/`build`/`ore`/`initial`
+/// 逐项扰动必变哈希、同地图必同哈希（日志头/握手 `map_hash` 真哈希口径）。
+#[test]
+fn test_map_hash_covers_all_static_data() {
+    let map = MapData::from_toml(DUEL_64_TOML).expect("duel_64 应可加载");
+    let h0 = map.hash();
+    assert_eq!(h0, map.hash(), "同地图必须同哈希");
+
+    let mut m = map.clone();
+    m.w += 1;
+    assert_ne!(m.hash(), h0, "w 必须入 map_hash");
+
+    let mut m = map.clone();
+    m.walk[100] ^= 1;
+    assert_ne!(m.hash(), h0, "walk 层必须入 map_hash");
+
+    let mut m = map.clone();
+    m.build[100] ^= 1;
+    assert_ne!(m.hash(), h0, "build 层必须入 map_hash");
+
+    let mut m = map.clone();
+    m.ore[100] += 1;
+    assert_ne!(m.hash(), h0, "ore 层必须入 map_hash");
+
+    let mut m = map.clone();
+    m.initial.push(InitialEntity {
+        owner: 0,
+        item: MCV,
+        at: GridPos { x: 30, y: 30 },
+    });
+    assert_ne!(m.hash(), h0, "initial 必须入 map_hash");
+}
+
+/// 地图初始实体 materialize 一律走 `initial_deploy_state`/`initial_miner_state`
+/// （必办项③红线的建立端）：`deploy: Some(_)` ⟺ 建造手段类、`miner: Some(_)` ⟺
+/// `mine_ore` 能力——duel_64 两席位各 1 MCV：`McvMobile` + 无矿车态、满血、
+/// id 按文件序 0..n。
+#[test]
+fn test_map_initial_entities_carry_capability_invariants() {
+    let map = MapData::from_toml(DUEL_64_TOML).expect("duel_64 应可加载");
+    let r = rules();
+    let entities = map.initial_entities(&r);
+    assert_eq!(entities.len(), 2, "两席位各 1 MCV");
+    for (i, e) in entities.iter().enumerate() {
+        let def = &r.items[&e.kind];
+        assert_eq!(e.id, i as u64, "id 按 initial 文件内序分配");
+        assert_eq!(e.kind, MCV);
+        assert_eq!(e.hp, def.hp, "满血开局");
+        assert_eq!(
+            e.deploy.is_some(),
+            def.build_method().is_some(),
+            "deploy: Some ⟺ 建造手段类（initial_deploy_state 建立）"
+        );
+        assert_eq!(
+            e.miner.is_some(),
+            def.mine_ore.is_some(),
+            "miner: Some ⟺ mine_ore 能力（initial_miner_state 建立）"
+        );
+    }
+    assert_eq!(entities[0].deploy, Some(engine::DeployState::McvMobile), "MCV = 可机动");
+    assert_eq!((entities[0].owner, entities[1].owner), (0, 1));
+    assert_eq!(entities[0].pos_x, Fixed(12 * COORD_SCALE), "锚点 = 占地左上角格 × COORD_SCALE");
+    assert_eq!(entities[0].pos_y, Fixed(29 * COORD_SCALE));
+}
+
 // ===========================================================================
 // 数据表加载：data/factions/first.toml、data/maps/duel_64.toml
 // ===========================================================================

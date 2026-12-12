@@ -10,9 +10,11 @@
 //! - **干预边界（方案 A，设计写死）**：[`apply_miner_order`] 是唯一入口。显式
 //!   `Move`/`Stop` 作用于矿车 → **暂时接管**（`miner_override = true`）、清除自动
 //!   工作状态（[`MinerPhase::Idle`] + 无目标矿格），载量保留（物理存在）；
-//!   `Mine` → 解除接管**恢复自动**（重新就近寻矿）。**引擎不得拒绝合法移动指令**
+//!   `Mine` → 解除接管**恢复自动**（重新就近寻矿）；`Mine { target }` 语义定案
+//!   （决议 2）：`Some(cell)` = 指定矿区（**即使已在自动也重设目标**，直投该矿格）、
+//!   `None` = 恢复/继续自动寻矿（已自动时幂等不打断）。**引擎不得拒绝合法移动指令**
 //!   （`Move`/`Stop` 恒 `Ok`）；无 `MineOre` 能力的实体对本层**透明**（无副作用
-//!   `Ok`）。`Mine { target }` 的「指定矿区」语义保留给后续任务，当前忽略 `target`。
+//!   `Ok`）。
 //! - **阶段计时占位（Task 14 接管真实移动）**：往返用 [`MinerPhase`] 的
 //!   `ticks_left`（占位速度 1 tick/格直线格距）表达，**位置不位移**；测度断言
 //!   状态转移与经济结果，不断言位移路径。
@@ -47,9 +49,13 @@ pub fn initial_miner_state(def: &ItemDef) -> Option<MinerState> {
 ///
 /// - `Move`/`Stop` → **暂时接管**：`miner_override = true`、清除自动工作状态
 ///   （[`MinerPhase::Idle`] + 无目标）；载量保留。`Stop` 同 `Move`。
-/// - `Mine` → **恢复自动**：解除接管并复位自动循环（仅在被接管时生效；对已在
-///   自动的矿车幂等无操作，不打断当前循环）。`Mine { target }` 的「指定矿区」
-///   语义保留给后续任务，当前忽略 `target`。
+/// - `Mine`（**语义定案，Task 13 决议 2**）：
+///   - `target = Some(cell)` → **指定矿区**：解除接管、目标/阶段重设到该矿格
+///     （[`MinerPhase::TravelingToOre`]，行程 = 曼哈顿格距）——**即使已在自动也
+///     重设目标**（打断当前循环改投指定矿格）；
+///   - `target = None` → **恢复/继续自动寻矿**：被接管者解除接管、复位自动循环
+///     （[`MinerPhase::Idle`] 逐 tick 重评就近寻矿）；**已自动时幂等无操作**，
+///     不打断当前循环。
 /// - 其它指令与 `MineOre` 自动状态无关：无副作用 `Ok`。
 /// - 无 `MineOre` 能力的实体对本层**透明**：无副作用 `Ok`（派发由更高层路由）。
 /// - **引擎不得拒绝合法移动指令**（方案 A 写死）：`Move`/`Stop` 恒 `Ok`。
@@ -65,23 +71,34 @@ pub fn apply_miner_order(
     if !is_miner {
         return Ok(());
     }
+    let (px, py) = (grid_of(e.pos_x.0), grid_of(e.pos_y.0));
     let mut st = e.miner.expect("is_miner 已证 Some");
     match cmd {
-        CommandKind::Move { .. } | CommandKind::Stop => {
+        CommandKind::Move { .. } | CommandKind::Stop { .. } => {
             // 方案 A：显式指令「暂时接管」→ 退出自动采矿（自动状态清除，载量保留）。
             st.override_active = true;
             st.phase = MinerPhase::Idle;
             st.target_ore = None;
         }
-        CommandKind::Mine { .. } => {
-            if !st.override_active {
-                return Ok(()); // 已在自动：幂等无操作，不打断当前循环
+        CommandKind::Mine { target, .. } => match target {
+            // 指定矿区（决议 2）：即使已在自动也重设目标——解除接管、直投指定矿格。
+            Some(cell) => {
+                st.override_active = false;
+                st.target_ore = Some((cell.x, cell.y));
+                st.phase = MinerPhase::TravelingToOre {
+                    ticks_left: grid_dist(px, py, cell.x, cell.y),
+                };
             }
-            // 恢复自动：解除接管，回到自动循环（Idle 逐 tick 重评 → 就近寻矿）。
-            st.override_active = false;
-            st.phase = MinerPhase::Idle;
-            st.target_ore = None;
-        }
+            // 恢复/继续自动寻矿：被接管者解除接管复位；已自动者幂等不打断。
+            None => {
+                if !st.override_active {
+                    return Ok(());
+                }
+                st.override_active = false;
+                st.phase = MinerPhase::Idle;
+                st.target_ore = None;
+            }
+        },
         _ => return Ok(()),
     }
     world.entities.get_mut(&id).expect("实体已存在").miner = Some(st);

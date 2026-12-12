@@ -34,15 +34,18 @@ pub use economy::production::{
 pub use engine::{Engine, EngineConfig, InitError, TickRecord};
 pub use hash::hash_state;
 pub use host::{
-    m0_map, m0_meta, m0_rules, m0_ruleset_hash, run_headless, HeadlessBot, HostError, RunSummary,
-    ENGINE_VERSION, M0_MAP_HASH,
+    game_meta, load_data, m0_map, m0_meta, m0_rules, m0_ruleset_hash, run_headless, HeadlessBot,
+    HostError, RunSummary, ENGINE_VERSION, M0_MAP_HASH,
 };
 pub use intake::{DropReason, NoOpRecord, SubmitError};
 pub use log::{replay, CommandLog, LogError, LogMeta};
 pub use map::{can_place, validate_map, InitialEntity, MapData, MapError, PlaceError};
 pub use protocol::*;
 pub use rng::RngState;
-pub use ruleset::{BuildMethod, Footprint, ItemCategory, ItemDef, MineOreDef, Ruleset, RulesetError, WeaponDef};
+pub use ruleset::{
+    BuildMethod, Footprint, ItemCategory, ItemDef, MineOreDef, Ruleset, RulesetError, WeaponDef,
+    DEFAULT_STARTING_FUNDS, DEFAULT_TICK_HZ,
+};
 pub use session::{ObsQueue, Session, BOT_PLAYER_GRACE_MS, HUMAN_PLAYER_GRACE_MS, OBS_QUEUE_CAP};
 pub use state::{
     DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, QueueEntry,

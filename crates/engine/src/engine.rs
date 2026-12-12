@@ -28,15 +28,16 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use protocol::{PlayerCommand, PlayerId};
+use protocol::{CommandKind, EntityId, PlayerCommand, PlayerId};
 
 use crate::economy::power::{settle_power, PowerState};
 use crate::hash::hash_state;
 use crate::intake::{self, NoOpRecord, PendingMap};
+use crate::map::{validate_map, MapData, MapError};
 use crate::rng::RngState;
 use crate::ruleset::Ruleset;
 use crate::session::Session;
-use crate::state::{MapState, WorldState};
+use crate::state::{PlayerState, WorldState};
 
 /// 引擎配置。默认值为协议常量：20 Hz、256 条/tick/席位、软超时 24000 tick。
 /// **宽限不入引擎配置**——按席位角色取值（决议：human [`crate::session::HUMAN_PLAYER_GRACE_MS`] = 10ms、
@@ -54,22 +55,32 @@ impl Default for EngineConfig {
     }
 }
 
-/// 引擎构造失败。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 引擎构造失败（**拒绝开局**，不是警告）。
+#[derive(Debug, Clone, PartialEq)]
 pub enum InitError {
     /// 配置非法（如 `tick_hz == 0`：逻辑步长未定义）。
     InvalidConfig(&'static str),
+    /// 地图校验失败（[`validate_map`]；地图/规则表不自洽一律拒开局）。
+    Map(MapError),
 }
 
 impl fmt::Display for InitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InitError::InvalidConfig(what) => write!(f, "引擎配置非法: {what}"),
+            InitError::Map(e) => write!(f, "地图校验失败（拒绝开局）: {e}"),
         }
     }
 }
 
-impl std::error::Error for InitError {}
+impl std::error::Error for InitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            InitError::Map(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// 一个 tick 的指令应用记录（挂**生效 tick**，不记到达墙钟）。
 /// Task 5 指令日志按 tick 逐条落盘整条记录：[`Self::applied`]（生效指令）+
@@ -86,6 +97,10 @@ pub struct TickRecord {
 /// 权威引擎：唯一写世界的确定性模拟。
 pub struct Engine {
     world: WorldState,
+    /// 静态地图定义（[`MapState`] 的地形真源；放置/部署地形校验
+    /// （[`crate::map::can_place`]）在指令应用阶段消费）。**非权威状态**
+    ///（静态定义不随对局变化、不入状态哈希）。
+    map_data: MapData,
     cfg: EngineConfig,
     /// 规则集（Task 8 起被电力/生产/战斗消费；权威数值经 ruleset_hash 对外承诺）。
     rules: Ruleset,
@@ -111,43 +126,62 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// 构造引擎：空玩家/空实体世界、RNG 播 `seed`、tick 从 0 开始、逻辑时钟 0。
+    /// 构造引擎（**开局路径**）：`validate_map` 校验地图/规则表自洽（失败
+    /// [`InitError::Map`] **拒绝开局**）→ 由 `map` 建世界初值——矿脉储量
+    /// （[`MapData::initial_state`]）、**地图初始实体**（[`MapData::initial_entities`]：
+    /// `deploy`/`miner` 初值走 [`crate::deploy::initial_deploy_state`] /
+    /// [`crate::economy::mining::initial_miner_state`] 建不变量）与**席位**
+    /// （每初始实体 `owner` 建 [`PlayerState`]，资金 = [`Ruleset::starting_funds`]）
+    /// ——RNG 播 `seed`、tick 从 0 开始、逻辑时钟 0。
+    ///
+    /// 回放（[`crate::log::replay`]）同样从本路径起跑：同 `seed` + 同 `map` +
+    /// 同 `rules` 必得同一初值世界（确定性 = 种子 + 数据表共同决定）。
     pub fn new(
         cfg: EngineConfig,
         seed: u64,
-        map: MapState,
+        map: MapData,
         rules: Ruleset,
     ) -> Result<Engine, InitError> {
-        Self::new_with_world(
-            cfg,
-            WorldState {
-                tick: 0,
-                rng: RngState(seed),
-                players: BTreeMap::new(),
-                queues: BTreeMap::new(),
-                entities: BTreeMap::new(),
-                map,
-                pending_placement: Vec::new(),
-                next_entity_id: 0,
-            },
-            rules,
-        )
+        validate_map(&map, &rules).map_err(InitError::Map)?;
+        let mut world = WorldState {
+            tick: 0,
+            rng: RngState(seed),
+            players: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            entities: BTreeMap::new(),
+            map: map.initial_state(),
+            pending_placement: Vec::new(),
+            next_entity_id: 0,
+        };
+        for e in map.initial_entities(&rules) {
+            // 席位建立（设计「每方开局拥有基地车（及数据表规定的起始单位/资金）」）。
+            world.players.entry(e.owner).or_insert(PlayerState { funds: rules.starting_funds });
+            world.entities.insert(e.id, e);
+        }
+        // id 分配水位：初始实体 id = `initial` 文件内序号，水位取最大 id + 1。
+        world.next_entity_id =
+            world.entities.keys().next_back().map(|&id| id.saturating_add(1)).unwrap_or(0);
+        Self::new_with_world(cfg, world, map, rules)
     }
 
-    /// 预置世界构造：与 [`Engine::new`] 同校验（`tick_hz` > 0）、同字段构造，
-    /// 仅世界初值由调用方预置——宿主地图初始实体（[`crate::map::MapData::initial`]）、
-    /// 回放起点、测试夹具的缝合入口。世界内 `tick`/`rng`/`next_entity_id` 等权威
-    /// 初值的自洽由调用方负责（确定性 = 种子 + 预置状态共同决定）。
+    /// 预置世界构造：与 [`Engine::new`] 同校验（`tick_hz` > 0、`validate_map` 失败
+    /// [`InitError::Map`] 拒绝开局）、同字段构造，仅世界初值由调用方预置——
+    /// 回放起点、测试夹具的缝合入口（`map` 仍必填：放置/部署地形校验的真源）。
+    /// 世界内 `tick`/`rng`/`next_entity_id` 等权威初值的自洽由调用方负责
+    ///（确定性 = 种子 + 预置状态共同决定）。
     pub fn new_with_world(
         cfg: EngineConfig,
         world: WorldState,
+        map: MapData,
         rules: Ruleset,
     ) -> Result<Engine, InitError> {
         if cfg.tick_hz == 0 {
             return Err(InitError::InvalidConfig("tick_hz 必须 > 0"));
         }
+        validate_map(&map, &rules).map_err(InitError::Map)?;
         Ok(Engine {
             world,
+            map_data: map,
             cfg,
             rules,
             pending: BTreeMap::new(),
@@ -229,7 +263,7 @@ impl Engine {
         submit_no_ops.sort_by_key(|n| (n.player, n.seq));
         no_ops.append(&mut submit_no_ops);
         for cmd in &applied {
-            apply_command(&mut self.world, cmd);
+            apply_command(&mut self.world, &self.map_data, &self.rules, cmd);
         }
         self.applied_log.push(TickRecord { tick, applied, no_ops });
 
@@ -299,13 +333,82 @@ impl Engine {
     }
 }
 
-/// 指令应用语义（Task 9-15 填充：部署/移动/采矿/生产/攻击……）。
-/// 本任务只保证调用顺序 = `player_id` → `seq` 升序（与到达序无关）。
-fn apply_command(_world: &mut WorldState, _cmd: &PlayerCommand) {
-    // TODO(Task 9 起)：部署/取消部署语义已建于 `crate::deploy`（状态机 + 转移表）；
-    // 派发接线待 `MapData` 入引擎后随缝合任务补齐（部署地形校验需要它）。
-    // TODO(Task 10 起)：矿车干预边界已建于 `crate::economy::mining::apply_miner_order`
-    // （Move/Stop 接管、Mine 恢复）；派发接线待指令的实体寻址方案定案后随缝合任务补齐
-    // （`PlayerCommand` 无实体选择字段，与部署派发同一遗留口）。
-    // TODO(Task 14-15)：移动/生产/攻击按 CommandKind 分派；应用只发生在 tick 边界。
+/// 指令应用语义（① 派发单点）：按 [`CommandKind`] 路由到各状态机——
+/// 部署链 [`crate::deploy::apply_deploy`] / [`crate::deploy::apply_cancel_deploy`]、
+/// 矿车干预边界 [`crate::economy::mining::apply_miner_order`]（必办项② 接线）、
+/// 生产 [`crate::economy::production::apply_enqueue`] / [`crate::economy::production::apply_place`]。
+/// 应用只发生在 tick 边界（`step()` ①，`player_id` → `seq` 规范序）。
+///
+/// **归属过滤（实体寻址红线）**：实体类指令只对 `cmd.player` **自己**的实体生效
+/// （越权/不存在的 `EntityId` 静默跳过——绝不冒充他人单位，也不为垃圾 id 报错
+/// 中断整批）。语义校验失败（资金不足/地形非法/转移表源态不符）整体拒绝、
+/// 世界不动（[`crate::deploy::CmdError`] 口径）；指令仍按规范序记录在
+/// [`TickRecord::applied`]（生效 = 已走应用路径，不承诺有世界效果）。
+///
+/// 单位类指令（`Move`/`Attack`/`Stop`/`Mine`）对选择集内每个自有实体：先过
+/// 干预边界（矿车自动采矿的接管/恢复，非矿车透明），再记
+/// [`crate::state::Entity::order`] 当前指令（权威字段、入状态哈希；移动/交战
+/// 消费随 Task 14/15 接线）。`SetRally`/`Resign` 本任务无世界效果（出兵点随
+/// 移动/寻路接线、离场败因随 Task 17 终局裁决接线）。
+fn apply_command(
+    world: &mut WorldState,
+    map: &MapData,
+    rules: &Ruleset,
+    cmd: &PlayerCommand,
+) {
+    let player = cmd.player;
+    let owns = |world: &WorldState, id: EntityId| {
+        world.entities.get(&id).map_or(false, |e| e.owner == player)
+    };
+    match &cmd.kind {
+        k @ (CommandKind::Move { .. }
+        | CommandKind::Attack { .. }
+        | CommandKind::Stop { .. }
+        | CommandKind::Mine { .. }) => {
+            let units: Vec<EntityId> = match k {
+                CommandKind::Move { units, .. }
+                | CommandKind::Attack { units, .. }
+                | CommandKind::Stop { units }
+                | CommandKind::Mine { units, .. } => units.clone(),
+                _ => unreachable!("本臂只匹配单位类指令"),
+            };
+            for id in units {
+                if !owns(world, id) {
+                    continue; // 归属过滤：越权/不存在 → 静默跳过
+                }
+                // 干预边界（方案 A）：Move/Stop 接管、Mine 恢复/指定矿区。
+                let _ = crate::economy::mining::apply_miner_order(world, rules, id, k);
+                // 当前指令（权威字段入哈希；Task 14/15 的移动/交战驱动读它）。
+                if let Some(e) = world.entities.get_mut(&id) {
+                    e.order = Some(k.clone());
+                }
+            }
+        }
+        CommandKind::Deploy { unit } => {
+            if owns(world, *unit) {
+                let _ = crate::deploy::apply_deploy(map, world, rules, *unit);
+            }
+        }
+        CommandKind::CancelDeploy { unit } => {
+            if owns(world, *unit) {
+                let _ = crate::deploy::apply_cancel_deploy(world, rules, *unit);
+            }
+        }
+        CommandKind::Build { item } | CommandKind::Train { item } => {
+            let _ = crate::economy::production::apply_enqueue(world, rules, player, *item);
+        }
+        CommandKind::Place { item, at } => {
+            let _ = crate::economy::production::apply_place(
+                world,
+                map,
+                rules,
+                player,
+                *item,
+                at.clone(),
+            );
+        }
+        // SetRally：出兵点/集结点随 Task 14 移动/寻路接线（v1 占位出兵点不受指令影响）。
+        // Resign：离场败因集合由 Task 17 终局裁决在 `submit`/断开事件处维护。
+        CommandKind::SetRally { .. } | CommandKind::Resign => {}
+    }
 }

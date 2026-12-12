@@ -44,9 +44,11 @@ fn test_m0_headless_engine_echo() {
 
     // 三件套 ①：同 seed 两跑逐 tick 哈希一致（两跑日志分别落盘）。
     let path_a = log_path("m0_echo_a");
-    let sum_a = run_headless(cfg, SEED, ticks, &path_a, echo_seats()).expect("第一跑不应失败");
+    let sum_a = run_headless(cfg, SEED, ticks, &path_a, echo_seats(), m0_map(), m0_rules())
+        .expect("第一跑不应失败");
     let path_b = log_path("m0_echo_b");
-    let sum_b = run_headless(cfg, SEED, ticks, &path_b, echo_seats()).expect("第二跑不应失败");
+    let sum_b = run_headless(cfg, SEED, ticks, &path_b, echo_seats(), m0_map(), m0_rules())
+        .expect("第二跑不应失败");
     assert_eq!(sum_a.hashes.len(), ticks as usize, "逐 tick 哈希齐套");
     assert_eq!(sum_a.hashes, sum_b.hashes, "同 seed 两跑必须逐 tick 哈希一致");
 
@@ -59,7 +61,11 @@ fn test_m0_headless_engine_echo() {
         assert_eq!(rec.applied.len(), 2, "tick {t} 应有 2 条 echo 指令进日志");
         assert!(rec.no_ops.is_empty(), "tick {t} 不应有空操作");
         for cmd in &rec.applied {
-            assert_eq!(cmd.kind, CommandKind::Stop, "echo 只发无害 Stop");
+            assert_eq!(
+                cmd.kind,
+                CommandKind::Stop { units: Vec::new() },
+                "echo 只发无害 Stop（空选择集）"
+            );
         }
         assert_eq!((rec.applied[0].player, rec.applied[1].player), (0, 1), "规范序 player 升序");
     }

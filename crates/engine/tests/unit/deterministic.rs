@@ -95,7 +95,7 @@ fn entity_alpha() -> Entity {
         pos_y: Fixed(-1024),
         hp: 25_600,
         move_int: MoveIntegrator { path_param: 11, remainder: Fixed(-7) },
-        order: Some(CommandKind::Move { to: GridPos { x: 2, y: 3 } }),
+        order: Some(CommandKind::Move { units: vec![7, 3], to: GridPos { x: 2, y: 3 } }),
         deploy: Some(DeployState::BuildingComplete { from_item: 2 }),
         // 矿车态代表值（Task 10）：override/载量/目标格/阶段全字段占位。
         miner: Some(MinerState {
@@ -249,7 +249,7 @@ fn test_hash_changes_on_any_authoritative_field() {
     assert_ne!(hash_state(&w), h0, "move_int.path_param 必须进哈希");
 
     let mut w = base.clone();
-    w.entities.get_mut(&3).unwrap().order = Some(CommandKind::Stop);
+    w.entities.get_mut(&3).unwrap().order = Some(CommandKind::Stop { units: vec![] });
     assert_ne!(hash_state(&w), h0, "entity.order 必须进哈希");
 
     let mut w = base.clone();
@@ -273,20 +273,28 @@ fn test_hash_changes_on_any_authoritative_field() {
     w.map.ore_amounts.insert((0, 0), 9);
     assert_ne!(hash_state(&w), h0, "map.ore_amounts 必须进哈希");
 
-    // ---- CommandKind 全变体（含 Mine 的 None/Some）两两不同哈希：枚举标签与载荷都进哈希 ----
+    // ---- CommandKind 全变体（含 Mine 的 None/Some、选择集 units 载荷）两两不同哈希：枚举标签与载荷都进哈希 ----
     let kinds = [
-        CommandKind::Move { to: GridPos { x: 2, y: 3 } },
-        CommandKind::Move { to: GridPos { x: 3, y: 3 } },
-        CommandKind::Attack { target: 9 },
-        CommandKind::Stop,
-        CommandKind::Deploy,
-        CommandKind::CancelDeploy,
+        CommandKind::Move { units: vec![1, 2], to: GridPos { x: 2, y: 3 } },
+        CommandKind::Move { units: vec![1, 2], to: GridPos { x: 3, y: 3 } },
+        CommandKind::Move { units: vec![2, 1], to: GridPos { x: 2, y: 3 } },
+        CommandKind::Move { units: vec![], to: GridPos { x: 2, y: 3 } },
+        CommandKind::Attack { units: vec![4], target: 9 },
+        CommandKind::Attack { units: vec![], target: 9 },
+        CommandKind::Attack { units: vec![4], target: 8 },
+        CommandKind::Stop { units: vec![] },
+        CommandKind::Stop { units: vec![3] },
+        CommandKind::Deploy { unit: 7 },
+        CommandKind::Deploy { unit: 8 },
+        CommandKind::CancelDeploy { unit: 7 },
         CommandKind::Build { item: 1 },
         CommandKind::Place { item: 1, at: GridPos { x: 1, y: 1 } },
         CommandKind::Train { item: 1 },
         CommandKind::SetRally { at: GridPos { x: 1, y: 1 } },
-        CommandKind::Mine { target: None },
-        CommandKind::Mine { target: Some(9) },
+        CommandKind::Mine { units: vec![], target: None },
+        CommandKind::Mine { units: vec![5], target: None },
+        CommandKind::Mine { units: vec![5], target: Some(GridPos { x: 9, y: 0 }) },
+        CommandKind::Mine { units: vec![5], target: Some(GridPos { x: 0, y: 9 }) },
         CommandKind::Resign,
     ];
     for (i, ki) in kinds.iter().enumerate() {

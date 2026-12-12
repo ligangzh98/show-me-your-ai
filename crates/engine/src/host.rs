@@ -1,10 +1,11 @@
-//! 无头宿主装配：引擎 + 席位会话 + 内存 Bot + tick 循环 + 指令日志（M0 验收路径）。
+//! 无头宿主装配：引擎 + 席位会话 + 内存 Bot + tick 循环 + 指令日志（M0/M1 验收路径）。
 //!
 //! # 语义契约
 //!
 //! - **纯装配函数**[`run_headless`]：二进制只做参数解析（[`crate`]
-//!   `src/bin/headless.rs`），测试测装配函数、不测进程。M0 跑**空地图/空规则**
-//!   （决议 1：`--map`/`--bots` 旗标 Task 13/22 再加）。
+//!   `src/bin/headless.rs`），测试测装配函数、不测进程。缺省 `--map` 跑
+//!   **空地图/空规则**（[`m0_map`] / [`m0_rules`]，M0 兼容）；`--map <path>` 经
+//!   [`load_data`] 装载真地图 + 阵营数据表（Task 13 接管真哈希，见下）。
 //! - **每 tick 顺序**：注入逻辑时钟（`t * tick_len_ms`，引擎绝不读墙钟）→
 //!   每席位「收观察 → bot 出指令 → [`Engine::submit`] 入队」（N = 1，下一
 //!   `step()` 应用阶段生效）→ `step()` → 账本 [`CommandLog::append_tick`] 落盘
@@ -15,9 +16,9 @@
 //!   记空操作进权威日志（丢弃集合确定性由 [`crate::intake`] 保证）；
 //!   [`SubmitError::WrongRole`] = 协议违规（装配错误），立即
 //!   [`HostError::BotViolation`] 中止。
-//! - **M0 占位元数据**：[`M0_MAP_HASH`] 为常量占位，Task 13 `--map` 接管真哈希；
-//!   `ruleset_hash` 已走真哈希 [`m0_ruleset_hash`]（[`crate::ruleset::Ruleset::hash`]，
-//!   含数值换算常量）。
+//! - **日志头元数据走真哈希**：[`run_headless`] 的 `ruleset_hash`/`map_hash` 取
+//!   [`Ruleset::hash`] / [`MapData::hash`]（Task 13 `--map` 接管真哈希）；
+//!   [`m0_meta`] 保留 M0 占位口径（[`M0_MAP_HASH`] 常量）给 M0 夹具/手拼日志。
 
 use std::fmt;
 use std::path::Path;
@@ -27,21 +28,29 @@ use protocol::{EconomySummary, Observation, PlayerCommand, PlayerId};
 use crate::engine::{Engine, EngineConfig, InitError};
 use crate::intake::SubmitError;
 use crate::log::{CommandLog, LogError, LogMeta};
-use crate::ruleset::Ruleset;
+use crate::map::{MapData, MapError};
+use crate::ruleset::{Ruleset, RulesetError};
 use crate::session::Session;
-use crate::state::MapState;
 
 /// 引擎版本（握手与日志头 `engine_version` 同一口径）。
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// M0 占位地图哈希（Task 13 `--map` 接管真哈希）。
+/// M0 占位地图哈希（[`m0_meta`] 夹具口径；`run_headless` 走 [`MapData::hash`] 真哈希）。
 pub const M0_MAP_HASH: &str = "map-empty";
 
-/// M0 空地图（决议 1：`--map` Task 13 再加，M0 跑空地图）。
-pub fn m0_map() -> MapState {
-    MapState { cells: Vec::new(), ore_amounts: std::collections::BTreeMap::new() }
+/// M0 空地图（缺省 `--map`，M0 兼容）：1×1 可走可建、无矿、无初始实体。
+/// 最小自洽 [`MapData`]（[`crate::map::validate_map`] 口径下合法的「空图」）。
+pub fn m0_map() -> MapData {
+    MapData {
+        w: 1,
+        h: 1,
+        walk: vec![1],
+        build: vec![1],
+        ore: vec![0],
+        initial: Vec::new(),
+    }
 }
 
-/// M0 空规则集（决议 1：M0 跑空规则）。
+/// M0 空规则集（M0 跑空规则）。
 pub fn m0_rules() -> Ruleset {
     Ruleset::default()
 }
@@ -54,6 +63,7 @@ pub fn m0_ruleset_hash() -> String {
 
 /// M0 日志头部元数据（seed + 空地图占位哈希 + 真规则集哈希 + 协议换算口径）。
 /// `unit_table_version` 固定 1（HP/资金/坐标换算契约版本，见 [`crate::log`]）。
+/// 真地图对局用 [`run_headless`] 内建的真哈希口径（[`MapData::hash`]）。
 pub fn m0_meta(seed: u64, cfg: &EngineConfig) -> LogMeta {
     LogMeta {
         seed,
@@ -64,6 +74,39 @@ pub fn m0_meta(seed: u64, cfg: &EngineConfig) -> LogMeta {
         coord_scale: protocol::COORD_SCALE as u32,
         unit_table_version: 1,
     }
+}
+
+/// 对局日志头元数据（**真哈希**口径）：`ruleset_hash` = [`Ruleset::hash`]、
+/// `map_hash` = [`MapData::hash`]。
+pub fn game_meta(seed: u64, cfg: &EngineConfig, map: &MapData, rules: &Ruleset) -> LogMeta {
+    LogMeta {
+        seed,
+        engine_version: ENGINE_VERSION.to_string(),
+        ruleset_hash: rules.hash(),
+        map_hash: map.hash(),
+        tick_hz: cfg.tick_hz,
+        coord_scale: protocol::COORD_SCALE as u32,
+        unit_table_version: 1,
+    }
+}
+
+/// `--map <path>` 数据装载（决议 4）：地图 TOML 在 `<path>`，阵营规则表取同数据根
+/// `factions/first.toml`（`data/maps/duel_64.toml` → `data/factions/first.toml`）。
+/// 只装载不校验——`validate_map` 在 [`Engine::new`] 装配时把关（失败拒绝开局）。
+pub fn load_data(map_path: &Path) -> Result<(MapData, Ruleset), HostError> {
+    let text = std::fs::read_to_string(map_path).map_err(HostError::Io)?;
+    let map = MapData::from_toml(&text).map_err(HostError::Map)?;
+    let root = map_path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| HostError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "地图路径缺数据根（期望 <root>/maps/<name>.toml）",
+        )))?;
+    let rules_path = root.join("factions").join("first.toml");
+    let rules_text = std::fs::read_to_string(&rules_path).map_err(HostError::Io)?;
+    let rules = Ruleset::from_toml(&rules_text).map_err(HostError::Rules)?;
+    Ok((map, rules))
 }
 
 /// 内存 Bot 大脑（无头宿主每 tick 驱动一次）：观察 → 可选指令。
@@ -77,12 +120,16 @@ pub trait HeadlessBot {
 /// 无头宿主运行失败。
 #[derive(Debug)]
 pub enum HostError {
-    /// 引擎构造失败（配置非法）。
+    /// 引擎构造失败（配置非法 / 地图校验失败拒绝开局）。
     Init(InitError),
     /// 指令日志读写/追加失败。
     Log(LogError),
     /// 文件系统层错误。
     Io(std::io::Error),
+    /// 地图数据表解析/校验失败（[`MapData::from_toml`]）。
+    Map(MapError),
+    /// 阵营规则表解析失败（[`Ruleset::from_toml`]）。
+    Rules(RulesetError),
     /// Bot 越权提交（`WrongRole`）：宿主会话装配错误，立即中止。
     BotViolation(PlayerId),
 }
@@ -93,6 +140,8 @@ impl fmt::Display for HostError {
             HostError::Init(e) => write!(f, "引擎构造失败: {e}"),
             HostError::Log(e) => write!(f, "指令日志失败: {e}"),
             HostError::Io(e) => write!(f, "I/O 错误: {e}"),
+            HostError::Map(e) => write!(f, "地图数据表失败: {e}"),
+            HostError::Rules(e) => write!(f, "阵营规则表失败: {e}"),
             HostError::BotViolation(slot) => write!(f, "席位 {slot} 越权提交（协议违规），中止运行"),
         }
     }
@@ -104,6 +153,8 @@ impl std::error::Error for HostError {
             HostError::Init(e) => Some(e),
             HostError::Log(e) => Some(e),
             HostError::Io(e) => Some(e),
+            HostError::Map(e) => Some(e),
+            HostError::Rules(e) => Some(e),
             HostError::BotViolation(_) => None,
         }
     }
@@ -121,18 +172,23 @@ pub struct RunSummary {
     pub meta: LogMeta,
 }
 
-/// 无头宿主装配（**纯函数**，M0 验收路径）：构造引擎（空地图/空规则）→
-/// 挂载各 bot 席位会话 → 逐 tick「收观察 → 出指令 → 提交 → 步进 → 日志落盘」。
-/// `ticks` 个 tick 后返回 [`RunSummary`]；日志写入 `log_path`（同名截断重建）。
+/// 无头宿主装配（**纯函数**，M0/M1 验收路径）：构造引擎（`map`/`rules`——缺省
+/// 传 [`m0_map`]/[`m0_rules`] 跑 M0 空图；`--map` 路径传 [`load_data`] 装载的
+/// 真数据，`Engine::new` 内 `validate_map` 失败即拒绝开局）→ 挂载各 bot 席位会话
+/// → 逐 tick「收观察 → 出指令 → 提交 → 步进 → 日志落盘」。`ticks` 个 tick 后返回
+/// [`RunSummary`]；日志写入 `log_path`（同名截断重建），头元数据走
+/// [`game_meta`] 真哈希口径。
 pub fn run_headless(
     cfg: EngineConfig,
     seed: u64,
     ticks: u64,
     log_path: &Path,
     bots: Vec<(Session, Box<dyn HeadlessBot>)>,
+    map: MapData,
+    rules: Ruleset,
 ) -> Result<RunSummary, HostError> {
-    let mut engine = Engine::new(cfg, seed, m0_map(), m0_rules()).map_err(HostError::Init)?;
-    let meta = m0_meta(seed, &cfg);
+    let mut engine = Engine::new(cfg, seed, map.clone(), rules.clone()).map_err(HostError::Init)?;
+    let meta = game_meta(seed, &cfg, &map, &rules);
     let mut log = CommandLog::create(log_path, &meta).map_err(HostError::Io)?;
 
     let tick_len_ms = 1000 / u64::from(cfg.tick_hz);

@@ -34,8 +34,8 @@ use std::collections::BTreeMap;
 
 use engine::{
     complete_construction, hash_state, production_speed_permille, settle_power, DeployState, Engine,
-    EngineConfig, Entity, EntityId, Fixed, ItemId, MapState, MoveIntegrator, PlayerId, PlayerState,
-    PowerState, RngState, Ruleset, WorldState, COORD_SCALE, POWER_SUFFICIENT_PERMILLE,
+    EngineConfig, Entity, EntityId, Fixed, ItemId, MapData, MapState, MoveIntegrator, PlayerId,
+    PlayerState, PowerState, RngState, Ruleset, WorldState, COORD_SCALE, POWER_SUFFICIENT_PERMILLE,
     PRODUCTION_SPEED_FLOOR_PERMILLE,
 };
 
@@ -348,7 +348,14 @@ fn test_power_settle_before_tick_step() {
     let mut e = Engine::new(
         EngineConfig::default(),
         0xDEAD_BEEF_CAFE_F00D,
-        MapState { cells: vec![0; 16], ore_amounts: BTreeMap::new() },
+        MapData {
+            w: 4,
+            h: 4,
+            walk: vec![1; 16],
+            build: vec![1; 16],
+            ore: vec![0; 16],
+            initial: Vec::new(),
+        },
         Ruleset::default(),
     )
     .expect("构造引擎不应失败");

@@ -4,9 +4,9 @@
 //!
 //! - **权威数值禁浮点**：条目字段一律整数（`i64`/`u32`/`bool`）；容器用
 //!   [`BTreeMap`]（`ItemId` 升序即编码序，无哈希表迭代）。
-//! - **`ruleset_hash` 覆盖全部条目字段 + 数值换算常量 + 惩罚档位/下限**（[`Ruleset::coord_scale`] /
+//! - **`ruleset_hash` 覆盖全部条目字段 + 数值换算常量 + 惩罚档位/下限 + 开局资金**（[`Ruleset::coord_scale`] /
 //!   [`Ruleset::hp_scale`] / [`Ruleset::money_scale`] / [`Ruleset::tick_hz`] /
-//!   [`Ruleset::low_power_floor_permille`]）：换算常量与影响胜负的惩罚数值变更
+//!   [`Ruleset::low_power_floor_permille`] / [`Ruleset::starting_funds`]）：换算常量与影响胜负的惩罚数值变更
 //!   即规则破坏性变更，哈希必须变——握手/日志头靠它防「Bot 按旧规则写、引擎按
 //!   新规则跑」（Task 6 移交点验，测试 `test_ruleset_hash_includes_scale_constants`、
 //!   `test_low_power_floor_ruleset_data_and_hash` 钉死）。
@@ -128,6 +128,11 @@ impl ItemDef {
 /// 默认逻辑 tick 速率（与 [`crate::engine::EngineConfig::default`] 同口径）。
 pub const DEFAULT_TICK_HZ: u32 = 20;
 
+/// 默认开局资金（`MONEY_SCALE` = 1 口径，RA2 标准开局；数据表 `starting_funds`
+/// 可覆盖）。设计「每方开局拥有基地车（及**数据表规定的**起始单位/资金）」——
+/// 影响胜负的数值 → 参与 [`Ruleset::hash`]。
+pub const DEFAULT_STARTING_FUNDS: i64 = 10_000;
+
 /// 规则集：条目表 + 数值换算常量。权威数值口径经 [`Ruleset::hash`] 对外承诺。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ruleset {
@@ -145,6 +150,10 @@ pub struct Ruleset {
     /// = 250 = 1/4，设计写死）：断电方生产速度地板，**含建筑生产**。影响胜负的
     /// 数值 → 参与 [`Ruleset::hash`]（设计「惩罚档位与下限值参与规则集哈希」）。
     pub low_power_floor_permille: i64,
+    /// 开局资金（每席位，数据表规定；默认 [`DEFAULT_STARTING_FUNDS`]）：
+    /// 地图初始实体建立席位时入账 [`crate::state::PlayerState::funds`]。
+    /// 影响胜负的数值 → 参与 [`Ruleset::hash`]。
+    pub starting_funds: i64,
 }
 
 impl Default for Ruleset {
@@ -156,6 +165,7 @@ impl Default for Ruleset {
             money_scale: protocol::MONEY_SCALE,
             tick_hz: DEFAULT_TICK_HZ,
             low_power_floor_permille: crate::economy::power::PRODUCTION_SPEED_FLOOR_PERMILLE,
+            starting_funds: DEFAULT_STARTING_FUNDS,
         }
     }
 }
@@ -195,11 +205,19 @@ struct RulesetFile {
     /// 拼错/未知顶层字段仍由 `deny_unknown_fields` 拒载。
     #[serde(default = "default_low_power_floor_permille")]
     low_power_floor_permille: i64,
+    /// 开局资金（每席位）：缺省 = [`DEFAULT_STARTING_FUNDS`]。
+    #[serde(default = "default_starting_funds")]
+    starting_funds: i64,
 }
 
 /// TOML 缺省低电惩罚下限 = 设计写死 250（1/4）。
 fn default_low_power_floor_permille() -> i64 {
     crate::economy::power::PRODUCTION_SPEED_FLOOR_PERMILLE
+}
+
+/// TOML 缺省开局资金 = [`DEFAULT_STARTING_FUNDS`]。
+fn default_starting_funds() -> i64 {
+    DEFAULT_STARTING_FUNDS
 }
 
 #[derive(serde::Deserialize)]
@@ -261,6 +279,14 @@ impl Ruleset {
                 file.low_power_floor_permille
             )));
         }
+        // 开局资金取值契约（≥ 0）：负开局资金 = 起点倒欠，直接拒载。
+        if file.starting_funds < 0 {
+            return Err(RulesetError::Parse(format!(
+                "starting_funds 取值 {} 越契约（不得为负）",
+                file.starting_funds
+            )));
+        }
+        rules.starting_funds = file.starting_funds;
         for it in file.items {
             let item = it.id;
             if rules.items.contains_key(&item) {
@@ -312,8 +338,8 @@ impl Ruleset {
     }
 
     /// `ruleset_hash`（blake3 小写十六进制）：覆盖**全部条目字段 + 数值换算常量
-    /// + 惩罚档位/下限**（[`Self::low_power_floor_permille`]，设计「影响胜负的
-    /// 数值参与规则集哈希」）。
+    /// + 惩罚档位/下限 + 开局资金**（[`Self::low_power_floor_permille`] /
+    /// [`Self::starting_funds`]，设计「影响胜负的数值参与规则集哈希」）。
     ///
     /// 编码与 [`crate::hash::hash_state`] 同纪律（定长大端 + 个数前缀，键序 =
     /// `BTreeMap` 自然序）；改编码结构必须同步改域分隔前缀 `RULESET_DOMAIN`。
@@ -325,6 +351,7 @@ impl Ruleset {
         put_i64(&mut out, self.money_scale);
         put_u32(&mut out, self.tick_hz);
         put_i64(&mut out, self.low_power_floor_permille);
+        put_i64(&mut out, self.starting_funds);
         put_u64(&mut out, self.items.len() as u64);
         for (id, def) in &self.items {
             put_u32(&mut out, *id);
@@ -369,8 +396,8 @@ impl Ruleset {
 
 /// 域分隔前缀：标识 `ruleset_hash` 编码结构与版本（条目增 `is_refinery`/`mine_ore`
 /// 载荷 → v2；顶层增 `low_power_floor_permille` 低电惩罚下限 → v3；条目增
-/// `category`/`produces` 显式类别 → v4）。
-const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v4";
+/// `category`/`produces` 显式类别 → v4；顶层增 `starting_funds` 开局资金 → v5）。
+const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v5";
 
 // ---- 规范化编码：定长大端（与 `hash.rs` 同纪律）----
 
