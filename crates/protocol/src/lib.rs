@@ -10,7 +10,9 @@
 
 pub mod fixed;
 pub mod serde_int;
+pub mod session;
 pub mod types;
 
 pub use fixed::*;
+pub use session::{verify_handshake, HandshakeError};
 pub use types::*;

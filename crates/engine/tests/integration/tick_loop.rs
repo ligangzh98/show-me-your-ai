@@ -1,12 +1,15 @@
-//! Task 4 集成：tick 循环与指令入队（排序 / 上限 / 宽限）。
+//! Task 4/6 集成：tick 循环与指令入队（排序 / 上限 / 宽限）+ 会话边界
+//!（角色权限 / 宽限按角色 / 观察背压）。
 //!
-//! 覆盖：规约 M0-REGRESSION 5/7 + Review Focus 5（宽限与日志归属）+
-//! 全局约束（N=1 下 tick 生效、同 seq 丢弃记空操作、步进后溢出旗标为 false）。
+//! 覆盖：规约 M0-REGRESSION 5/7 + Review Focus 1/2/5（慢消费者背压、旁观/越权、
+//! 宽限与日志归属）+ 全局约束（N=1 下 tick 生效、同 seq 丢弃记空操作、步进后
+//! 溢出旗标为 false）+ 决议 1（宽限按角色区分）。
 //! 时间一律走 `inject_now` 注入逻辑时钟——测试不碰墙钟（规约硬规则）。
 
 use engine::{
-    take_overflow_event, CommandKind, DropReason, Engine, EngineConfig, GridPos, MapState,
-    NoOpRecord, PlayerCommand, Ruleset, SubmitError,
+    take_overflow_event, CommandKind, DropReason, EconomySummary, Engine, EngineConfig, GridPos,
+    MapState, NoOpRecord, ObsQueue, Observation, PlayerCommand, Role, Ruleset, Session,
+    SubmitError, BOT_PLAYER_GRACE_MS, HUMAN_PLAYER_GRACE_MS, OBS_QUEUE_CAP,
 };
 
 /// 构造席位指令。`tick` 为客户端对齐提示字段，入队判定不读它
@@ -29,6 +32,24 @@ fn engine() -> Engine {
     engine_with(EngineConfig::default())
 }
 
+/// 挂载人类席位会话（宽限 10ms）并返回之——`submit` 必须携带挂载会话
+///（未挂载 / 越权一律 `WrongRole`，见 `test_spectator_command_rejected`）。
+fn seat(e: &mut Engine, slot: u8) -> Session {
+    let s = Session::human_player(slot);
+    e.attach_session(s.clone());
+    s
+}
+
+/// 观察帧夹具（空壳字段；观察内容语义属 Task 15 过滤管线）。
+fn obs(tick: u64) -> Observation {
+    Observation {
+        tick,
+        you: 0,
+        entities: vec![],
+        economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+    }
+}
+
 /// 规约 M0-REGRESSION 5：同一 tick 多条指令乱序到达 → 引擎按 (player_id, seq) 重排；
 /// 乱序到达与按序到达两次运行的应用序列、世界哈希完全一致——绝不依赖网络到达顺序。
 #[test]
@@ -45,14 +66,18 @@ fn test_same_tick_multi_command_stable_sort() {
     ordered.sort_by_key(|c| (c.player, c.seq));
 
     let mut a = engine();
+    let (a0, a1) = (seat(&mut a, 0), seat(&mut a, 1));
     for c in &shuffled {
-        a.submit(c.clone()).expect("同 tick 未超上限的指令都应入队");
+        let s = if c.player == 0 { &a0 } else { &a1 };
+        a.submit(s, c.clone()).expect("同 tick 未超上限的指令都应入队");
     }
     a.step();
 
     let mut b = engine();
+    let (b0, b1) = (seat(&mut b, 0), seat(&mut b, 1));
     for c in &ordered {
-        b.submit(c.clone()).expect("按序到达同样应入队");
+        let s = if c.player == 0 { &b0 } else { &b1 };
+        b.submit(s, c.clone()).expect("按序到达同样应入队");
     }
     b.step();
 
@@ -81,8 +106,9 @@ fn test_command_cap_per_tick_drops_excess() {
     let mut runs = Vec::new();
     for order in [&order_a, &order_b] {
         let mut e = engine_with(cfg);
+        let s0 = seat(&mut e, 0);
         for &s in order {
-            e.submit(cmd(0, s, ((s % 16) as i32, (s / 16) as i32)))
+            e.submit(&s0, cmd(0, s, ((s % 16) as i32, (s / 16) as i32)))
                 .expect("未超硬护栏的指令都应入队（生效上限在 step 按规范序裁决）");
         }
         e.step();
@@ -111,22 +137,24 @@ fn test_command_cap_per_tick_drops_excess() {
     // 硬内存护栏（ADMIT_HARD_CAP = 2048 条/tick/席位，先到先拒）：
     // 第 2049 条被拒收——`Err(OverCap)` 语义 = 硬护栏拒收（违约洪泛，以权威日志为准）
     let mut f = engine_with(cfg);
+    let fs = seat(&mut f, 0);
     for s in 1..=2048u64 {
-        f.submit(cmd(0, s, (0, 0))).expect("≤ 硬护栏 2048 条应入队");
+        f.submit(&fs, cmd(0, s, (0, 0))).expect("≤ 硬护栏 2048 条应入队");
     }
     assert_eq!(
-        f.submit(cmd(0, 2049, (0, 0))),
+        f.submit(&fs, cmd(0, 2049, (0, 0))),
         Err(SubmitError::OverCap),
         "第 2049 条必须被硬内存护栏拒收"
     );
 
     // 上限是「每 tick 每席位」：席位 0 超限不影响席位 1（席位 1 指令照常生效）
     let mut g = engine_with(cfg);
+    let (g0, g1) = (seat(&mut g, 0), seat(&mut g, 1));
     for s in 1..=257 {
-        g.submit(cmd(0, s, (0, 0))).unwrap();
+        g.submit(&g0, cmd(0, s, (0, 0))).unwrap();
     }
     let other = cmd(1, 1, (1, 1));
-    g.submit(other.clone()).unwrap();
+    g.submit(&g1, other.clone()).unwrap();
     g.step();
     let rec = &g.applied_log()[0];
     assert_eq!(rec.applied.iter().filter(|c| c.player == 0).map(|c| c.seq).collect::<Vec<_>>(), minimal);
@@ -134,34 +162,38 @@ fn test_command_cap_per_tick_drops_excess() {
 }
 
 /// Review Focus 5：迟到判定以引擎入队时刻相对当前逻辑 tick 截止计。
-/// 截止后 5ms（< 10ms 宽限）→ 归入当前 tick（生效 tick = 当前逻辑 tick）；
-/// 截止后 20ms（> 宽限）→ `Err(TooLate)` 空操作，模拟不受影响。
+/// 人类席位宽限 10ms（决议 1：按角色取值）：截止后 5ms（< 10ms 宽限）→ 归入
+/// 当前 tick（生效 tick = 当前逻辑 tick）；截止后 20ms（> 宽限）→ `Err(TooLate)`
+/// 空操作，模拟不受影响。
 #[test]
 fn test_grace_window_command_attributed_to_current_tick() {
-    // 默认 20 Hz → 50ms/tick；tick 0 截止 = 50ms；宽限 grace_ms = 10ms
+    // 默认 20 Hz → 50ms/tick；tick 0 截止 = 50ms；人类席位宽限 = 10ms
     let cfg = EngineConfig::default();
 
     // 截止后 5ms 到达（宽限内）→ 记入当前 tick（tick 0）
     let mut e = engine_with(cfg);
+    let s0 = seat(&mut e, 0);
     e.inject_now(50 + 5);
     let late = cmd(0, 1, (1, 0));
-    assert_eq!(e.submit(late.clone()), Ok(()), "宽限内到达必须收下");
+    assert_eq!(e.submit(&s0, late.clone()), Ok(()), "宽限内到达必须收下");
     e.step();
     let rec = &e.applied_log()[0];
     assert_eq!(rec.tick, 0, "宽限内指令记入当前 tick（生效 tick），不记到达墙钟");
     assert_eq!(rec.applied, vec![late]);
     assert!(rec.no_ops.is_empty());
 
-    // 宽限边界：恰在截止 + grace_ms 到达仍算宽限内（≤ 口径）
+    // 宽限边界：恰在截止 + 人类宽限 10ms 到达仍算宽限内（≤ 口径）
     let mut e = engine_with(cfg);
+    let s0 = seat(&mut e, 0);
     e.inject_now(50 + 10);
-    assert_eq!(e.submit(cmd(0, 1, (1, 0))), Ok(()), "恰在宽限末端到达应收下");
+    assert_eq!(e.submit(&s0, cmd(0, 1, (1, 0))), Ok(()), "恰在宽限末端到达应收下");
 
     // 截止后 20ms 到达（宽限外）→ 空操作
     let mut e2 = engine_with(cfg);
+    let s0 = seat(&mut e2, 0);
     e2.inject_now(50 + 20);
     let too_late = cmd(0, 1, (1, 0));
-    assert_eq!(e2.submit(too_late.clone()), Err(SubmitError::TooLate), "宽限外必须判 TooLate");
+    assert_eq!(e2.submit(&s0, too_late.clone()), Err(SubmitError::TooLate), "宽限外必须判 TooLate");
     e2.step();
     let rec2 = &e2.applied_log()[0];
     assert!(rec2.applied.is_empty(), "宽限外指令不得生效");
@@ -177,8 +209,9 @@ fn test_grace_window_command_attributed_to_current_tick() {
 #[test]
 fn test_commands_apply_at_next_step_not_immediately() {
     let mut e = engine();
+    let s0 = seat(&mut e, 0);
     let first = cmd(0, 1, (1, 0));
-    e.submit(first.clone()).unwrap();
+    e.submit(&s0, first.clone()).unwrap();
     assert!(e.applied_log().is_empty(), "submit 不得立即生效");
 
     e.step();
@@ -187,7 +220,7 @@ fn test_commands_apply_at_next_step_not_immediately() {
 
     // step 之后收集的指令归下一 tick 的批次
     let second = cmd(0, 2, (2, 0));
-    e.submit(second.clone()).unwrap();
+    e.submit(&s0, second.clone()).unwrap();
     e.step();
     assert_eq!(e.applied_log().len(), 2);
     assert_eq!(e.applied_log()[1].tick, 1);
@@ -198,10 +231,11 @@ fn test_commands_apply_at_next_step_not_immediately() {
 #[test]
 fn test_duplicate_seq_dropped_noop() {
     let mut e = engine();
+    let s0 = seat(&mut e, 0);
     let first = cmd(0, 7, (1, 0));
-    e.submit(first.clone()).unwrap();
+    e.submit(&s0, first.clone()).unwrap();
     let dup = cmd(0, 7, (9, 9)); // 同 (tick, player, seq)，后到
-    assert_eq!(e.submit(dup.clone()), Err(SubmitError::DuplicateSeq));
+    assert_eq!(e.submit(&s0, dup.clone()), Err(SubmitError::DuplicateSeq));
 
     e.step();
     let rec = &e.applied_log()[0];
@@ -219,17 +253,18 @@ fn test_duplicate_seq_dropped_noop() {
 fn test_resend_across_ticks_is_idempotent() {
     // 跑 A：tick 0 提交 seq=5；tick 1 网络重传 seq=5（同 payload）+ 提交 seq=6
     let mut a = engine();
-    a.submit(cmd(0, 5, (1, 0))).unwrap();
+    let a0 = seat(&mut a, 0);
+    a.submit(&a0, cmd(0, 5, (1, 0))).unwrap();
     a.step();
     assert_eq!(a.applied_log()[0].applied, vec![cmd(0, 5, (1, 0))], "seq=5 在 tick 0 生效");
 
     let resend = cmd(0, 5, (1, 0)); // 同 seq 同 payload 的重传
     assert_eq!(
-        a.submit(resend.clone()),
+        a.submit(&a0, resend.clone()),
         Err(SubmitError::DuplicateSeq),
         "跨 tick 重发同 seq 必须幂等丢弃（水位只前进）"
     );
-    a.submit(cmd(0, 6, (2, 0))).unwrap();
+    a.submit(&a0, cmd(0, 6, (2, 0))).unwrap();
     a.step();
 
     let rec1 = &a.applied_log()[1];
@@ -243,9 +278,10 @@ fn test_resend_across_ticks_is_idempotent() {
 
     // 跑 B：同样输入但没有重传 → 生效集与世界完全一致（重传不改变模拟）
     let mut b = engine();
-    b.submit(cmd(0, 5, (1, 0))).unwrap();
+    let b0 = seat(&mut b, 0);
+    b.submit(&b0, cmd(0, 5, (1, 0))).unwrap();
     b.step();
-    b.submit(cmd(0, 6, (2, 0))).unwrap();
+    b.submit(&b0, cmd(0, 6, (2, 0))).unwrap();
     b.step();
     assert!(b.applied_log()[1].no_ops.is_empty(), "无重传跑没有空操作");
     assert_eq!(a.applied_log()[1].applied, b.applied_log()[1].applied, "生效集一致");
@@ -258,17 +294,130 @@ fn test_resend_across_ticks_is_idempotent() {
 fn test_step_leaves_overflow_flag_clean() {
     let _ = take_overflow_event(); // 清残留，保证断言起点干净
     let mut e = engine();
-    e.submit(cmd(0, 1, (1, 0))).unwrap();
+    let s0 = seat(&mut e, 0);
+    e.submit(&s0, cmd(0, 1, (1, 0))).unwrap();
     e.step();
     assert!(!take_overflow_event(), "步进后溢出事件旗标必须为 false");
 }
 
-/// 配置默认值为协议常量：20 Hz、10ms 宽限、256 条/tick/席位、软超时 24000 tick。
+/// 配置默认值为协议常量：20 Hz、256 条/tick/席位、软超时 24000 tick。
+/// 宽限不入引擎配置——按席位角色取值（决议 1，见 `engine::session`）。
 #[test]
 fn test_engine_config_defaults() {
     let cfg = EngineConfig::default();
+    assert_eq!((cfg.tick_hz, cfg.cmd_cap_per_tick, cfg.soft_timeout_ticks), (20, 256, 24_000));
     assert_eq!(
-        (cfg.tick_hz, cfg.grace_ms, cfg.cmd_cap_per_tick, cfg.soft_timeout_ticks),
-        (20, 10, 256, 24_000)
+        (HUMAN_PLAYER_GRACE_MS, BOT_PLAYER_GRACE_MS),
+        (10, 0),
+        "宽限按角色：human Player 10ms、Bot Player 0ms（设计明文「Bot 无额外宽限」）"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Task 6：会话边界（角色权限 / 宽限按角色 / 观察背压）——Review Focus 1/2 + 决议 1
+// ---------------------------------------------------------------------------
+
+/// Review Focus 2（权限）：旁观发指令一律拒、A 席位冒用 B 的 `player` 字段一律拒
+/// （B 挂载与否都拒）、未挂载 Session 的 slot 提交一律拒、伪造会话（与挂载会话
+/// 不符，如偷宽限）一律拒；越权一律不入世界、不记空操作（`Err(WrongRole)` 即
+/// 协议违规信号，不污染权威账本）。合法席位不受影响。
+#[test]
+fn test_spectator_command_rejected() {
+    let mut e = engine();
+    let a = seat(&mut e, 0); // A = slot 0（人类参赛）
+    let spec = Session::spectator(1);
+    e.attach_session(spec.clone());
+
+    // Spectator submit 一律拒
+    assert_eq!(e.submit(&spec, cmd(1, 1, (0, 0))), Err(SubmitError::WrongRole), "旁观发指令一律拒");
+    // A 席位冒用 B 的 player 字段一律拒（B 未挂载也拒）
+    assert_eq!(e.submit(&a, cmd(2, 1, (0, 0))), Err(SubmitError::WrongRole), "A 冒用未挂载 B 一律拒");
+    // B 已挂载也拒——冒用判定与 B 是否在线无关
+    e.attach_session(Session::bot_player(2));
+    assert_eq!(e.submit(&a, cmd(2, 1, (0, 0))), Err(SubmitError::WrongRole), "A 冒用已挂载 B 一律拒");
+    // 未挂载 Session 的 slot 提交一律拒
+    assert_eq!(
+        e.submit(&Session::human_player(3), cmd(3, 1, (0, 0))),
+        Err(SubmitError::WrongRole),
+        "未挂载 Session 的 slot 提交一律拒"
+    );
+    // 伪造会话（与挂载会话不符，如偷宽限）一律拒
+    let forged = Session { role: Role::Player, slot: 0, grace_ms: 0 };
+    assert_eq!(e.submit(&forged, cmd(0, 1, (0, 0))), Err(SubmitError::WrongRole), "伪造会话一律拒");
+
+    // 越权一律不入世界、不记空操作
+    e.step();
+    let rec = &e.applied_log()[0];
+    assert!(rec.applied.is_empty() && rec.no_ops.is_empty(), "越权提交不得进权威账本");
+
+    // 合法席位照常生效（规则对人手与 Bot 同构）
+    assert_eq!(e.submit(&a, cmd(0, 1, (0, 0))), Ok(()), "合法席位照常收下");
+    e.step();
+    assert_eq!(e.applied_log()[1].applied, vec![cmd(0, 1, (0, 0))]);
+}
+
+/// 决议 1（宽限按角色区分，设计明文「Bot 无额外宽限」）：human Player 10ms、
+/// Bot Player 0ms。Bot 席位截止后 +1ms 即 TooLate；人类席位 +5ms 归当前 tick。
+#[test]
+fn test_role_grace_bot_vs_human() {
+    // 20 Hz → 50ms/tick；tick 0 截止 = 50ms
+    let mut e = engine();
+    let bot = Session::bot_player(0);
+    let human = Session::human_player(1);
+    e.attach_session(bot.clone());
+    e.attach_session(human.clone());
+
+    // Bot：截止后 +1ms 即 TooLate（宽限 0，无额外宽限）
+    e.inject_now(50 + 1);
+    assert_eq!(e.submit(&bot, cmd(0, 1, (0, 0))), Err(SubmitError::TooLate), "Bot 席位截止后 +1ms 必须 TooLate");
+    // 人类：截止后 +5ms 仍在 10ms 宽限内 → 归当前 tick
+    e.inject_now(50 + 5);
+    assert_eq!(e.submit(&human, cmd(1, 1, (0, 0))), Ok(()), "人类席位 +5ms 归当前 tick（10ms 宽限内）");
+
+    e.step();
+    let rec = &e.applied_log()[0];
+    assert_eq!(rec.tick, 0, "人类宽限内指令记入当前 tick（生效 tick）");
+    assert_eq!(rec.applied, vec![cmd(1, 1, (0, 0))]);
+    assert_eq!(
+        rec.no_ops,
+        vec![NoOpRecord { player: 0, seq: 1, reason: DropReason::TooLate }],
+        "Bot 迟到记空操作"
+    );
+}
+
+/// Review Focus 1（慢消费者背压）：不消费观察队列跑 1000 tick——`step` 全部推进
+/// （模拟永不阻塞/死锁，按步数断言、不碰墙钟），入队帧数 = 容量、返回 false
+/// 帧数 = 溢出数；队列保持 FIFO 留最旧帧（丢新帧）；消费者追上后恢复收帧。
+#[test]
+fn test_slow_consumer_never_blocks_tick() {
+    let mut e = engine();
+    let s0 = seat(&mut e, 0);
+    let q = ObsQueue::new();
+    let mut accepted = 0u64;
+    let mut overflowed = 0u64;
+    for t in 0..1000u64 {
+        e.step();
+        if e.push_observation(&q, obs(t)) {
+            accepted += 1;
+        } else {
+            overflowed += 1;
+        }
+    }
+    assert_eq!(e.world().tick, 1000, "1000 tick 全部完成——模拟绝不因慢消费者阻塞/死锁");
+    assert_eq!(accepted, OBS_QUEUE_CAP as u64, "有界队列只收满容量");
+    assert_eq!(overflowed, 1000 - OBS_QUEUE_CAP as u64, "返回 false 帧数 = 溢出数");
+    assert_eq!(q.len(), OBS_QUEUE_CAP);
+
+    // 丢新帧语义：队列留下的是最早的 OBS_QUEUE_CAP 帧（FIFO）
+    for t in 0..OBS_QUEUE_CAP as u64 {
+        assert_eq!(q.pop().map(|o| o.tick), Some(t), "队列保持 FIFO，留最旧帧");
+    }
+    assert_eq!(q.pop(), None, "队列已空");
+
+    // 消费者追上 → 恢复收帧（背压是流量控制，不是单向死亡）
+    assert!(e.push_observation(&q, obs(1000)), "消费者追上后必须恢复收帧");
+    // 慢消费者不挡指令路径：模拟照常收指令
+    assert_eq!(e.submit(&s0, cmd(0, 1, (1, 0))), Ok(()));
+    e.step();
+    assert_eq!(e.world().tick, 1001, "模拟继续推进");
 }

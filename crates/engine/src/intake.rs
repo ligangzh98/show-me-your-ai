@@ -13,7 +13,9 @@
 //!   恒等于当前逻辑 tick（宽限内外都一样——宽限只决定收不收，不改变归属）。
 //! - **宽限**：迟到以**引擎入队时刻**（逻辑时钟）相对当前逻辑 tick 截止计，
 //!   绝不读客户端 `cmd.tick`（设计：不以客户端本地墙钟为准）。截止后
-//!   `grace_ms` 内到达仍归入当前 tick；宽限外 [`DropReason::TooLate`] 记空操作，
+//!   `grace_ms`（**按席位角色取值**：human 10ms / Bot 0ms，见 [`crate::session`]，
+//!   由 [`crate::engine::Engine::submit`] 传入）内到达仍归入当前 tick；
+//!   宽限外 [`DropReason::TooLate`] 记空操作，
 //!   **绝不顺延**到下 tick（顺延 = 回放错位）。
 //! - **丢弃一律记空操作**（[`NoOpRecord`]）：TooLate / OverCap / DuplicateSeq。
 //! - **生效上限 = `cmd_cap_per_tick` 条/tick/席位，唯一丢弃口径 = 规范序丢更大
@@ -45,10 +47,13 @@ pub(crate) type PendingMap = BTreeMap<(u64, PlayerId, u64), PlayerCommand>;
 /// 发送方严格递增，水位只前进；`seq ≤` 水位的重传幂等丢弃（跨 tick 同样生效）。
 pub(crate) type SeqWatermark = BTreeMap<PlayerId, u64>;
 
-/// 提交失败。全部是「丢弃并记空操作」类：指令不入队、不影响世界。
+/// 提交失败。丢弃并记空操作的分支：[`SubmitError::TooLate`] / [`SubmitError::OverCap`] /
+/// [`SubmitError::DuplicateSeq`]（指令不入队、不影响世界、记空操作）；
+/// [`SubmitError::WrongRole`] 为**协议违规**（越权），不入队也不记账（见
+/// [`crate::engine::Engine::submit`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitError {
-    /// 引擎入队时刻已超「当前逻辑 tick 截止 + grace_ms」——记空操作，不顺延。
+    /// 引擎入队时刻已超「当前逻辑 tick 截止 + 席位角色宽限」——记空操作，不顺延。
     TooLate,
     /// 硬内存护栏拒收（[`ADMIT_HARD_CAP`] 条/tick/席位，先到先拒）——
     /// 违约洪泛豁免，以权威日志为准。
@@ -56,7 +61,9 @@ pub enum SubmitError {
     /// 同 `(player, seq)` 重复，或 `seq ≤` 席位水位的跨 tick 重传——
     /// 保留先生效者，后到者幂等丢弃记空操作。
     DuplicateSeq,
-    /// 席位角色/归属不符（Task 6 Session 接管校验；本任务不触发）。
+    /// 席位角色/归属不符（Task 6 [`crate::session::Session::check_submit`] 校验）：
+    /// 未挂载会话 / 旁观发指令 / A 席位冒用 B 的 `player` 字段 / 伪造会话——
+    /// **协议违规**：不入队、不占水位、不记空操作，`Err` 即违规信号。
     WrongRole,
 }
 
@@ -103,6 +110,8 @@ pub(crate) fn tick_deadline_ms(cfg: &EngineConfig, tick: u64) -> u64 {
 }
 
 /// 入队判定（水位去重 → 宽限 → 同 tick 去重 → 硬护栏），全序确定：判定顺序写死。
+/// 会话校验（角色/归属）在 [`crate::engine::Engine::submit`] 先于此完成。
+/// `grace_ms` 为**席位角色宽限**（human 10ms / Bot 0ms，见 [`crate::session`]）。
 /// 成功则写入 `pending`（键 `(tick, player, seq)`）；失败返回丢弃原因，
 /// 由 [`crate::engine::Engine::submit`] 记空操作。
 pub(crate) fn admit(
@@ -111,6 +120,7 @@ pub(crate) fn admit(
     cfg: &EngineConfig,
     now_ms: u64,
     tick: u64,
+    grace_ms: u64,
     cmd: PlayerCommand,
 ) -> Result<(), DropReason> {
     // ① 水位去重：`seq ≤` 席位水位 = 重传（**跨 tick 同样生效**），幂等丢弃。
@@ -122,7 +132,7 @@ pub(crate) fn admit(
     }
     // ② 宽限：引擎入队时刻 vs 当前逻辑 tick 截止。宽限内（含恰在宽限末端，≤ 口径）
     //    归入当前 tick；宽限外记空操作，绝不顺延。
-    if now_ms > tick_deadline_ms(cfg, tick).saturating_add(cfg.grace_ms) {
+    if now_ms > tick_deadline_ms(cfg, tick).saturating_add(grace_ms) {
         return Err(DropReason::TooLate);
     }
     // ③ 同 tick 去重：批次内 (player, seq) 保留先到者（后到者记空操作）。

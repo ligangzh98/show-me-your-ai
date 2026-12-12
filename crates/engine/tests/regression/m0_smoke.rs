@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use engine::{
     replay, CommandKind, CommandLog, DropReason, Engine, EngineConfig, GridPos, LogError, LogMeta,
-    MapState, NoOpRecord, PlayerCommand, Ruleset, SubmitError, TickRecord,
+    MapState, NoOpRecord, PlayerCommand, Ruleset, Session, SubmitError, TickRecord,
 };
 
 const SEED: u64 = 0xDEAD_BEEF_CAFE_F00D;
@@ -275,6 +275,10 @@ fn test_replay_commands_log_reproduce_run() {
     let cfg = EngineConfig::default();
     let map = map();
     let mut engine = Engine::new(cfg, SEED, map.clone(), Ruleset::default()).unwrap();
+    let seats = [Session::human_player(0), Session::human_player(1)];
+    for s in &seats {
+        engine.attach_session(s.clone());
+    }
     let mut log = CommandLog::create(&path, &meta()).unwrap();
     let mut run_hashes = Vec::new();
     let mut seq = 0u64;
@@ -283,12 +287,15 @@ fn test_replay_commands_log_reproduce_run() {
         for player in [1u8, 0u8] {
             seq += 1;
             engine
-                .submit(PlayerCommand {
-                    player,
-                    seq,
-                    tick: i,
-                    kind: CommandKind::Move { to: GridPos { x: i as i32, y: player as i32 } },
-                })
+                .submit(
+                    &seats[player as usize],
+                    PlayerCommand {
+                        player,
+                        seq,
+                        tick: i,
+                        kind: CommandKind::Move { to: GridPos { x: i as i32, y: player as i32 } },
+                    },
+                )
                 .unwrap();
         }
         engine.step();
@@ -317,22 +324,26 @@ fn test_no_ops_recorded_and_replay_stable() {
     let cfg = EngineConfig { cmd_cap_per_tick: 1, ..EngineConfig::default() };
     let map = map();
     let mut engine = Engine::new(cfg, SEED, map.clone(), Ruleset::default()).unwrap();
+    let seats = [Session::human_player(0), Session::human_player(1)];
+    for s in &seats {
+        engine.attach_session(s.clone());
+    }
     let mut log = CommandLog::create(&path, &meta()).unwrap();
     let mut run_hashes = Vec::new();
     let cmd = |player, seq, tick| PlayerCommand { player, seq, tick, kind: CommandKind::Stop };
 
     // tick 0：(0,1) 生效；(0,2) 超限规范序丢弃（cap=1 → OverCap）；
     // (0,1) 重发 → DuplicateSeq 空操作。三条都进 TickRecord。
-    engine.submit(cmd(0, 1, 0)).unwrap();
-    engine.submit(cmd(0, 2, 0)).unwrap();
-    assert_eq!(engine.submit(cmd(0, 1, 0)), Err(SubmitError::DuplicateSeq));
+    engine.submit(&seats[0], cmd(0, 1, 0)).unwrap();
+    engine.submit(&seats[0], cmd(0, 2, 0)).unwrap();
+    assert_eq!(engine.submit(&seats[0], cmd(0, 1, 0)), Err(SubmitError::DuplicateSeq));
     engine.step();
     let rec0 = engine.applied_log().last().unwrap().clone();
     log.append_tick(&rec0).unwrap();
     run_hashes.push(engine.state_hash());
 
     // tick 1：正常一条；tick 2：空 tick（空操作局也逐 tick 落盘）。
-    engine.submit(cmd(1, 3, 1)).unwrap();
+    engine.submit(&seats[1], cmd(1, 3, 1)).unwrap();
     engine.step();
     let rec1 = engine.applied_log().last().unwrap();
     log.append_tick(rec1).unwrap();

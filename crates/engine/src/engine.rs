@@ -23,25 +23,27 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use protocol::PlayerCommand;
+use protocol::{PlayerCommand, PlayerId};
 
 use crate::hash::hash_state;
 use crate::intake::{self, NoOpRecord, PendingMap};
 use crate::rng::RngState;
+use crate::session::Session;
 use crate::state::{MapState, WorldState};
 
-/// 引擎配置。默认值为协议常量：20 Hz、10ms 人类宽限、256 条/tick/席位、软超时 24000 tick。
+/// 引擎配置。默认值为协议常量：20 Hz、256 条/tick/席位、软超时 24000 tick。
+/// **宽限不入引擎配置**——按席位角色取值（决议：human [`crate::session::HUMAN_PLAYER_GRACE_MS`] = 10ms、
+/// Bot [`crate::session::BOT_PLAYER_GRACE_MS`] = 0ms，见 [`crate::session`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineConfig {
     pub tick_hz: u32,
-    pub grace_ms: u64,
     pub cmd_cap_per_tick: u32,
     pub soft_timeout_ticks: u64,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        EngineConfig { tick_hz: 20, grace_ms: 10, cmd_cap_per_tick: 256, soft_timeout_ticks: 24_000 }
+        EngineConfig { tick_hz: 20, cmd_cap_per_tick: 256, soft_timeout_ticks: 24_000 }
     }
 }
 
@@ -89,6 +91,9 @@ pub struct Engine {
     pending: PendingMap,
     /// 每席位 `seq` 水位（只前进）：`seq ≤` 水位的跨 tick 重传幂等丢弃。
     seq_watermark: intake::SeqWatermark,
+    /// 已挂载席位会话（Task 6）：slot → 会话。未挂载的 slot 提交一律
+    /// [`crate::intake::SubmitError::WrongRole`]；挂载入口 [`crate::session`]。
+    pub(crate) sessions: BTreeMap<PlayerId, Session>,
     /// 每 tick 应用记录（Task 5 日志按生效 tick 复用）。
     applied_log: Vec<TickRecord>,
     /// submit 期丢弃的空操作，step 时归档进当 tick 的 [`TickRecord`]。
@@ -120,6 +125,7 @@ impl Engine {
             rules,
             pending: BTreeMap::new(),
             seq_watermark: BTreeMap::new(),
+            sessions: BTreeMap::new(),
             applied_log: Vec::new(),
             pending_no_ops: Vec::new(),
             now_ms: 0,
@@ -128,20 +134,39 @@ impl Engine {
 
     /// 提交指令入队（N = 1：不即时生效，下一 `step()` 的应用阶段按序生效）。
     ///
-    /// 失败一律丢弃并记空操作：[`crate::intake::SubmitError::TooLate`] /
+    /// **会话边界（Task 6）**：携带发起连接的席位会话 `session`，校验顺序写死——
+    /// ① 会话必须**已挂载且与传入一致**（[`Engine::attach_session`]；防伪造身份
+    /// /偷宽限）→ ② 角色/归属（[`crate::session::Session::check_submit`]：
+    /// 旁观一律拒、A 席位冒用 B 的 `player` 字段一律拒）→ ③ 走 intake 入队。
+    /// ①② 不过一律 [`crate::intake::SubmitError::WrongRole`]：不入队、不占水位、
+    /// **不记空操作**（越权属协议违规，`Err` 即信号，由宿主处置——不为伪造席位
+    /// 记账，防垃圾帧污染权威日志）。规则对人手与 Bot 同构。
+    ///
+    /// 入队失败一律丢弃并记空操作：[`crate::intake::SubmitError::TooLate`] /
     /// [`crate::intake::SubmitError::DuplicateSeq`]（同 tick 重复，或 `seq ≤`
     /// 席位水位的跨 tick 重传——幂等丢弃）/
     /// [`crate::intake::SubmitError::OverCap`]（**硬内存护栏拒收**：2048 条/
     /// tick/席位，先到先拒；超过硬护栏属违约洪泛，以权威日志为准）。
+    /// 迟到宽限取**会话角色宽限**（human 10ms / Bot 0ms，见 [`crate::session`]）；
     /// `cmd.tick` 只是客户端对齐提示，判定不读它（设计：以引擎入队时刻为准）。
-    pub fn submit(&mut self, cmd: PlayerCommand) -> Result<(), crate::intake::SubmitError> {
+    pub fn submit(
+        &mut self,
+        session: &Session,
+        cmd: PlayerCommand,
+    ) -> Result<(), crate::intake::SubmitError> {
         let (player, seq) = (cmd.player, cmd.seq);
+        // ①② 会话边界校验（先于 intake：越权不进队列、不占水位）。
+        if self.sessions.get(&session.slot) != Some(session) {
+            return Err(crate::intake::SubmitError::WrongRole);
+        }
+        session.check_submit(&cmd)?;
         match intake::admit(
             &mut self.pending,
             &self.seq_watermark,
             &self.cfg,
             self.now_ms,
             self.world.tick,
+            session.grace_ms,
             cmd,
         ) {
             Ok(()) => Ok(()),

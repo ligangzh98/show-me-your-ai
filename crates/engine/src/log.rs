@@ -44,6 +44,7 @@ use protocol::PlayerCommand;
 
 use crate::engine::{Engine, EngineConfig, Ruleset, TickRecord};
 use crate::intake::NoOpRecord;
+use crate::session::Session;
 use crate::state::MapState;
 
 /// 日志头部元数据（7 字段，缺一即 [`LogError::MissingField`]）。
@@ -196,10 +197,19 @@ pub fn replay(
     }
     let mut engine = Engine::new(*cfg, log.meta.seed, map.clone(), rules.clone())
         .map_err(|e| LogError::Io(io::Error::new(io::ErrorKind::InvalidInput, e.to_string())))?;
+    // 回放走唯一生效路径 `submit`（Task 6：submit 校验挂载会话）：日志只含合法
+    // 参赛席位的生效指令，回放为每个出现的席位挂载 Bot 会话（宽限 0ms；回放逻辑
+    // 时钟恒 0，不会触发迟到判定）——会话只做角色/slot 校验，不改变任何生效语义。
+    let mut mounted = std::collections::BTreeSet::new();
     let mut hashes = Vec::with_capacity(log.ticks.len());
     for rec in &log.ticks {
         for cmd in &rec.applied {
-            engine.submit(cmd.clone()).map_err(|_| LogError::ChecksumMismatch)?;
+            if mounted.insert(cmd.player) {
+                engine.attach_session(Session::bot_player(cmd.player));
+            }
+            engine
+                .submit(&Session::bot_player(cmd.player), cmd.clone())
+                .map_err(|_| LogError::ChecksumMismatch)?;
         }
         engine.step();
         let applied = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
