@@ -1,0 +1,305 @@
+//! M0 回归冒烟：指令日志与回放（规约 M0-REGRESSION 1/2/3/4/6）。
+//!
+//! 覆盖：日志头部 7 字段缺一即拒（`MissingField`）、尾部截断拒绝（`Truncated`，
+//! 加载期就拒、不产生任何哈希）、版本篡改拒绝（`VersionMismatch`，不「尽力兼容」）、
+//! 同 seed 两跑逐 tick `state_hash` 全等、空操作日志回放哈希 == 原局；另补
+//! 校验码篡改拒绝（`ChecksumMismatch`）、tick 行 JSON 往返与含指令日志回放一致。
+//! 全程 `inject_now`/逻辑时间；日志文件名用测试名区分，不依赖墙钟。
+
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+
+use engine::{
+    replay, CommandKind, CommandLog, Engine, EngineConfig, GridPos, LogError, LogMeta, MapState,
+    PlayerCommand, Ruleset,
+};
+
+const SEED: u64 = 0xDEAD_BEEF_CAFE_F00D;
+
+fn meta() -> LogMeta {
+    LogMeta {
+        seed: SEED,
+        engine_version: "0.1.0".to_string(),
+        ruleset_hash: "ruleset-m0".to_string(),
+        map_hash: "map-m0".to_string(),
+        tick_hz: 20,
+        coord_scale: 1024,
+        unit_table_version: 1,
+    }
+}
+
+fn map() -> MapState {
+    MapState { cells: vec![0; 16] }
+}
+
+fn log_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("engine_m0_smoke_{name}_{}.jsonl", std::process::id()))
+}
+
+/// 跑一局无指令对局并逐 tick 落日志；返回逐 tick 状态哈希（每 tick 步进后）。
+fn run_and_log(path: &Path, ticks: u64) -> Vec<[u8; 32]> {
+    let cfg = EngineConfig::default();
+    let mut engine = Engine::new(cfg, SEED, map(), Ruleset::default()).expect("构造引擎不应失败");
+    let mut log = CommandLog::create(path, &meta()).expect("创建日志不应失败");
+    let mut hashes = Vec::new();
+    for _ in 0..ticks {
+        engine.step();
+        let rec = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
+        log.append_tick(rec.tick, &rec.applied).expect("追加 tick 不应失败");
+        hashes.push(engine.state_hash());
+    }
+    hashes
+}
+
+/// 手拼头部 JSON（用于缺字段/控制组夹具）；`skip` 为要省略的字段名。
+fn header_json(meta: &LogMeta, skip: Option<&str>) -> String {
+    let fields: [(&str, String); 7] = [
+        ("seed", meta.seed.to_string()),
+        ("engine_version", format!("{:?}", meta.engine_version)),
+        ("ruleset_hash", format!("{:?}", meta.ruleset_hash)),
+        ("map_hash", format!("{:?}", meta.map_hash)),
+        ("tick_hz", meta.tick_hz.to_string()),
+        ("coord_scale", meta.coord_scale.to_string()),
+        ("unit_table_version", meta.unit_table_version.to_string()),
+    ];
+    let body: Vec<String> = fields
+        .iter()
+        .filter(|(k, _)| Some(*k) != skip)
+        .map(|(k, v)| format!("\"{k}\":{v}"))
+        .collect();
+    format!("{{{}}}", body.join(","))
+}
+
+/// 规约 M0-REGRESSION 1：头部 7 字段逐一缺失 → `MissingField(字段名)`，缺一即拒；
+/// 全字段在位（控制组）→ 加载通过。
+#[test]
+fn test_m0_log_header_contains_all_meta() {
+    let names = [
+        "seed",
+        "engine_version",
+        "ruleset_hash",
+        "map_hash",
+        "tick_hz",
+        "coord_scale",
+        "unit_table_version",
+    ];
+    for name in names {
+        let path = log_path(&format!("header_missing_{name}"));
+        fs::write(&path, format!("{}\n", header_json(&meta(), Some(name)))).unwrap();
+        match CommandLog::open(&path, &meta()) {
+            Err(LogError::MissingField(f)) => assert_eq!(f, name, "缺字段报错须点名字段"),
+            other => panic!("缺字段 {name} 必须 MissingField 拒绝，得到 {other:?}"),
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    // 控制组：7 字段全在 → 加载成功（空日志合法：0 条 tick）
+    let path = log_path("header_full");
+    fs::write(&path, format!("{}\n", header_json(&meta(), None))).unwrap();
+    let log = CommandLog::open(&path, &meta()).expect("全字段头部必须加载成功");
+    assert!(log.ticks().is_empty());
+    let _ = fs::remove_file(&path);
+}
+
+/// 规约 M0-REGRESSION 2：尾部截断（砍掉 3 整行并留残行 = 追加中途断电的字节形态）
+/// → `open` 一律 `Err(Truncated)`；加载期就拒绝，自然不产生任何哈希、不得跑半截模拟。
+#[test]
+fn test_log_truncated_replay_reject() {
+    let path = log_path("truncated");
+    run_and_log(&path, 10);
+
+    // 行序：0 = 头部，1..=10 = tick 0..9。截点落进 tick 7 行内部（尾部丢 3 整行 + 1 残行）。
+    let content = fs::read_to_string(&path).unwrap();
+    let nl: Vec<usize> = content.match_indices('\n').map(|(i, _)| i).collect();
+    let cut = nl[7] + 1 + 3;
+    let f = OpenOptions::new().write(true).open(&path).unwrap();
+    f.set_len(cut as u64).unwrap();
+    drop(f);
+
+    match CommandLog::open(&path, &meta()) {
+        Err(LogError::Truncated) => {}
+        other => panic!("截断日志必须 Err(Truncated) 拒绝加载，得到 {other:?}"),
+    }
+    // 「不产生任何哈希」：open 已拒绝 → 压根拿不到 CommandLog，回放无从谈起。
+    let _ = fs::remove_file(&path);
+}
+
+/// 规约 M0-REGRESSION 3：篡改头部 `engine_version` → `VersionMismatch` 拒绝加载
+/// （不「尽力兼容」跑旧版语义）。
+#[test]
+fn test_replay_version_mismatch_rejected() {
+    let path = log_path("version_mismatch");
+    run_and_log(&path, 2);
+    let content = fs::read_to_string(&path).unwrap();
+    let tampered = content
+        .replacen("\"engine_version\":\"0.1.0\"", "\"engine_version\":\"9.9.9\"", 1);
+    fs::write(&path, &tampered).unwrap();
+    match CommandLog::open(&path, &meta()) {
+        Err(LogError::VersionMismatch) => {}
+        other => panic!("版本篡改必须 VersionMismatch 拒绝，得到 {other:?}"),
+    }
+    let _ = fs::remove_file(&path);
+}
+
+/// 规约 M0-REGRESSION 4：同 seed 两跑（空指令）→ 逐 tick `state_hash` 全等；
+/// 且哈希逐 tick 前进（空局非静止假绿）。
+#[test]
+fn test_m0_two_run_identical_seed_empty_commands() {
+    let cfg = EngineConfig::default();
+    let mut a = Engine::new(cfg, SEED, map(), Ruleset::default()).unwrap();
+    let mut b = Engine::new(cfg, SEED, map(), Ruleset::default()).unwrap();
+    let mut ha = Vec::new();
+    let mut hb = Vec::new();
+    for _ in 0..10 {
+        a.step();
+        ha.push(a.state_hash());
+        b.step();
+        hb.push(b.state_hash());
+    }
+    assert_eq!(ha, hb, "同 seed 两跑逐 tick 哈希必须全等");
+    assert_ne!(ha[0], ha[1], "空局哈希也必须逐 tick 前进（RNG/tick 入哈希）");
+}
+
+/// 规约 M0-REGRESSION 6：空操作日志（每 tick 一条、无指令）回放的逐 tick 哈希 == 原局。
+#[test]
+fn test_m0_replay_empty_log_yield_same_hash() {
+    let path = log_path("replay_empty");
+    let cfg = EngineConfig::default();
+    let mut engine = Engine::new(cfg, SEED, map(), Ruleset::default()).unwrap();
+    let mut log = CommandLog::create(&path, &meta()).unwrap();
+    let mut run_hashes = Vec::new();
+    for _ in 0..5 {
+        engine.step();
+        let rec = engine.applied_log().last().unwrap();
+        log.append_tick(rec.tick, &rec.applied).unwrap();
+        run_hashes.push(engine.state_hash());
+    }
+    drop(log);
+
+    let opened = CommandLog::open(&path, &meta()).unwrap();
+    let replayed = replay(&opened, &cfg, &map(), &Ruleset::default()).unwrap();
+    assert_eq!(replayed.len(), 5);
+    assert_eq!(replayed, run_hashes, "空操作日志回放的逐 tick 哈希必须 == 原局");
+    let _ = fs::remove_file(&path);
+}
+
+/// 篡改 tick 行内容（有效 JSON、crc 未同步）→ `ChecksumMismatch` 拒绝加载。
+#[test]
+fn test_log_checksum_mismatch_rejected() {
+    let path = log_path("checksum");
+    run_and_log(&path, 3);
+    let content = fs::read_to_string(&path).unwrap();
+    // 改 tick 1 行的 t 字段（行内容变、校验码不变 → crc 不符）
+    let tampered = content.replacen("\"t\":1,\"cmds\"", "\"t\":9,\"cmds\"", 1);
+    assert_ne!(tampered, content, "夹具必须真的篡改到内容");
+    fs::write(&path, &tampered).unwrap();
+    match CommandLog::open(&path, &meta()) {
+        Err(LogError::ChecksumMismatch) => {}
+        other => panic!("内容篡改必须 ChecksumMismatch 拒绝，得到 {other:?}"),
+    }
+    let _ = fs::remove_file(&path);
+}
+
+/// 文件格式与指令 JSON 往返：头部一行 meta、每 tick 一行 `{"t","cmds","crc"}`；
+/// `ticks()` 还原出与写入完全一致的指令序列（含各 CommandKind 形态）。
+#[test]
+fn test_log_tick_line_roundtrip_commands() {
+    let path = log_path("roundtrip");
+    let cmds_tick0 = vec![
+        PlayerCommand {
+            player: 0,
+            seq: 1,
+            tick: 0,
+            kind: CommandKind::Move { to: GridPos { x: 3, y: -4 } },
+        },
+        PlayerCommand {
+            player: 1,
+            seq: 1,
+            tick: 0,
+            kind: CommandKind::Mine { target: Some(42) },
+        },
+    ];
+    let cmds_tick1 = vec![
+        PlayerCommand {
+            player: 0,
+            seq: 2,
+            tick: 1,
+            kind: CommandKind::Mine { target: None },
+        },
+        PlayerCommand { player: 1, seq: 2, tick: 1, kind: CommandKind::Resign },
+    ];
+
+    let mut log = CommandLog::create(&path, &meta()).unwrap();
+    log.append_tick(0, &cmds_tick0).unwrap();
+    log.append_tick(1, &cmds_tick1).unwrap();
+    drop(log);
+
+    // 格式定死：头部一行 + 每 tick 一行 `{"t":..,"cmds":[..],"crc":..}`
+    let content = fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 3, "头部 1 行 + tick 2 行");
+    for key in [
+        "\"seed\":",
+        "\"engine_version\":",
+        "\"ruleset_hash\":",
+        "\"map_hash\":",
+        "\"tick_hz\":",
+        "\"coord_scale\":",
+        "\"unit_table_version\":",
+    ] {
+        assert!(lines[0].contains(key), "头部必须含 {key}");
+    }
+    assert!(lines[1].starts_with("{\"t\":0,\"cmds\":["), "tick 行形状 {{\"t\":..,\"cmds\":[..]}}");
+    assert!(lines[1].ends_with('}'), "tick 行以 }} 收尾");
+    assert!(lines[1].contains(",\"crc\":"), "tick 行必须带校验码字段");
+
+    // 往返全等（严格整数通道 + 规范序序列化的实质断言）
+    let opened = CommandLog::open(&path, &meta()).unwrap();
+    let ticks = opened.ticks();
+    assert_eq!(ticks.len(), 2);
+    let (t0, c0) = ticks[0].as_ref().expect("tick 0 必 Ok");
+    let (t1, c1) = ticks[1].as_ref().expect("tick 1 必 Ok");
+    assert_eq!((*t0, c0), (0, &cmds_tick0));
+    assert_eq!((*t1, c1), (1, &cmds_tick1));
+    let _ = fs::remove_file(&path);
+}
+
+/// seed + 含指令日志 → 逐 tick 状态一致（回放走同一条生效路径，账本逐 tick 比对）。
+#[test]
+fn test_replay_commands_log_reproduce_run() {
+    let path = log_path("replay_cmds");
+    let cfg = EngineConfig::default();
+    let map = map();
+    let mut engine = Engine::new(cfg, SEED, map.clone(), Ruleset::default()).unwrap();
+    let mut log = CommandLog::create(&path, &meta()).unwrap();
+    let mut run_hashes = Vec::new();
+    let mut seq = 0u64;
+    for i in 0..5u64 {
+        // 每 tick 给两个席位各投一条（乱序到达不影响账本：应用序 = player → seq）
+        for player in [1u8, 0u8] {
+            seq += 1;
+            engine
+                .submit(PlayerCommand {
+                    player,
+                    seq,
+                    tick: i,
+                    kind: CommandKind::Move { to: GridPos { x: i as i32, y: player as i32 } },
+                })
+                .unwrap();
+        }
+        engine.step();
+        let rec = engine.applied_log().last().unwrap();
+        log.append_tick(rec.tick, &rec.applied).unwrap();
+        run_hashes.push(engine.state_hash());
+    }
+    drop(log);
+
+    let opened = CommandLog::open(&path, &meta()).unwrap();
+    assert!(
+        opened.ticks().iter().any(|r| r.as_ref().map(|(_, c)| !c.is_empty()).unwrap_or(false)),
+        "夹具日志必须含真实指令（非空跑）"
+    );
+    let replayed = replay(&opened, &cfg, &map, &Ruleset::default()).unwrap();
+    assert_eq!(replayed, run_hashes, "含指令日志回放的逐 tick 哈希必须 == 原局");
+    let _ = fs::remove_file(&path);
+}
