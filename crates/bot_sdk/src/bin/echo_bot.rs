@@ -4,7 +4,7 @@
 //!
 //! M0 无 TCP 宿主监听（`--bots`/TCP 监听 Task 13/22 再加）：本二进制与宿主
 //! TCP 侧配套后方可手动冒烟；确定性链路验收走 [`bot_sdk::connect_memory`]
-//! （集成测试，不起真实 TCP）。握手字段取 M0 口径（[`engine::M0_RULESET_HASH`]
+//! （集成测试，不起真实 TCP）。握手字段取 M0 口径（[`engine::m0_ruleset_hash`]
 //! 等），与宿主不一致会被 [`protocol::verify_handshake`] 拒连——这是预期行为。
 
 use std::process::ExitCode;
@@ -37,7 +37,7 @@ fn main() -> ExitCode {
 
     let hs = Handshake {
         engine_version: engine::ENGINE_VERSION.to_string(),
-        ruleset_hash: engine::M0_RULESET_HASH.to_string(),
+        ruleset_hash: engine::m0_ruleset_hash(),
         map_hash: engine::M0_MAP_HASH.to_string(),
         coord_scale: COORD_SCALE as u32,
         hp_scale: HP_SCALE as u32,

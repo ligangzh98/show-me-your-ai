@@ -1,0 +1,274 @@
+//! 规约 M1-UNIT map：地图加载校验、建筑放置碰撞、规则数据表与 `ruleset_hash`（Task 8）。
+//!
+//! 纪律：测试禁 `HashMap`/墙钟——容器一律 `BTreeMap`，时间只用逻辑量。
+
+use std::collections::BTreeMap;
+
+use engine::{
+    can_place, validate_map, BuildMethod, Entity, Fixed, GridPos, InitialEntity, ItemId, MapData,
+    MapError, MapState, MoveIntegrator, PlaceError, PlayerId, RngState, Ruleset, WorldState,
+    COORD_SCALE,
+};
+
+/// 真数据表（测试即校验仓库内数据文件可加载且自洽）。
+const FIRST_TOML: &str = include_str!("../../../../data/factions/first.toml");
+const DUEL_64_TOML: &str = include_str!("../../../../data/maps/duel_64.toml");
+
+/// 条目 ID 口径（与 `data/factions/first.toml` 一致）。
+const MCV: ItemId = 1;
+const CONYARD: ItemId = 2;
+const INFANTRY: ItemId = 8;
+
+fn rules() -> Ruleset {
+    Ruleset::from_toml(FIRST_TOML).expect("data/factions/first.toml 应可加载")
+}
+
+/// 全可走/可建的小地图。
+fn blank_map(w: u32, h: u32) -> MapData {
+    let n = (w * h) as usize;
+    MapData { w, h, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], initial: Vec::new() }
+}
+
+/// 1×1 实体，格坐标 → 定点（`pos` = 占地矩形左上角格）。
+fn unit(id: u64, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity {
+    Entity {
+        id,
+        owner,
+        kind,
+        pos_x: Fixed(gx * COORD_SCALE),
+        pos_y: Fixed(gy * COORD_SCALE),
+        hp: 25_600,
+        move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
+        order: None,
+    }
+}
+
+fn world(entities: Vec<Entity>) -> WorldState {
+    let mut ents = BTreeMap::new();
+    for e in entities {
+        ents.insert(e.id, e);
+    }
+    WorldState {
+        tick: 0,
+        rng: RngState(0),
+        players: BTreeMap::new(),
+        entities: ents,
+        map: MapState { cells: Vec::new() },
+    }
+}
+
+// ===========================================================================
+// M1-UNIT map 1/2：多格建筑放置碰撞（地形 / 已有实体）
+// ===========================================================================
+
+/// 多格建筑的**非锚点格**与地形或已有实体重叠 → 放置校验拒绝；空地 → 返回占地。
+#[test]
+fn test_building_placement_multi_cell_collision() {
+    let r = rules();
+    let fp = r.items.get(&CONYARD).expect("建造厂条目应存在").footprint;
+    assert_eq!(fp, (3, 2), "本用例几何按建造厂 3×2 占地钉死");
+
+    // 地形全开；(5,5) 站一个 1×1 步兵。
+    let map = blank_map(16, 16);
+    let w = world(vec![unit(1, 1, INFANTRY, 5, 5)]);
+
+    // 锚点 (3,4) 自身空闲，但占地覆盖 (3..6)×(4..6) 含 (5,5) → 与实体碰撞。
+    let err = can_place(&map, &w, &r, CONYARD, GridPos { x: 3, y: 4 })
+        .expect_err("多格占地压到已有实体必须拒绝");
+    assert!(matches!(err, PlaceError::Occupied { .. }), "应为 Occupied，得到 {err:?}");
+
+    // 非锚点格 (12,11) 不可建 → 拒绝（锚点 (10,10) 自身可建）。
+    let mut map2 = blank_map(16, 16);
+    map2.build[(11 * 16 + 12) as usize] = 0;
+    let w2 = world(Vec::new());
+    let err = can_place(&map2, &w2, &r, CONYARD, GridPos { x: 10, y: 10 })
+        .expect_err("多格占地压到不可建格必须拒绝");
+    assert!(matches!(err, PlaceError::BlockedCell { .. }), "应为 BlockedCell，得到 {err:?}");
+
+    // 空地整块覆盖合法 → Ok 且返回条目占地（供放置预览用）。
+    let got = can_place(&map, &w2, &r, CONYARD, GridPos { x: 0, y: 0 })
+        .expect("空地放置应合法");
+    assert_eq!(got, fp, "can_place 应返回该条目占地");
+}
+
+// ===========================================================================
+// M1-UNIT map 2/2：初始实体校验——禁止第二个 CanDeploy→建造厂 类单位
+// ===========================================================================
+
+/// 同席位第二个 MCV（`CanDeploy → 建造厂` 类）→ [`MapError::ExtraDeployableFactory`]，
+/// 地图加载必须拒绝开局；每席位各 1 个合法。
+#[test]
+fn test_map_initial_entity_validation_no_extra_deployable_factory() {
+    let r = rules();
+    let mut map = blank_map(16, 16);
+    map.initial = vec![
+        InitialEntity { owner: 0, item: MCV, at: GridPos { x: 1, y: 1 } },
+        InitialEntity { owner: 0, item: MCV, at: GridPos { x: 5, y: 5 } },
+    ];
+    let err = validate_map(&map, &r).expect_err("同席位第二个 MCV 必须拒绝");
+    assert!(
+        matches!(err, MapError::ExtraDeployableFactory { owner: 0 }),
+        "应为 ExtraDeployableFactory，得到 {err:?}"
+    );
+
+    // 每席位各 1 个 → 合法。
+    map.initial = vec![
+        InitialEntity { owner: 0, item: MCV, at: GridPos { x: 1, y: 1 } },
+        InitialEntity { owner: 1, item: MCV, at: GridPos { x: 5, y: 5 } },
+    ];
+    assert!(validate_map(&map, &r).is_ok(), "每席位 ≤ 1 个 CanDeploy→建造厂 类必须合法");
+}
+
+// ===========================================================================
+// ruleset_hash：数值换算常量必须计入（Task 6 移交点验）
+// ===========================================================================
+
+/// 改 scale 常量（`coord_scale`/`hp_scale`/`money_scale`/`tick_hz`）→ `ruleset_hash` 必变；
+/// 同规则集必同哈希；条目数值变更也计入。
+#[test]
+fn test_ruleset_hash_includes_scale_constants() {
+    let base = rules();
+    let h0 = base.hash();
+    assert_eq!(h0, base.hash(), "同规则集必须同哈希");
+
+    let mut r = base.clone();
+    r.coord_scale += 1;
+    assert_ne!(r.hash(), h0, "coord_scale 必须计入 ruleset_hash");
+
+    let mut r = base.clone();
+    r.hp_scale += 1;
+    assert_ne!(r.hash(), h0, "hp_scale 必须计入 ruleset_hash");
+
+    let mut r = base.clone();
+    r.money_scale += 1;
+    assert_ne!(r.hash(), h0, "money_scale 必须计入 ruleset_hash");
+
+    let mut r = base.clone();
+    r.tick_hz += 1;
+    assert_ne!(r.hash(), h0, "tick_hz 必须计入 ruleset_hash");
+
+    let mut r = base.clone();
+    r.items.get_mut(&MCV).expect("MCV 条目应存在").hp += 1;
+    assert_ne!(r.hash(), h0, "条目数值必须计入 ruleset_hash");
+}
+
+// ===========================================================================
+// 数据表加载：data/factions/first.toml、data/maps/duel_64.toml
+// ===========================================================================
+
+/// 阵营表可加载：9 个条目齐全、建造手段锚点正确、换算常量取协议常量。
+#[test]
+fn test_ruleset_loads_first_faction_toml() {
+    let r = rules();
+    assert_eq!(r.items.len(), 9, "第一版条目 MCV/建造厂/电厂/精炼/矿车/兵营/车厂/步兵/载具");
+    for id in 1..=9 {
+        assert!(r.items.contains_key(&id), "缺条目 {id}");
+    }
+    // 换算常量口径 = 协议常量（ruleset_hash 计入它们）。
+    assert_eq!(r.coord_scale, COORD_SCALE);
+    assert_eq!(r.hp_scale, engine::HP_SCALE);
+    assert_eq!(r.money_scale, engine::MONEY_SCALE);
+
+    // 建造手段锚点：MCV = CanDeploy→建造厂 类；建造厂本体 = Conyard。
+    let mcv = r.items.get(&MCV).expect("MCV 条目应存在");
+    assert!(mcv.can_deploy && mcv.produces_conyard && !mcv.is_conyard);
+    assert_eq!(mcv.build_method(), Some(BuildMethod::DeployableFactory));
+    let cy = r.items.get(&CONYARD).expect("建造厂条目应存在");
+    assert!(cy.is_conyard);
+    assert_eq!(cy.build_method(), Some(BuildMethod::Conyard));
+    // 非建造手段条目无类别（兵营/车厂类）。
+    let infantry = r.items.get(&INFANTRY).expect("步兵条目应存在");
+    assert_eq!(infantry.build_method(), None);
+    assert!(infantry.weapon.is_some(), "基础步兵应带武器条目");
+}
+
+/// duel_64 地图可加载且过校验：64×64 三层齐全、两席位各 1 个 MCV、有矿脉。
+#[test]
+fn test_map_loads_duel_64_toml() {
+    let r = rules();
+    let map = MapData::from_toml(DUEL_64_TOML).expect("data/maps/duel_64.toml 应可加载");
+    assert_eq!((map.w, map.h), (64, 64));
+    let n = (64 * 64) as usize;
+    assert_eq!(map.walk.len(), n);
+    assert_eq!(map.build.len(), n);
+    assert_eq!(map.ore.len(), n);
+    assert!(map.ore.iter().filter(|&&v| v > 0).count() > 0, "地图应有矿脉");
+
+    assert_eq!(map.initial.len(), 2, "两席位各 1 个初始实体");
+    let mut owners: Vec<PlayerId> = map.initial.iter().map(|e| e.owner).collect();
+    owners.sort_unstable();
+    assert_eq!(owners, vec![0, 1]);
+    for e in &map.initial {
+        let def = r.items.get(&e.item).expect("初始实体条目应存在");
+        assert_eq!(def.build_method(), Some(BuildMethod::DeployableFactory), "初始实体应为 MCV 类");
+    }
+
+    validate_map(&map, &r).expect("duel_64 必须通过地图加载校验");
+}
+
+// ===========================================================================
+// validate_map：几何/引用/重叠校验（失败必须拒绝开局）
+// ===========================================================================
+
+#[test]
+fn test_validate_map_rejects_layer_size_mismatch() {
+    let r = rules();
+    let mut map = blank_map(8, 8);
+    map.ore.pop();
+    let err = validate_map(&map, &r).expect_err("层尺寸不符必须拒绝");
+    assert!(matches!(err, MapError::LayerSizeMismatch { .. }), "应为 LayerSizeMismatch，得到 {err:?}");
+}
+
+#[test]
+fn test_validate_map_rejects_unknown_item_and_out_of_bounds() {
+    let r = rules();
+    let mut map = blank_map(16, 16);
+    map.initial = vec![InitialEntity { owner: 0, item: 999, at: GridPos { x: 1, y: 1 } }];
+    let err = validate_map(&map, &r).expect_err("未知条目必须拒绝");
+    assert!(matches!(err, MapError::UnknownItem { .. }), "应为 UnknownItem，得到 {err:?}");
+
+    // MCV 2×2 在 (15,15) 越界。
+    map.initial = vec![InitialEntity { owner: 0, item: MCV, at: GridPos { x: 15, y: 15 } }];
+    let err = validate_map(&map, &r).expect_err("初始实体越界必须拒绝");
+    assert!(matches!(err, MapError::OutOfBounds { .. }), "应为 OutOfBounds，得到 {err:?}");
+}
+
+#[test]
+fn test_validate_map_rejects_blocked_cell_and_overlap() {
+    let r = rules();
+    // 初始实体压到不可建格。
+    let mut map = blank_map(16, 16);
+    map.build[(5 * 16 + 5) as usize] = 0;
+    map.initial = vec![InitialEntity { owner: 0, item: MCV, at: GridPos { x: 5, y: 5 } }];
+    let err = validate_map(&map, &r).expect_err("初始实体压不可建格必须拒绝");
+    assert!(matches!(err, MapError::BlockedCell { .. }), "应为 BlockedCell，得到 {err:?}");
+
+    // 初始实体互相重叠（非建造手段类，排除 ExtraDeployableFactory 干扰）。
+    let mut map = blank_map(16, 16);
+    map.initial = vec![
+        InitialEntity { owner: 0, item: INFANTRY, at: GridPos { x: 2, y: 2 } },
+        InitialEntity { owner: 1, item: INFANTRY, at: GridPos { x: 2, y: 2 } },
+    ];
+    let err = validate_map(&map, &r).expect_err("初始实体重叠必须拒绝");
+    assert!(matches!(err, MapError::Occupied { .. }), "应为 Occupied，得到 {err:?}");
+}
+
+// ===========================================================================
+// can_place：越界与未知条目
+// ===========================================================================
+
+#[test]
+fn test_can_place_out_of_bounds_and_unknown_item() {
+    let r = rules();
+    let map = blank_map(16, 16);
+    let w = world(Vec::new());
+
+    // 建造厂 3×2 在 (15,15) 越界。
+    let err = can_place(&map, &w, &r, CONYARD, GridPos { x: 15, y: 15 })
+        .expect_err("越界放置必须拒绝");
+    assert!(matches!(err, PlaceError::OutOfBounds { .. }), "应为 OutOfBounds，得到 {err:?}");
+
+    let err = can_place(&map, &w, &r, 999, GridPos { x: 1, y: 1 })
+        .expect_err("未知条目必须拒绝");
+    assert!(matches!(err, PlaceError::UnknownItem { .. }), "应为 UnknownItem，得到 {err:?}");
+}

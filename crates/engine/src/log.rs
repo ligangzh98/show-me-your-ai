@@ -42,8 +42,9 @@ use serde_json::Value;
 
 use protocol::PlayerCommand;
 
-use crate::engine::{Engine, EngineConfig, Ruleset, TickRecord};
+use crate::engine::{Engine, EngineConfig, TickRecord};
 use crate::intake::NoOpRecord;
+use crate::ruleset::Ruleset;
 use crate::session::Session;
 use crate::state::MapState;
 

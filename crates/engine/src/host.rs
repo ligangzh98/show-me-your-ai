@@ -15,24 +15,24 @@
 //!   记空操作进权威日志（丢弃集合确定性由 [`crate::intake`] 保证）；
 //!   [`SubmitError::WrongRole`] = 协议违规（装配错误），立即
 //!   [`HostError::BotViolation`] 中止。
-//! - **M0 占位元数据**：[`M0_RULESET_HASH`] / [`M0_MAP_HASH`] 为常量占位，
-//!   Task 8 `ruleset.rs` / Task 13 `--map` 接管真哈希。
+//! - **M0 占位元数据**：[`M0_MAP_HASH`] 为常量占位，Task 13 `--map` 接管真哈希；
+//!   `ruleset_hash` 已走真哈希 [`m0_ruleset_hash`]（[`crate::ruleset::Ruleset::hash`]，
+//!   含数值换算常量）。
 
 use std::fmt;
 use std::path::Path;
 
 use protocol::{EconomySummary, Observation, PlayerCommand, PlayerId};
 
-use crate::engine::{Engine, EngineConfig, InitError, Ruleset};
+use crate::engine::{Engine, EngineConfig, InitError};
 use crate::intake::SubmitError;
 use crate::log::{CommandLog, LogError, LogMeta};
+use crate::ruleset::Ruleset;
 use crate::session::Session;
 use crate::state::MapState;
 
 /// 引擎版本（握手与日志头 `engine_version` 同一口径）。
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// M0 占位规则集哈希（Task 8 `ruleset.rs` 接管真哈希；规则变更须连带变更）。
-pub const M0_RULESET_HASH: &str = "ruleset-empty";
 /// M0 占位地图哈希（Task 13 `--map` 接管真哈希）。
 pub const M0_MAP_HASH: &str = "map-empty";
 
@@ -46,13 +46,19 @@ pub fn m0_rules() -> Ruleset {
     Ruleset::default()
 }
 
-/// M0 日志头部元数据（seed + 空地图/空规则占位哈希 + 协议换算口径）。
+/// M0 空规则集的 `ruleset_hash`（[`Ruleset::hash`]，含数值换算常量）——
+/// 握手/日志头口径；与 [`m0_rules`] 构造的引擎同源。
+pub fn m0_ruleset_hash() -> String {
+    m0_rules().hash()
+}
+
+/// M0 日志头部元数据（seed + 空地图占位哈希 + 真规则集哈希 + 协议换算口径）。
 /// `unit_table_version` 固定 1（HP/资金/坐标换算契约版本，见 [`crate::log`]）。
 pub fn m0_meta(seed: u64, cfg: &EngineConfig) -> LogMeta {
     LogMeta {
         seed,
         engine_version: ENGINE_VERSION.to_string(),
-        ruleset_hash: M0_RULESET_HASH.to_string(),
+        ruleset_hash: m0_ruleset_hash(),
         map_hash: M0_MAP_HASH.to_string(),
         tick_hz: cfg.tick_hz,
         coord_scale: protocol::COORD_SCALE as u32,

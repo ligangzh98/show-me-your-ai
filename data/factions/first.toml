@@ -1,0 +1,110 @@
+# 第一阵营规则数据表（第一版单张表）。
+#
+# 数值语义契约（规则变更 = 确定性破坏性变更）：
+# - 一律整数、无浮点；power 符号约定：正 = 供电、负 = 耗电。
+# - can_deploy + produces_conyard = 「CanDeploy → 建造厂」类（MCV 类，部署得建造厂）；
+#   is_conyard = 建造厂本体。两者构成「建造手段」枚举锚点（engine::ruleset::BuildMethod），
+#   地图初始实体校验与击溃判定（Task 16）同源复用。
+# - name 仅供人读并参与字段校验（加载器拒绝未知字段/缺字段，防拼写静默失效），
+#   不进 ruleset_hash；其余字段全部计入 ruleset_hash（含换算常量，见 engine::ruleset）。
+
+[[items]]
+id = 1
+name = "mcv"
+footprint = [2, 2]
+hp = 1000
+cost = 2000
+power = 0
+can_deploy = true
+produces_conyard = true
+is_conyard = false
+
+[[items]]
+id = 2
+name = "conyard"
+footprint = [3, 2]
+hp = 1500
+cost = 2000
+power = 0
+can_deploy = false
+produces_conyard = false
+is_conyard = true
+
+[[items]]
+id = 3
+name = "power_plant"
+footprint = [2, 2]
+hp = 750
+cost = 600
+power = 100
+can_deploy = false
+produces_conyard = false
+is_conyard = false
+
+[[items]]
+id = 4
+name = "refinery"
+footprint = [3, 2]
+hp = 900
+cost = 2000
+power = -50
+can_deploy = false
+produces_conyard = false
+is_conyard = false
+
+[[items]]
+id = 5
+name = "miner"
+footprint = [1, 1]
+hp = 600
+cost = 1400
+power = 0
+can_deploy = false
+produces_conyard = false
+is_conyard = false
+
+[[items]]
+id = 6
+name = "barracks"
+footprint = [2, 2]
+hp = 800
+cost = 500
+power = -20
+can_deploy = false
+produces_conyard = false
+is_conyard = false
+
+[[items]]
+id = 7
+name = "war_factory"
+footprint = [3, 2]
+hp = 1000
+cost = 2000
+power = -30
+can_deploy = false
+produces_conyard = false
+is_conyard = false
+
+[[items]]
+id = 8
+name = "infantry"
+footprint = [1, 1]
+hp = 125
+cost = 200
+power = 0
+can_deploy = false
+produces_conyard = false
+is_conyard = false
+weapon = { damage = 15, range = 4, cooldown_ticks = 24 }
+
+[[items]]
+id = 9
+name = "vehicle"
+footprint = [1, 1]
+hp = 300
+cost = 700
+power = 0
+can_deploy = false
+produces_conyard = false
+is_conyard = false
+weapon = { damage = 30, range = 5, cooldown_ticks = 30 }

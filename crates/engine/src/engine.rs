@@ -28,6 +28,7 @@ use protocol::{PlayerCommand, PlayerId};
 use crate::hash::hash_state;
 use crate::intake::{self, NoOpRecord, PendingMap};
 use crate::rng::RngState;
+use crate::ruleset::Ruleset;
 use crate::session::Session;
 use crate::state::{MapState, WorldState};
 
@@ -46,11 +47,6 @@ impl Default for EngineConfig {
         EngineConfig { tick_hz: 20, cmd_cap_per_tick: 256, soft_timeout_ticks: 24_000 }
     }
 }
-
-/// 规则集占位。Task 8 在 `ruleset.rs` 建真表（`ItemId → {footprint, hp, cost, power, ...}`）
-/// 并接管此类型；本任务只按 [`Engine::new`] 签名持有，不消费任何字段。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Ruleset {}
 
 /// 引擎构造失败。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

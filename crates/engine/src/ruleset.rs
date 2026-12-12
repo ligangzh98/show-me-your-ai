@@ -1,0 +1,268 @@
+//! 规则数据表：`ItemId → 条目定义` + 数值换算常量，TOML 加载与 `ruleset_hash`。
+//!
+//! # 语义契约（规则变更 = 确定性破坏性变更）
+//!
+//! - **权威数值禁浮点**：条目字段一律整数（`i64`/`u32`/`bool`）；容器用
+//!   [`BTreeMap`]（`ItemId` 升序即编码序，无哈希表迭代）。
+//! - **`ruleset_hash` 覆盖全部条目字段 + 数值换算常量**（[`Ruleset::coord_scale`] /
+//!   [`Ruleset::hp_scale`] / [`Ruleset::money_scale`] / [`Ruleset::tick_hz`]）：
+//!   换算常量变更即规则破坏性变更，哈希必须变——握手/日志头靠它防
+//!   「Bot 按旧规则写、引擎按新规则跑」（Task 6 移交点验，测试
+//!   `test_ruleset_hash_includes_scale_constants` 钉死）。
+//! - **`power` 符号约定**：正 = 供电、负 = 耗电。
+//! - **[`BuildMethod`]（建造手段枚举）是同源锚点**：地图初始实体校验
+//!   （[`crate::map::validate_map`]）与击溃判定（Task 16）共用同一判定——
+//!   `CanDeploy → 建造厂` 类 = [`BuildMethod::DeployableFactory`]。
+//! - TOML 加载**拒绝未知字段/缺字段**（防拼写静默失效）；`name` 仅供人读，
+//!   不进哈希。
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use protocol::ItemId;
+
+/// 占地（宽, 高），单位：格。≥ 1×1。
+pub type Footprint = (u32, u32);
+
+/// 武器条目（第一版最小集：伤害/射程/冷却，全整数）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeaponDef {
+    /// 每次命中伤害（HP 原始单位，`HP_SCALE` 换算见 [`Ruleset::hp_scale`]）。
+    pub damage: i64,
+    /// 射程（格）。
+    pub range: i64,
+    /// 攻击冷却（tick）。
+    pub cooldown_ticks: u64,
+}
+
+/// 建造手段类别（击溃判定 Task 16 复用锚点）：能产出/即为建造厂的条目。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BuildMethod {
+    /// 机动基地车类：`can_deploy && produces_conyard`，部署得建造厂。
+    DeployableFactory,
+    /// 建造厂本体：`is_conyard`。
+    Conyard,
+}
+
+/// 单条目定义（第一版字段集；新增字段必须同步 [`Ruleset::hash`] 编码）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemDef {
+    /// 占地（宽, 高）。
+    pub footprint: Footprint,
+    /// 满血血量（原始单位整数）。
+    pub hp: i64,
+    /// 造价（资金原始单位）。
+    pub cost: i64,
+    /// 电力（正 = 供电、负 = 耗电）。
+    pub power: i64,
+    /// 可执行部署指令。
+    pub can_deploy: bool,
+    /// 部署后得到建造厂（与 [`Self::can_deploy`] 同真 = `CanDeploy → 建造厂` 类）。
+    pub produces_conyard: bool,
+    /// 本体即建造厂。
+    pub is_conyard: bool,
+    /// 武器（无则 None）。
+    pub weapon: Option<WeaponDef>,
+}
+
+impl ItemDef {
+    /// 建造手段类别（[`BuildMethod`]）；非建造手段返回 `None`。
+    pub fn build_method(&self) -> Option<BuildMethod> {
+        if self.is_conyard {
+            Some(BuildMethod::Conyard)
+        } else if self.can_deploy && self.produces_conyard {
+            Some(BuildMethod::DeployableFactory)
+        } else {
+            None
+        }
+    }
+}
+
+/// 默认逻辑 tick 速率（与 [`crate::engine::EngineConfig::default`] 同口径）。
+pub const DEFAULT_TICK_HZ: u32 = 20;
+
+/// 规则集：条目表 + 数值换算常量。权威数值口径经 [`Ruleset::hash`] 对外承诺。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ruleset {
+    /// 条目表（`ItemId` 升序即编码序）。
+    pub items: BTreeMap<ItemId, ItemDef>,
+    /// 坐标换算（每格定点单位数；默认 [`protocol::COORD_SCALE`]）。
+    pub coord_scale: i64,
+    /// 血量换算（默认 [`protocol::HP_SCALE`]）。
+    pub hp_scale: i64,
+    /// 资金换算（默认 [`protocol::MONEY_SCALE`]）。
+    pub money_scale: i64,
+    /// 逻辑 tick 速率（默认 [`DEFAULT_TICK_HZ`]）。
+    pub tick_hz: u32,
+}
+
+impl Default for Ruleset {
+    fn default() -> Self {
+        Ruleset {
+            items: BTreeMap::new(),
+            coord_scale: protocol::COORD_SCALE,
+            hp_scale: protocol::HP_SCALE,
+            money_scale: protocol::MONEY_SCALE,
+            tick_hz: DEFAULT_TICK_HZ,
+        }
+    }
+}
+
+/// 规则表加载/校验失败。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RulesetError {
+    /// TOML 解析失败或类型不符。
+    Parse(String),
+    /// 条目 ID 重复。
+    DuplicateItem { item: ItemId },
+    /// 条目定义非法（footprint < 1×1、hp ≤ 0、cost < 0 等）。
+    InvalidDef { item: ItemId, reason: &'static str },
+}
+
+impl fmt::Display for RulesetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RulesetError::Parse(e) => write!(f, "规则表解析失败: {e}"),
+            RulesetError::DuplicateItem { item } => write!(f, "条目 ID 重复: {item}"),
+            RulesetError::InvalidDef { item, reason } => write!(f, "条目 {item} 定义非法: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for RulesetError {}
+
+// ---- TOML 文件 schema（私有；拒绝未知字段/缺字段，防拼写静默失效）----
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RulesetFile {
+    #[serde(default)]
+    items: Vec<ItemFile>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemFile {
+    id: ItemId,
+    /// 仅供人读与字段校验（缺字段/拼错即拒载），不进哈希、不消费。
+    #[allow(dead_code)]
+    name: String,
+    footprint: (u32, u32),
+    hp: i64,
+    cost: i64,
+    power: i64,
+    #[serde(default)]
+    can_deploy: bool,
+    #[serde(default)]
+    produces_conyard: bool,
+    #[serde(default)]
+    is_conyard: bool,
+    #[serde(default)]
+    weapon: Option<WeaponFile>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WeaponFile {
+    damage: i64,
+    range: i64,
+    cooldown_ticks: u64,
+}
+
+impl Ruleset {
+    /// 从 TOML 文本加载条目表（换算常量取协议常量口径）。
+    pub fn from_toml(text: &str) -> Result<Ruleset, RulesetError> {
+        let file: RulesetFile =
+            toml::from_str(text).map_err(|e| RulesetError::Parse(e.to_string()))?;
+        let mut rules = Ruleset::default();
+        for it in file.items {
+            let item = it.id;
+            if rules.items.contains_key(&item) {
+                return Err(RulesetError::DuplicateItem { item });
+            }
+            if it.footprint.0 == 0 || it.footprint.1 == 0 {
+                return Err(RulesetError::InvalidDef { item, reason: "footprint 必须 ≥ 1×1" });
+            }
+            if it.hp <= 0 {
+                return Err(RulesetError::InvalidDef { item, reason: "hp 必须 > 0" });
+            }
+            if it.cost < 0 {
+                return Err(RulesetError::InvalidDef { item, reason: "cost 不得为负" });
+            }
+            rules.items.insert(
+                item,
+                ItemDef {
+                    footprint: it.footprint,
+                    hp: it.hp,
+                    cost: it.cost,
+                    power: it.power,
+                    can_deploy: it.can_deploy,
+                    produces_conyard: it.produces_conyard,
+                    is_conyard: it.is_conyard,
+                    weapon: it.weapon.map(|w| WeaponDef {
+                        damage: w.damage,
+                        range: w.range,
+                        cooldown_ticks: w.cooldown_ticks,
+                    }),
+                },
+            );
+        }
+        Ok(rules)
+    }
+
+    /// `ruleset_hash`（blake3 小写十六进制）：覆盖**全部条目字段 + 数值换算常量**。
+    ///
+    /// 编码与 [`crate::hash::hash_state`] 同纪律（定长大端 + 个数前缀，键序 =
+    /// `BTreeMap` 自然序）；改编码结构必须同步改域分隔前缀 `RULESET_DOMAIN`。
+    pub fn hash(&self) -> String {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(RULESET_DOMAIN);
+        put_i64(&mut out, self.coord_scale);
+        put_i64(&mut out, self.hp_scale);
+        put_i64(&mut out, self.money_scale);
+        put_u32(&mut out, self.tick_hz);
+        put_u64(&mut out, self.items.len() as u64);
+        for (id, def) in &self.items {
+            put_u32(&mut out, *id);
+            put_u32(&mut out, def.footprint.0);
+            put_u32(&mut out, def.footprint.1);
+            put_i64(&mut out, def.hp);
+            put_i64(&mut out, def.cost);
+            put_i64(&mut out, def.power);
+            put_bool(&mut out, def.can_deploy);
+            put_bool(&mut out, def.produces_conyard);
+            put_bool(&mut out, def.is_conyard);
+            match &def.weapon {
+                None => put_bool(&mut out, false),
+                Some(w) => {
+                    put_bool(&mut out, true);
+                    put_i64(&mut out, w.damage);
+                    put_i64(&mut out, w.range);
+                    put_u64(&mut out, w.cooldown_ticks);
+                }
+            }
+        }
+        blake3::hash(&out).to_hex().to_string()
+    }
+}
+
+/// 域分隔前缀：标识 `ruleset_hash` 编码结构与版本。
+const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v1";
+
+// ---- 规范化编码：定长大端（与 `hash.rs` 同纪律）----
+
+fn put_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(u8::from(v));
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
