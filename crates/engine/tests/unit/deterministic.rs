@@ -79,8 +79,8 @@ fn test_div_by_zero_flags_not_panics() {
 use std::collections::{BTreeMap, VecDeque};
 
 use engine::{
-    hash_state, DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState,
-    QueueEntry, RngState, WorldState,
+    hash_state, DeployState, Entity, ItemCategory, MapState, MinerPhase, MinerState, MoveIntegrator,
+    PlayerState, QueueEntry, RngState, WorldState,
 };
 use protocol::{CommandKind, GridPos};
 
@@ -125,23 +125,21 @@ fn entity_beta() -> Entity {
 fn baseline() -> WorldState {
     // 乱序插入：哈希必须与插入顺序无关（BTreeMap 自然键序 + 规范化编码）
     let mut players = BTreeMap::new();
-    players.insert(
-        1,
-        PlayerState {
-            funds: 4_000,
-            queue: VecDeque::from([QueueEntry { item: 6, progress: 12, total: 34 }]),
-        },
+    players.insert(1, PlayerState { funds: 4_000 });
+    players.insert(0, PlayerState { funds: 5_000 });
+    // 生产队列代表值（Task 12 + 预审修正：键 = 席位 × 类别）：席位 0 建筑队列
+    // 两条占位（FIFO 序本身是权威状态）、席位 1 步兵队列一条。
+    let mut queues = BTreeMap::new();
+    queues.insert(
+        (1, ItemCategory::Infantry),
+        VecDeque::from([QueueEntry { item: 6, progress: 12, total: 34 }]),
     );
-    players.insert(
-        0,
-        PlayerState {
-            funds: 5_000,
-            // 生产队列代表值（Task 12）：两条占位（FIFO 序本身是权威状态）。
-            queue: VecDeque::from([
-                QueueEntry { item: 4, progress: 300, total: 900 },
-                QueueEntry { item: 5, progress: 0, total: 1 },
-            ]),
-        },
+    queues.insert(
+        (0, ItemCategory::Building),
+        VecDeque::from([
+            QueueEntry { item: 4, progress: 300, total: 900 },
+            QueueEntry { item: 5, progress: 0, total: 1 },
+        ]),
     );
     let mut entities = BTreeMap::new();
     entities.insert(7, entity_alpha());
@@ -150,6 +148,7 @@ fn baseline() -> WorldState {
         tick: 42,
         rng: RngState(0xDEAD_BEEF_CAFE_F00D),
         players,
+        queues,
         entities,
         map: MapState {
             cells: vec![0, 1, 2, 255, 7],
@@ -172,22 +171,19 @@ fn test_hash_changes_on_any_authoritative_field() {
     assert_eq!(h0, hash_state(&baseline()), "同状态必须同哈希");
     // 插入顺序无关：升序构造同一状态 → 同哈希
     let mut players = BTreeMap::new();
-    players.insert(
-        0,
-        PlayerState {
-            funds: 5_000,
-            queue: VecDeque::from([
-                QueueEntry { item: 4, progress: 300, total: 900 },
-                QueueEntry { item: 5, progress: 0, total: 1 },
-            ]),
-        },
+    players.insert(0, PlayerState { funds: 5_000 });
+    players.insert(1, PlayerState { funds: 4_000 });
+    let mut queues = BTreeMap::new();
+    queues.insert(
+        (0, ItemCategory::Building),
+        VecDeque::from([
+            QueueEntry { item: 4, progress: 300, total: 900 },
+            QueueEntry { item: 5, progress: 0, total: 1 },
+        ]),
     );
-    players.insert(
-        1,
-        PlayerState {
-            funds: 4_000,
-            queue: VecDeque::from([QueueEntry { item: 6, progress: 12, total: 34 }]),
-        },
+    queues.insert(
+        (1, ItemCategory::Infantry),
+        VecDeque::from([QueueEntry { item: 6, progress: 12, total: 34 }]),
     );
     let mut entities = BTreeMap::new();
     entities.insert(3, entity_beta());
@@ -196,6 +192,7 @@ fn test_hash_changes_on_any_authoritative_field() {
         tick: 42,
         rng: RngState(0xDEAD_BEEF_CAFE_F00D),
         players,
+        queues,
         entities,
         map: MapState {
             cells: vec![0, 1, 2, 255, 7],
@@ -220,7 +217,7 @@ fn test_hash_changes_on_any_authoritative_field() {
     assert_ne!(hash_state(&w), h0, "player.funds 必须进哈希");
 
     let mut w = base.clone();
-    w.players.insert(2, PlayerState { funds: 0, queue: VecDeque::new() });
+    w.players.insert(2, PlayerState { funds: 0 });
     assert_ne!(hash_state(&w), h0, "玩家集合（键/基数）必须进哈希");
 
     let mut w = base.clone();
@@ -453,40 +450,51 @@ fn test_miner_state_and_ore_reserves_in_state_hash() {
     assert_ne!(hash_state(&w), h0, "ore_amounts 坐标符号位必须进哈希");
 }
 
-/// 规约 M0-UNIT 3（Task 12 扩展）：生产队列（各队列的 item/进度/总量）、
-/// `pending_placement`（完成未放置建筑）与 `next_entity_id`（实体 id 分配水位）
-/// 都是权威字段，必须进哈希——逐字段扰动必变，队列 FIFO 序与完成序（Vec 序）
-/// 同样是权威状态（顺序变化必变哈希）。
+/// 规约 M0-UNIT 3（Task 12 扩展 + 预审修正）：生产队列（键 = 席位 × 类别、
+/// 各队列的 item/进度/总量）、`pending_placement`（完成未放置建筑）与
+/// `next_entity_id`（实体 id 分配水位）都是权威字段，必须进哈希——逐字段扰动
+/// 必变，队列 FIFO 序与完成序（Vec 序）同样是权威状态（顺序变化必变哈希）。
 #[test]
 fn test_production_queue_and_pending_placement_in_state_hash() {
-    let base = baseline(); // 席位 0 两条队列条目 + pending 两条 + 水位 9
+    let base = baseline(); // 席位 0 建筑队列两条 + 席位 1 步兵队列一条 + pending 两条 + 水位 9
     let h0 = hash_state(&base);
 
     // ---- 队列条目逐字段（item / 进度 / 总量）----
     let mut w = base.clone();
-    w.players.get_mut(&0).unwrap().queue[0].item += 1;
+    w.queues.get_mut(&(0, ItemCategory::Building)).unwrap()[0].item += 1;
     assert_ne!(hash_state(&w), h0, "queue.item 必须进哈希");
 
     let mut w = base.clone();
-    w.players.get_mut(&0).unwrap().queue[0].progress += 1;
+    w.queues.get_mut(&(0, ItemCategory::Building)).unwrap()[0].progress += 1;
     assert_ne!(hash_state(&w), h0, "queue.progress 必须进哈希");
 
     let mut w = base.clone();
-    w.players.get_mut(&0).unwrap().queue[0].total += 1;
+    w.queues.get_mut(&(0, ItemCategory::Building)).unwrap()[0].total += 1;
     assert_ne!(hash_state(&w), h0, "queue.total 必须进哈希");
 
     // ---- 队列基数与生产序（FIFO 序即权威状态）----
     let mut w = base.clone();
-    w.players.get_mut(&0).unwrap().queue.pop_front();
+    w.queues.get_mut(&(0, ItemCategory::Building)).unwrap().pop_front();
     assert_ne!(hash_state(&w), h0, "队列基数（出队）必须进哈希");
 
     let mut w = base.clone();
-    w.players.get_mut(&1).unwrap().queue.clear();
+    w.queues.remove(&(1, ItemCategory::Infantry));
     assert_ne!(hash_state(&w), h0, "空/非空队列区分必须进哈希");
 
     let mut w = base.clone();
-    w.players.get_mut(&0).unwrap().queue.swap(0, 1);
+    w.queues.get_mut(&(0, ItemCategory::Building)).unwrap().swap(0, 1);
     assert_ne!(hash_state(&w), h0, "队列 FIFO 序必须进哈希");
+
+    // ---- 队列键 = (席位, 类别)：类别键/席位键都必须进哈希（同条目换键必变）----
+    let mut w = base.clone();
+    let entry = w.queues.remove(&(0, ItemCategory::Building)).unwrap();
+    w.queues.insert((0, ItemCategory::Vehicle), entry);
+    assert_ne!(hash_state(&w), h0, "队列类别键必须进哈希");
+
+    let mut w = base.clone();
+    let entry = w.queues.remove(&(1, ItemCategory::Infantry)).unwrap();
+    w.queues.insert((0, ItemCategory::Infantry), entry);
+    assert_ne!(hash_state(&w), h0, "队列席位键必须进哈希");
 
     // ---- pending_placement：条目值 / 完成序 / 基数 ----
     let mut w = base.clone();
@@ -522,10 +530,11 @@ fn test_log_cursor_not_in_world_hash() {
     // 编译期：若 hash_state 签名含游标参数，本行无法编译
     let h: [u8; 32] = hash_state(&w);
 
-    // 编译期：穷举解构证明 WorldState 恰有这七个字段、无日志游标
-    let WorldState { tick, rng, players, entities, map, pending_placement, next_entity_id } = w;
+    // 编译期：穷举解构证明 WorldState 恰有这八个字段、无日志游标
+    let WorldState { tick, rng, players, queues, entities, map, pending_placement, next_entity_id } =
+        w;
     let RngState(_rng_state) = rng;
-    let _ = (tick, players, map, pending_placement, next_entity_id);
+    let _ = (tick, players, queues, map, pending_placement, next_entity_id);
     let e = entities.get(&3).unwrap();
     let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _, deploy: _, miner: _ } = e;
     let MoveIntegrator { path_param: _, remainder: _ } = move_int;
@@ -559,14 +568,19 @@ fn assert_no_float<T: NoFloat>(_: &T) {}
 fn test_forbid_float_in_authoritative_state() {
     // (1) 编译期：逐字段整数约束
     let w = baseline();
-    let WorldState { tick, rng, players, entities, map, pending_placement, next_entity_id } = w;
+    let WorldState { tick, rng, players, queues, entities, map, pending_placement, next_entity_id } =
+        w;
     assert_no_float(&tick);
     assert_no_float(&next_entity_id);
     let RngState(rng_state) = rng;
     assert_no_float(&rng_state);
     for p in players.values() {
-        let PlayerState { funds, queue } = p;
+        let PlayerState { funds } = p;
         assert_no_float(funds);
+    }
+    // 生产队列：键 = (席位 u8, 类别枚举) + 条目整数字段。
+    for ((player, _category), queue) in &queues {
+        assert_no_float(player);
         for q in queue {
             let QueueEntry { item, progress, total } = q;
             assert_no_float(item);

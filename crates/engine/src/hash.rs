@@ -2,8 +2,9 @@
 //!
 //! # 语义契约（编码变更 = 回放/校验破坏性变更）
 //!
-//! - 覆盖 [`WorldState`] 的**全部**权威字段：tick、RNG 状态、玩家（含**生产队列**
-//!   [`QueueEntry`] item/进度/总量与 FIFO 序）、实体（含移动积分器余数、**部署状态**
+//! - 覆盖 [`WorldState`] 的**全部**权威字段：tick、RNG 状态、玩家、**生产队列**
+//!   （[`WorldState::queues`] 按「席位 × 类别」键控，键与 [`QueueEntry`]
+//!   item/进度/总量及 FIFO 序都入哈希）、实体（含移动积分器余数、**部署状态**
 //!   [`DeployState`]、**矿车态** [`MinerState`]）、地图（含**矿脉储量**
 //!   [`MapState::ore_amounts`]）、**完成未放置建筑** [`WorldState::pending_placement`]
 //!   （完成序即写入序）与**实体 id 分配水位** [`WorldState::next_entity_id`]）。
@@ -17,15 +18,19 @@
 //! - 哈希 = blake3(域分隔前缀 [`DOMAIN`] ‖ 编码字节)，返回 32 字节。
 //!   改编码结构必须同步改 [`DOMAIN`] 或升版本。
 
-use protocol::{CommandKind, Fixed, GridPos};
+use std::collections::{BTreeMap, VecDeque};
 
+use protocol::{CommandKind, Fixed, GridPos, PlayerId};
+
+use crate::ruleset::ItemCategory;
 use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, QueueEntry, WorldState};
 
 /// 域分隔前缀：标识编码结构与版本（`DeployState` 增 `from_item` 载荷 → v2；
 /// 增 `Entity.miner` 矿车态与 `MapState.ore_amounts` 矿脉储量 → v3；
 /// 增 `PlayerState.queue` 生产队列、`WorldState.pending_placement`/`next_entity_id`
-/// → v4）。
-const DOMAIN: &[u8] = b"ra2-world-state-v4";
+/// → v4；生产队列改「席位 × 类别」键控（`PlayerState.queue` 移为
+/// `WorldState.queues`，键含 `ItemCategory`）→ v5）。
+const DOMAIN: &[u8] = b"ra2-world-state-v5";
 
 /// 权威状态哈希（blake3，32 字节）。
 pub fn hash_state(state: &WorldState) -> [u8; 32] {
@@ -173,13 +178,32 @@ fn put_queue_entry(out: &mut Vec<u8>, q: &QueueEntry) {
     put_u64(out, q.total);
 }
 
+/// 类别编码标签（Building = 0 / Infantry = 1 / Vehicle = 2；与
+/// [`crate::ruleset`] 的 `ruleset_hash` 同口径）。
+fn put_item_category(out: &mut Vec<u8>, c: &ItemCategory) {
+    put_u8(out, match c {
+        ItemCategory::Building => 0,
+        ItemCategory::Infantry => 1,
+        ItemCategory::Vehicle => 2,
+    });
+}
+
+/// 生产队列（键 = `(PlayerId, ItemCategory)`，BTreeMap 迭代即自然键序）；
+/// VecDeque 迭代即写入序（生产 FIFO 序——顺序本身是权威状态）。
+fn put_queues(out: &mut Vec<u8>, q: &BTreeMap<(PlayerId, ItemCategory), VecDeque<QueueEntry>>) {
+    put_u64(out, q.len() as u64);
+    for ((player, cat), entries) in q {
+        put_u8(out, *player);
+        put_item_category(out, cat);
+        put_u64(out, entries.len() as u64);
+        for e in entries {
+            put_queue_entry(out, e);
+        }
+    }
+}
+
 fn put_player(out: &mut Vec<u8>, p: &PlayerState) {
     put_i64(out, p.funds);
-    // VecDeque 迭代即写入序（生产 FIFO 序——顺序本身是权威状态）
-    put_u64(out, p.queue.len() as u64);
-    for e in &p.queue {
-        put_queue_entry(out, e);
-    }
 }
 
 fn put_move_int(out: &mut Vec<u8>, m: &MoveIntegrator) {
@@ -221,6 +245,8 @@ fn put_world(out: &mut Vec<u8>, w: &WorldState) {
         put_u8(out, *id);
         put_player(out, p);
     }
+    // 生产队列：键 = (PlayerId, ItemCategory) 自然键序（席位 × 类别）
+    put_queues(out, &w.queues);
     // BTreeMap 迭代即 EntityId 升序
     put_u64(out, w.entities.len() as u64);
     for (id, e) in &w.entities {

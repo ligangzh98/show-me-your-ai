@@ -3,8 +3,11 @@
 //!
 //! # 语义契约（规则变更 = 确定性破坏性变更）
 //!
-//! - **按席位单队列（第一版定案）**：每席位**一条** FIFO（[`PlayerState::queue`]，
-//!   兵营/车厂/建造厂**共享**），逐 tick 只推进**队首**一条（一次只产一件）。
+//! - **队列按「席位 × 类别」键控（预审修正定案）**：[`WorldState::queues`] 键 =
+//!   `(PlayerId, ItemCategory)`——RA2 口径建筑/步兵/载具各一条侧栏队列、**独立
+//!   并行推进**（杀电厂不取消造到 90% 的坦克）；值 = 该类别 FIFO（v1 保留
+//!   逐类别 `VecDeque`，逐 tick 只推进**队首**一条）。**不变量：键存在 ⟺ 队列
+//!   非空**（完成/取消清空即移除键）。
 //! - **进度单位 = ‰资金**：[`apply_enqueue`] 一次性扣**全款**（设计「建造与生产
 //!   消耗资金」），条目 `total = max(cost × 1000, 1)`；[`tick_production`] 每 tick
 //!   队首 `progress += production_speed_permille`（[`crate::economy::power`]，
@@ -12,8 +15,9 @@
 //!   `total`。低电调制**含建筑生产**（电厂自身建造同罚）；防御 `.max(1)` 保证
 //!   「进度永不归零」硬约束（非零下限，[`Ruleset::low_power_floor_permille`]）。
 //! - **完成语义（模型定案：普通建筑无「建造中」态）**：
-//!   - **建筑**（v1 判别 = 占地 > 1×1；数据形态约定：单位恒 1×1、建筑 ≥ 2×2，
-//!     规则表加类别字段后换真判别——规则破坏性变更）→
+//!   - **建筑**（判别 = 显式 [`crate::ruleset::ItemCategory`]，`category ==
+//!     Building`——**废弃 footprint > 1×1 启发式**，2×2 单位 / 1×1 建筑各自
+//!     走对分支）→
 //!     [`WorldState::pending_placement`] 追加 `(席位, 条目)`（完成未放置；
 //!     **不是建造手段**、不否决 rout——Task 16 判定口径）→ [`apply_place`]
 //!     **放置即完成**（满血、普通建筑 `deploy: None`）。放置生效的建筑自
@@ -23,16 +27,19 @@
 //!     （v1 占位集结点，无实体 → (0, 0)；真实出兵点/集结点随移动/寻路接线）；
 //!     `miner`/`deploy` 初值走 [`initial_miner_state`]/[`initial_deploy_state`]
 //!     建不变量（`Some ⟺` 条目能力有值）。
-//! - **建筑被毁退款（设计默认规约）**：[`on_building_destroyed`] 取消该席位队列
-//!   （全部条目）并**按剩余进度比例退款** `refund = cost × (total − progress) / total`
-//!   （trunc，i128 中间值防溢出、饱和收口——协议溢出纪律）。**必须在实体移除前
-//!   调用**（需按 `id` 解析归属席位）；实体已不在 → 防御性无操作。v1 只对建筑
-//!   （占地 > 1×1）生效，单位被毁**不**取消队列。
+//! - **生产建筑被毁退款（设计默认规约；「队列」= 该生产建筑所产类别的队列）**：
+//!   [`on_building_destroyed`] 查被毁实体条目的 [`crate::ruleset::ItemDef::produces`]
+//!   → 取消**该类别**队列（该席位）并**按剩余进度比例退款**
+//!   `refund = cost × (total − progress) / total`（trunc，i128 中间值防溢出、
+//!   饱和收口——协议溢出纪律）；`produces == None` 的被毁实体（非生产建筑/单位）
+//!   **不触碰任何队列**（杀电厂不取消造到 90% 的坦克）。**必须在实体移除前
+//!   调用**（需按 `id` 解析归属席位）；实体已不在 → 防御性无操作。
 //! - **第一版禁产建造手段类**（设计：数据校验禁生产项产出第二基地车/第二建造厂）：
 //!   [`apply_enqueue`] 拒绝 [`crate::ruleset::BuildMethod`] 类条目
 //!   （[`CmdError::NotProducible`]）。校验失败一律整体拒绝、绝不动世界。
-//! - **确定性**：席位按 `PlayerId` 升序推进；无随机、无浮点、不读 RNG
-//!   （RNG 由 `Engine::step` 独占推进）。队列（item/进度/总量与 FIFO 序）、
+//! - **确定性**：队列按 `(PlayerId, ItemCategory)` 键升序推进（席位按 `PlayerId`
+//!   升序、同席位按类别升序）；无随机、无浮点、不读 RNG
+//!   （RNG 由 `Engine::step` 独占推进）。队列（键 + item/进度/总量与 FIFO 序）、
 //!   `pending_placement`（完成序）、`next_entity_id`（id 分配水位）均为权威状态、
 //!   入状态哈希（[`crate::hash`]）。
 
@@ -44,19 +51,13 @@ use crate::deploy::{initial_deploy_state, CmdError};
 use crate::economy::mining::initial_miner_state;
 use crate::economy::power::{production_speed_permille, PowerState};
 use crate::map::{can_place, MapData};
-use crate::ruleset::{ItemDef, Ruleset};
+use crate::ruleset::{ItemCategory, ItemDef, Ruleset};
 use crate::state::{MoveIntegrator, QueueEntry, WorldState};
 
 /// 生产总量换算：进度单位 = ‰资金（`total = max(cost × 1000, 1)`）。
 /// 全速（1000‰/tick）1 tick 推进 1 资金当量、`cost` tick 完成；下限 250‰ → 4 倍时长。
 fn entry_total(cost: i64) -> u64 {
     u64::try_from(cost).unwrap_or(u64::MAX).saturating_mul(1000).max(1)
-}
-
-/// v1 建筑/单位判别：占地 > 1×1 = 建筑（数据形态约定：单位恒 1×1、建筑 ≥ 2×2；
-/// 规则表加类别字段后换真判别——规则破坏性变更）。
-fn is_structure(def: &ItemDef) -> bool {
-    def.footprint.0 > 1 || def.footprint.1 > 1
 }
 
 /// 实体 id 分配（[`WorldState::next_entity_id`] 水位只前进，防 id 复用 ABA）：
@@ -107,11 +108,12 @@ fn create_entity(
     id
 }
 
-/// 入队生产（`Build`/`Train` 指令的应用入口；第一版共享席位单队列）。
+/// 入队生产（`Build`/`Train` 指令的应用入口；队列按「席位 × 类别」键控——
+/// 条目进 `(player, def.category)` 队列）。
 ///
 /// 校验顺序写死（失败整体拒绝、绝不动世界）：席位存在 → 条目存在 →
 /// **非建造手段类**（[`CmdError::NotProducible`]，第一版禁产第二基地）→
-/// 资金足够（[`CmdError::InsufficientFunds`]）→ 一次性扣全款、追加队尾。
+/// 资金足够（[`CmdError::InsufficientFunds`]）→ 一次性扣全款、追加该类别队尾。
 /// 条目 `total = max(cost × 1000, 1)`（‰资金进度单位，见模块契约）。
 pub fn apply_enqueue(
     world: &mut WorldState,
@@ -124,56 +126,69 @@ pub fn apply_enqueue(
         return Err(CmdError::NotProducible { item });
     }
     let cost = def.cost;
-    let p = world.players.get_mut(&player).ok_or(CmdError::NoSuchPlayer { player })?;
-    if p.funds < cost {
-        return Err(CmdError::InsufficientFunds { player });
+    let category = def.category;
+    {
+        let p = world.players.get_mut(&player).ok_or(CmdError::NoSuchPlayer { player })?;
+        if p.funds < cost {
+            return Err(CmdError::InsufficientFunds { player });
+        }
+        p.funds -= cost;
     }
-    p.funds -= cost;
-    p.queue.push_back(QueueEntry { item, progress: 0, total: entry_total(cost) });
+    world
+        .queues
+        .entry((player, category))
+        .or_default()
+        .push_back(QueueEntry { item, progress: 0, total: entry_total(cost) });
     Ok(())
 }
 
 /// 生产队列步进（`Engine::step` ③ 模拟步进阶段，取 ② 电力结算值调制）。
 ///
-/// 席位按 `PlayerId` 升序推进；每席位每 tick 只推进**队首**一条，
-/// `progress += production_speed_permille`（钳 `total`）；达标即出队完成：
-/// 建筑 → [`WorldState::pending_placement`] 追加；单位 → 创建 [`Entity`]
-/// （出兵点 = 席位最小 `EntityId` 实体锚点格）。条目缺失规则表属不变量违例，
+/// 队列按 `(PlayerId, ItemCategory)` 键升序推进（席位升序、同席位类别升序）；
+/// 每条类别队列每 tick 只推进**队首**一条，`progress += production_speed_permille`
+/// （钳 `total`）；达标即出队完成：建筑（`category == Building`）→
+/// [`WorldState::pending_placement`] 追加；单位 → 创建 [`Entity`]
+/// （出兵点 = 席位最小 `EntityId` 实体锚点格）。队列清空即移除键
+/// （「键存在 ⟺ 队列非空」不变量）。条目缺失规则表属不变量违例，
 /// 防御性丢弃不 panic（确定性不破坏）。
 pub fn tick_production(
     world: &mut WorldState,
     rules: &Ruleset,
     power: &BTreeMap<PlayerId, PowerState>,
 ) {
-    let players: Vec<PlayerId> = world.players.keys().copied().collect();
-    for player in players {
+    let keys: Vec<(PlayerId, ItemCategory)> = world.queues.keys().copied().collect();
+    for key @ (player, _category) in keys {
         // 缺席位 = 无实体 = 无需求 = 充足档（power.rs 契约）。
         let speed = production_speed_permille(&power.get(&player).copied().unwrap_or_default(), rules)
             // 「进度永不归零」硬约束的防御收口（正常口径由非零下限保证）。
             .max(1) as u64;
         let done = {
-            let Some(p) = world.players.get_mut(&player) else { continue };
-            let Some(entry) = p.queue.front_mut() else { continue };
+            let Some(q) = world.queues.get_mut(&key) else { continue };
+            let Some(entry) = q.front_mut() else { continue };
             entry.progress = entry.progress.saturating_add(speed).min(entry.total);
             entry.progress >= entry.total
         };
         if !done {
             continue;
         }
-        let entry = world
-            .players
-            .get_mut(&player)
-            .and_then(|p| p.queue.pop_front())
-            .expect("队首已证存在");
+        let (entry, empty) = {
+            let q = world.queues.get_mut(&key).expect("队列已证存在");
+            let entry = q.pop_front().expect("队首已证存在");
+            (entry, q.is_empty())
+        };
+        if empty {
+            world.queues.remove(&key);
+        }
         complete_entry(world, rules, player, &entry);
     }
 }
 
-/// 完成语义：建筑 → 完成未放置（`pending_placement`）；单位 → 创建实体出兵。
+/// 完成语义：建筑（`category == Building`）→ 完成未放置（`pending_placement`）；
+/// 单位 → 创建实体出兵（判别走显式 [`ItemCategory`]，废弃 footprint 启发式）。
 fn complete_entry(world: &mut WorldState, rules: &Ruleset, player: PlayerId, entry: &QueueEntry) {
     // 条目缺失规则表属不变量违例：防御性丢弃（不生成、不退款、不 panic）。
     let Some(def) = rules.items.get(&entry.item) else { return };
-    if is_structure(def) {
+    if def.category == ItemCategory::Building {
         // 完成未放置：不是建造手段（无 DeployState 语义、不入实体表）、不否决 rout。
         world.pending_placement.push((player, entry.item));
     } else {
@@ -209,25 +224,25 @@ pub fn apply_place(
     Ok(create_entity(world, player, item, def, gx, gy))
 }
 
-/// 建筑被毁处置（设计默认规约）：**队列取消 + 按剩余进度比例退款**。
+/// 生产建筑被毁处置（设计默认规约）：**取消该建筑所产类别的队列 + 按剩余
+/// 进度比例退款**。
 ///
+/// 判别走显式 [`crate::ruleset::ItemDef::produces`]（建造厂→Building、
+/// 兵营→Infantry、车厂→Vehicle）：取消**该类别**（该席位）队列；
 /// `refund = cost × (total − progress) / total`（trunc，i128 中间值防溢出、
 /// 饱和收口——协议溢出纪律），逐条目计算、总和入账 `PlayerState::funds`。
+/// `produces == None` 的被毁实体（非生产建筑/单位）**不触碰任何队列**。
 ///
 /// **必须在实体移除前调用**（按 `id` 解析归属席位与条目；击毁边在
 /// [`crate::deploy::apply_damage`]，本钩子不负责移除实体）；实体已不在 →
-/// 防御性无操作。v1 只对**建筑**（占地 > 1×1，[`is_structure`]）生效——
-/// 单位被毁不取消队列（数据表无类别字段，同判别口径）；条目缺失规则表属
-/// 不变量违例，防御性按 0 退款。
+/// 防御性无操作；条目缺失规则表属不变量违例，防御性无 `produces` 处理
+/// （不触碰队列）。
 pub fn on_building_destroyed(world: &mut WorldState, id: EntityId, rules: &Ruleset) {
     let Some(e) = world.entities.get(&id) else { return };
     let player = e.owner;
-    let is_building = rules.items.get(&e.kind).map(is_structure).unwrap_or(false);
-    if !is_building {
-        return;
-    }
-    let Some(p) = world.players.get_mut(&player) else { return };
-    let queue = std::mem::take(&mut p.queue);
+    // 只按显式 produces 触达队列：无 produces（非生产建筑/单位）→ 不触碰。
+    let Some(category) = rules.items.get(&e.kind).and_then(|d| d.produces) else { return };
+    let Some(queue) = world.queues.remove(&(player, category)) else { return };
     let mut refund: i64 = 0;
     for entry in &queue {
         let cost = rules.items.get(&entry.item).map(|d| d.cost).unwrap_or(0);
@@ -240,5 +255,8 @@ pub fn on_building_destroyed(world: &mut WorldState, id: EntityId, rules: &Rules
         };
         refund = refund.saturating_add(r);
     }
-    p.funds = p.funds.saturating_add(refund);
+    // 席位缺失属不变量违例：队列已取消（键随取消移除），退款防御性丢弃。
+    if let Some(p) = world.players.get_mut(&player) {
+        p.funds = p.funds.saturating_add(refund);
+    }
 }

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, VecDeque};
 use protocol::{CommandKind, EntityId, Fixed, ItemId, PlayerId};
 
 use crate::rng::RngState;
+use crate::ruleset::ItemCategory;
 
 /// 部署链生命周期状态（设计「部署过渡态」**状态转移表**的代码化，Task 9）。
 ///
@@ -123,7 +124,7 @@ pub struct Entity {
     pub miner: Option<MinerState>,
 }
 
-/// 生产队列条目（权威状态；[`PlayerState::queue`] 元素，Task 12）。
+/// 生产队列条目（权威状态；[`WorldState::queues`] 元素，Task 12）。
 ///
 /// 进度单位 = **‰资金**：`total = max(cost × 1000, 1)`（入队时按规则表造价定格），
 /// 每 tick 队首 `progress += production_speed_permille`（低电调制，按席位取电力
@@ -144,9 +145,6 @@ pub struct QueueEntry {
 pub struct PlayerState {
     /// 资金（整数，`MONEY_SCALE` = 1）。
     pub funds: i64,
-    /// 席位**单生产队列**（Task 12 第一版定案：兵营/车厂/建造厂共享一条 FIFO，
-    /// 逐 tick 只推进**队首**一条；结构语义见 [`crate::economy::production`]）。
-    pub queue: VecDeque<QueueEntry>,
 }
 
 /// 地图权威状态（本任务最小字段）。
@@ -172,6 +170,13 @@ pub struct WorldState {
     pub rng: RngState,
     /// 玩家表（`BTreeMap` 自然键序，稳定）。
     pub players: BTreeMap<PlayerId, PlayerState>,
+    /// 生产队列（Task 12 修正：**按「席位 × 类别」键控**，RA2 口径建筑/步兵/
+    /// 载具各一条侧栏队列，独立推进）：键 = `(PlayerId, ItemCategory)`，
+    /// 值 = 该类别 FIFO（v1 保留逐类别 `VecDeque`，引擎逐 tick 只推进**队首**
+    /// 一条）。**不变量：键存在 ⟺ 队列非空**（完成/取消清空即移除键）。
+    /// 语义契约见 [`crate::economy::production`]；键、条目与 FIFO 序都是
+    /// 权威状态、入状态哈希。
+    pub queues: BTreeMap<(PlayerId, ItemCategory), VecDeque<QueueEntry>>,
     /// 实体表（`BTreeMap` 按 `EntityId` 排序，稳定）。
     pub entities: BTreeMap<EntityId, Entity>,
     pub map: MapState,

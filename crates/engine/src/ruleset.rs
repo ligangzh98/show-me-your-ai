@@ -11,6 +11,10 @@
 //!   新规则跑」（Task 6 移交点验，测试 `test_ruleset_hash_includes_scale_constants`、
 //!   `test_low_power_floor_ruleset_data_and_hash` 钉死）。
 //! - **`power` 符号约定**：正 = 供电、负 = 耗电。
+//! - **条目类别显式数据驱动**（[`ItemCategory`]）：`category` 是完成语义判别与
+//!   队列归属的**唯一**口径（Building → 完成未放置、其余 → 出兵建实体），
+//!   `produces` 标记生产建筑「我产哪类」（被毁按类别取消队列并退款）——
+//!   **废弃 footprint > 1×1 启发式**；两字段均入 [`Ruleset::hash`]。
 //! - **[`BuildMethod`]（建造手段枚举）是同源锚点**：地图初始实体校验
 //!   （[`crate::map::validate_map`]）与击溃判定（Task 16）共用同一判定——
 //!   凡 `build_method().is_some()` 即建造手段类（[`BuildMethod::DeployableFactory`]
@@ -46,6 +50,27 @@ pub enum BuildMethod {
     Conyard,
 }
 
+/// 生产类别（RA2 口径：建筑/步兵/载具各一条侧栏队列；队列键 = 席位 × 类别，
+/// [`crate::state::WorldState::queues`]）。
+///
+/// - [`ItemDef::category`] = 条目**自身归属类别**（完成语义判别：Building →
+///   完成未放置，其余 → 出兵创建实体；**废弃 footprint > 1×1 启发式**）；
+/// - [`ItemDef::produces`] = 生产建筑「我产哪类」（建造厂→Building、
+///   兵营→Infantry、车厂→Vehicle）：被毁时按该类别取消队列并退款
+///   （[`crate::economy::production::on_building_destroyed`]）。
+///
+/// 显式数据驱动判别（规则破坏性变更）；两字段均参与 [`Ruleset::hash`]。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemCategory {
+    /// 建筑（产出走「完成未放置 → 放置即完成」）。
+    Building,
+    /// 步兵。
+    Infantry,
+    /// 载具。
+    Vehicle,
+}
+
 /// 采矿能力条目（`MineOre`，Task 10）：容量 + 每 tick 采集量，全整数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MineOreDef {
@@ -72,6 +97,13 @@ pub struct ItemDef {
     pub produces_conyard: bool,
     /// 本体即建造厂。
     pub is_conyard: bool,
+    /// 条目自身归属类别（完成语义判别与队列归属；显式数据驱动，
+    /// **废弃 footprint > 1×1 启发式**）。
+    pub category: ItemCategory,
+    /// 生产建筑标记「我产哪类」（建造厂→Building、兵营→Infantry、车厂→Vehicle）；
+    /// 非生产建筑/单位为 `None`。被毁时按该类别取消队列并退款
+    /// （[`crate::economy::production::on_building_destroyed`]）。
+    pub produces: Option<ItemCategory>,
     /// 武器（无则 None）。
     pub weapon: Option<WeaponDef>,
     /// 精炼/回收建筑：矿车卸货点（`MineOre` 自动循环的返程目标）。
@@ -187,6 +219,11 @@ struct ItemFile {
     produces_conyard: bool,
     #[serde(default)]
     is_conyard: bool,
+    /// 条目类别（必填：判别口径显式化，缺字段/拼错即拒载）。
+    category: ItemCategory,
+    /// 生产建筑「我产哪类」（缺省 = `None` = 非生产）。
+    #[serde(default)]
+    produces: Option<ItemCategory>,
     #[serde(default)]
     weapon: Option<WeaponFile>,
     #[serde(default)]
@@ -256,6 +293,8 @@ impl Ruleset {
                     can_deploy: it.can_deploy,
                     produces_conyard: it.produces_conyard,
                     is_conyard: it.is_conyard,
+                    category: it.category,
+                    produces: it.produces,
                     weapon: it.weapon.map(|w| WeaponDef {
                         damage: w.damage,
                         range: w.range,
@@ -297,6 +336,14 @@ impl Ruleset {
             put_bool(&mut out, def.can_deploy);
             put_bool(&mut out, def.produces_conyard);
             put_bool(&mut out, def.is_conyard);
+            put_u8(&mut out, category_tag(def.category));
+            match def.produces {
+                None => put_bool(&mut out, false),
+                Some(c) => {
+                    put_bool(&mut out, true);
+                    put_u8(&mut out, category_tag(c));
+                }
+            }
             match &def.weapon {
                 None => put_bool(&mut out, false),
                 Some(w) => {
@@ -321,13 +368,27 @@ impl Ruleset {
 }
 
 /// 域分隔前缀：标识 `ruleset_hash` 编码结构与版本（条目增 `is_refinery`/`mine_ore`
-/// 载荷 → v2；顶层增 `low_power_floor_permille` 低电惩罚下限 → v3）。
-const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v3";
+/// 载荷 → v2；顶层增 `low_power_floor_permille` 低电惩罚下限 → v3；条目增
+/// `category`/`produces` 显式类别 → v4）。
+const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v4";
 
 // ---- 规范化编码：定长大端（与 `hash.rs` 同纪律）----
 
 fn put_bool(out: &mut Vec<u8>, v: bool) {
     out.push(u8::from(v));
+}
+
+fn put_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+
+/// 类别编码标签（Building = 0 / Infantry = 1 / Vehicle = 2）。
+fn category_tag(c: ItemCategory) -> u8 {
+    match c {
+        ItemCategory::Building => 0,
+        ItemCategory::Infantry => 1,
+        ItemCategory::Vehicle => 2,
+    }
 }
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {

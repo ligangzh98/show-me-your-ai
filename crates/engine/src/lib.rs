@@ -42,7 +42,7 @@ pub use log::{replay, CommandLog, LogError, LogMeta};
 pub use map::{can_place, validate_map, InitialEntity, MapData, MapError, PlaceError};
 pub use protocol::*;
 pub use rng::RngState;
-pub use ruleset::{BuildMethod, Footprint, ItemDef, MineOreDef, Ruleset, RulesetError, WeaponDef};
+pub use ruleset::{BuildMethod, Footprint, ItemCategory, ItemDef, MineOreDef, Ruleset, RulesetError, WeaponDef};
 pub use session::{ObsQueue, Session, BOT_PLAYER_GRACE_MS, HUMAN_PLAYER_GRACE_MS, OBS_QUEUE_CAP};
 pub use state::{
     DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, QueueEntry,

@@ -30,7 +30,7 @@
 //! （完成即放置），放置生效的建筑下一 tick 结算计入。
 //! 纪律：测试禁 `HashMap`/墙钟——容器一律 `BTreeMap`，时间只用逻辑 tick。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use engine::{
     complete_construction, hash_state, production_speed_permille, settle_power, DeployState, Engine,
@@ -111,6 +111,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
         tick: 0,
         rng: RngState(0),
         players: BTreeMap::new(),
+        queues: BTreeMap::new(),
         entities: ents,
         map: MapState { cells: Vec::new(), ore_amounts: BTreeMap::new() },
         pending_placement: Vec::new(),
@@ -382,8 +383,8 @@ fn test_power_settles_per_seat() {
         ent(2, 1, POWER_PLANT, 4, 0, None),
         ent(3, 1, REFINERY, 8, 0, None),
     ]);
-    w.players.insert(0, PlayerState { funds: 100, queue: VecDeque::new() });
-    w.players.insert(1, PlayerState { funds: 999, queue: VecDeque::new() });
+    w.players.insert(0, PlayerState { funds: 100 });
+    w.players.insert(1, PlayerState { funds: 999 });
 
     let p = settle_power(&mut w, &r);
     assert_eq!(

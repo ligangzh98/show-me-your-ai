@@ -55,6 +55,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
         tick: 0,
         rng: RngState(0),
         players: BTreeMap::new(),
+        queues: BTreeMap::new(),
         entities: ents,
         map: MapState { cells: Vec::new(), ore_amounts: BTreeMap::new() },
         pending_placement: Vec::new(),

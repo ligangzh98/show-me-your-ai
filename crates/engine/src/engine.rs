@@ -122,6 +122,7 @@ impl Engine {
                 tick: 0,
                 rng: RngState(seed),
                 players: BTreeMap::new(),
+                queues: BTreeMap::new(),
                 entities: BTreeMap::new(),
                 map,
                 pending_placement: Vec::new(),
