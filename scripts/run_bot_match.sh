@@ -6,6 +6,8 @@
 # 产物（缺省落到 task-22 证据目录，可用 OUT_DIR 覆盖）：
 #   host.log / official.log / python.log / botmatch.ndjson / botmatch.handshake.json
 #
+# 失败诊断（不静默 wait）：宿主提前退出 / Bot 未连上 / Bot 提前退出 /
+# 宿主未在期限内退出 / Bot 未在宿主关闭后退出，都会打印对应日志并以非零退出码结束。
 # 退出码：宿主退出码；宿主未打印终局（`end_state: none`，ticks 用尽）时退出 2。
 set -euo pipefail
 
@@ -38,6 +40,66 @@ PY_LOG="$OUT_DIR/python.log"
 
 rm -f "$LOG" "$META" "$HOST_LOG" "$OFF_LOG" "$PY_LOG"
 
+# 轮询等待端口可连（宿主 bind 与元数据落盘之间有小窗口；失败不空等）。
+wait_for_port() {
+  local host="$1" port="$2"
+  for _ in $(seq 1 200); do
+    if python3 - "$host" "$port" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=0.2)
+s.close()
+PY
+    then
+      return 0
+    fi
+    sleep 0.05
+  done
+  return 1
+}
+
+# 等待宿主日志出现两个参赛席位已连接的证据；期间 Bot/宿主提前退出即显式报错。
+wait_for_seats() {
+  for _ in $(seq 1 300); do
+    if grep -q '席位 0 已连接' "$HOST_LOG" 2>/dev/null \
+      && grep -q '席位 1 已连接' "$HOST_LOG" 2>/dev/null; then
+      return 0
+    fi
+    if ! kill -0 "$HOST_PID" 2>/dev/null; then
+      echo "[run_bot_match] 宿主在 Bot 连上前退出" >&2
+      cat "$HOST_LOG" >&2 || true
+      return 1
+    fi
+    if ! kill -0 "$OFF_PID" 2>/dev/null; then
+      echo "[run_bot_match] official Bot 未连上宿主即退出" >&2
+      tail -n 30 "$OFF_LOG" >&2 || true
+      cat "$HOST_LOG" >&2 || true
+      return 1
+    fi
+    if ! kill -0 "$PY_PID" 2>/dev/null; then
+      echo "[run_bot_match] Python Bot 未连上宿主即退出" >&2
+      tail -n 30 "$PY_LOG" >&2 || true
+      cat "$HOST_LOG" >&2 || true
+      return 1
+    fi
+    sleep 0.05
+  done
+  echo "[run_bot_match] 等待 Bot 连上宿主超时（15s）：未见到两个席位连接日志" >&2
+  tail -n 30 "$HOST_LOG" >&2 || true
+  tail -n 30 "$OFF_LOG" >&2 || true
+  tail -n 30 "$PY_LOG" >&2 || true
+  return 1
+}
+
+# 有界等待进程退出（避免 `wait` 永久挂住）：返回 0 = 已退出，1 = 仍存活。
+wait_exit() {
+  local pid="$1" tries="$2"
+  for _ in $(seq 1 "$tries"); do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.05
+  done
+  return 1
+}
+
 echo "[run_bot_match] build (release)…"
 cargo build --release -q -p engine --bin tcp_host
 cargo build --release -q -p official
@@ -62,7 +124,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 宿主先落盘握手元数据再 bind/accept；等元数据出现后稍等绑定完成。
+# 宿主先落盘握手元数据再 bind；等元数据 + 端口可连后再启动 Bot（连接重试）。
 for _ in $(seq 1 200); do
   [[ -f "$META" ]] && break
   if ! kill -0 "$HOST_PID" 2>/dev/null; then
@@ -77,7 +139,11 @@ done
   cat "$HOST_LOG" >&2 || true
   exit 1
 }
-sleep 0.3
+if ! wait_for_port 127.0.0.1 "$PORT"; then
+  echo "[run_bot_match] 宿主端口 127.0.0.1:$PORT 10s 内不可连（bind 失败？）" >&2
+  cat "$HOST_LOG" >&2 || true
+  exit 1
+fi
 
 echo "[run_bot_match] official slot 0 / python slot 1"
 "$ROOT/target/release/official" \
@@ -87,10 +153,34 @@ python3 bots/examples/python_miner/main.py \
   --addr "127.0.0.1:$PORT" --slot 1 --meta "$META" >"$PY_LOG" 2>&1 &
 PY_PID=$!
 
+if ! wait_for_seats; then
+  echo "[run_bot_match] Bot 连接阶段失败" >&2
+  exit 1
+fi
+
+# 宿主有界等待（--fast 下 ticks 上限内应很快跑完；120s 兜底防双挂）。
+if ! wait_exit "$HOST_PID" 2400; then
+  echo "[run_bot_match] 宿主未在 120s 内退出（疑似挂死）" >&2
+  cat "$HOST_LOG" >&2 || true
+  exit 1
+fi
 set +e
 wait "$HOST_PID"
 HOST_STATUS=$?
-# 宿主关闭后两个 Bot 应读到 EOF/reset 正常退出；等待（对局已结束，不会久等）。
+set -e
+
+# 宿主关闭后两个 Bot 应读到 EOF/reset 正常退出；有界等待，超时即报错。
+if ! wait_exit "$OFF_PID" 200; then
+  echo "[run_bot_match] 宿主已退出但 official Bot 10s 内未退出" >&2
+  tail -n 30 "$OFF_LOG" >&2 || true
+  exit 3
+fi
+if ! wait_exit "$PY_PID" 200; then
+  echo "[run_bot_match] 宿主已退出但 Python Bot 10s 内未退出" >&2
+  tail -n 30 "$PY_LOG" >&2 || true
+  exit 3
+fi
+set +e
 wait "$OFF_PID"
 OFF_STATUS=$?
 wait "$PY_PID"
