@@ -72,6 +72,7 @@ fn map_data() -> MapData {
         walk: vec![1; (w * h) as usize],
         build: vec![1; (w * h) as usize],
         ore: vec![0; (w * h) as usize],
+        ore_regen_per_tick: 0,
         initial: Vec::new(),
     }
 }

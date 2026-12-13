@@ -16,8 +16,8 @@
 //! 4. **每 tick 位移**（`pos += mul_trunc(speed, dt)` 的余数进
 //!    [`MoveIntegrator::remainder`]）：`dt` = 1 tick；方向因子 `unit` =
 //!    [`DIAG_UNIT_FACTOR`]（对角，≈ 1/√2）或 `COORD_SCALE`（正交）；
-//!    `acc = speed·unit + remainder`（亚单位 = 1/1024 定点单位）、
-//!    `delta = trunc(acc/1024)`、`remainder = acc − delta·1024` 逐 tick 结转
+//!    `acc = speed·unit + remainder`（亚单位 = 1/`COORD_SCALE` 定点单位）、
+//!    `delta = trunc(acc/COORD_SCALE)`、`remainder = acc − delta·COORD_SCALE` 逐 tick 结转
 //!    ——**小增量吞零**（对角每轴乘积截断为 0）由积余累积解决，最小可动速度
 //!    单测钉死。`unit` 按 tick **首推进方向**取值，tick 内多段推进共用同一
 //!    `delta`（现实速度下罕见，写死）。
@@ -104,14 +104,14 @@ fn step_entity(world: &mut WorldState, rules: &Ruleset, id: u64) {
         return;
     }
 
-    // 每 tick 位移：acc = speed·unit + remainder（亚单位）；delta = trunc(acc/1024)；
+    // 每 tick 位移：acc = speed·unit + remainder（亚单位）；delta = trunc(acc/COORD_SCALE)；
     // 截断余数进 remainder（小增量吞零由此解决）。unit 按首推进方向取值。
     let (wx, wy) = wlist[widx];
     let (dx, dy) = ((wx - px).signum(), (wy - py).signum());
     let unit = if dx != 0 && dy != 0 { DIAG_UNIT_FACTOR } else { COORD_SCALE };
     let acc = i128::from(speed) * i128::from(unit) + i128::from(remainder);
-    let delta = acc / 1024; // ≥ 0（speed/remainder 非负），trunc = floor
-    remainder = (acc - delta * 1024) as i64;
+    let delta = acc / i128::from(COORD_SCALE); // ≥ 0（speed/remainder 非负），trunc = floor
+    remainder = (acc - delta * i128::from(COORD_SCALE)) as i64;
     let mut left = delta.min(i64::MAX as i128) as i64; // 本 tick 剩余推进量（magnitude）
 
     while left > 0 {
@@ -145,7 +145,7 @@ fn step_entity(world: &mut WorldState, rules: &Ruleset, id: u64) {
 
     if px == tx && py == ty {
         // 到达：多余推进预算按亚单位并入 remainder（不丢），清 leg 进度、清目标。
-        remainder = remainder.saturating_add((left * 1024) as i64);
+        remainder = remainder.saturating_add((left * COORD_SCALE) as i64);
         write_integrator(world, id, px, py, 0, remainder);
         set_move_target_none(world, id);
         return;

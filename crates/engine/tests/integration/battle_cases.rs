@@ -86,6 +86,7 @@ fn battle_map() -> MapData {
         walk: vec![1; n],
         build: vec![1; n],
         ore: vec![0; n],
+        ore_regen_per_tick: 0,
         initial: vec![
             InitialEntity { owner: 0, item: VEHICLE, at: GridPos { x: 6, y: 13 } },
             InitialEntity { owner: 0, item: VEHICLE, at: GridPos { x: 6, y: 14 } },
@@ -417,7 +418,7 @@ fn test_under_construction_factory_destroyed_same_tick_rout() {
 /// 全可走/可建小地图（引擎构造必填地形真源）。
 fn blank_map(w: u32, h: u32) -> MapData {
     let n = (w * h) as usize;
-    MapData { w, h, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], initial: Vec::new() }
+    MapData { w, h, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], ore_regen_per_tick: 0, initial: Vec::new() }
 }
 
 fn ent(

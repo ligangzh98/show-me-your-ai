@@ -230,6 +230,7 @@ fn test_message_roundtrip_all_core_types() {
             (1, EconomySummary { funds: 700, power_supply: 0, power_demand: 0 }),
         ]),
         end_state: None,
+        delta: None,
     };
     roundtrip(&obs);
 }
@@ -345,9 +346,11 @@ fn test_observation_production_and_end_frame_contract() {
                 (1, PlayerResultView { verdict: VerdictView::Lose, reason: ReasonView::Rout }),
             ],
         }),
+        delta: None,
     };
 
     let line = serde_json::to_string(&obs).expect("序列化不应失败");
+    assert!(!line.contains("\"delta\""), "v1 增量字段恒 None、不序列化: {line}");
     assert!(!line.contains('\n'), "NDJSON 单行契约");
     let back: Observation = serde_json::from_str(&line).expect("反序列化不应失败");
     assert_eq!(back, obs, "roundtrip 逐字段一致");

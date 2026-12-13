@@ -75,6 +75,8 @@ pub enum CommandKind {
     Build { item: ItemId },
     Place { item: ItemId, at: GridPos },
     Train { item: ItemId },
+    /// 出兵集结点（设计预留）。**协议 v1 未实现**：引擎收到后无世界效果
+    /// （不视为违规），M4/debt——勿在 v1 期待其生效。
     SetRally { at: GridPos },
     Mine {
         #[serde(default, with = "crate::serde_int::strict_int::vec_u64")]
@@ -208,6 +210,15 @@ pub struct EndStateView {
     pub detail: Vec<(PlayerId, PlayerResultView)>,
 }
 
+/// 观察增量帧占位（**协议 schema 预留，M4 后置**）：v1 恒 `None`、不序列化。
+/// 只定字段位，**不实现增量逻辑**（debt/M4）；扩展时保持向后兼容。
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+pub struct ObservationDelta {
+    /// 预留：增量基 tick（M4）。
+    #[serde(default, with = "crate::serde_int::strict_int")]
+    pub base_tick: u64,
+}
+
 /// 观察消息。
 ///
 /// # 字段级信息分级（Task 18，公平性红线；Task 22 补生产面）
@@ -226,6 +237,8 @@ pub struct EndStateView {
 /// - [`Self::end_state`]：**终局帧**——仅对局终局时 `Some`（宿主随最后一条
 ///   观察下发；未终局恒 `None`、不序列化该键），客户端可显示胜负/平与
 ///   每席位 `reason`，不必只看到连接关闭。
+/// - [`Self::delta`]：**协议 schema 预留（M4/debt）**——观察增量帧字段位，
+///   v1 恒 `None`、不序列化；只占位，不实现增量逻辑。
 /// - **绝无小地图/空间聚合数据**（设计明文）：本结构只有实体列表 + 经济摘要 +
 ///   己方生产面，无 occupancy/minimap/grid 等聚合面字段——Bot 想聚合只能自己算。
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
@@ -251,4 +264,8 @@ pub struct Observation {
     /// 终局帧（仅终局时 `Some`；未终局不序列化该键，旧线格式兼容）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_state: Option<EndStateView>,
+    /// **协议 schema 预留：观察增量**（M4 后置，v1 恒 `None`、不序列化该键）。
+    /// 只占字段位，不实现增量逻辑（debt/M4）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<ObservationDelta>,
 }

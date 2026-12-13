@@ -59,6 +59,7 @@ fn battle_map() -> MapData {
         walk: vec![1; n],
         build: vec![1; n],
         ore: vec![0; n],
+        ore_regen_per_tick: 0,
         initial: vec![
             InitialEntity { owner: 0, item: VEHICLE, at: GridPos { x: 6, y: 13 } },
             InitialEntity { owner: 0, item: VEHICLE, at: GridPos { x: 6, y: 14 } },

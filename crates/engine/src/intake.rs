@@ -23,8 +23,12 @@
 //!   更大 `seq` 记空操作（[`DropReason::OverCap`]）——丢弃集合由排序决定，
 //!   **与到达序无关**（不再「先到先生效」）。
 //! - **硬内存护栏 [`ADMIT_HARD_CAP`]（2048 条/tick/席位）**：`submit` 超界直接
-//!   `Err(OverCap)` 拒收（先到先拒）。**超过硬护栏属违约洪泛，以权威日志为准**
-//!   （确定性契约对违约输入豁免）。
+//!   `Err(OverCap)` 拒收（先到先拒）。**被拒提交也计入**该计数（[`note_attempt`]）
+//!   ——同一席位本 tick 超限后直接拒收、不再记录空操作。**超过硬护栏属违约洪泛，
+//!   以权威日志为准**（确定性契约对违约输入豁免）。
+//! - **空操作记录有界**（[`NO_OP_RECORD_CAP`]）：`pending_no_ops` 每 tick 至多
+//!   记录该条数，超出后停止记录并累计截断计数（引擎 `no_ops_truncated`）——
+//!   拒绝洪泛不得无界增长日志/内存；空操作不参与世界复现。
 //! - 本文件不碰世界状态；应用语义在 [`crate::engine`] 的 tick 循环（Task 9-15 填充）。
 
 use std::collections::BTreeMap;
@@ -38,6 +42,16 @@ use crate::engine::EngineConfig;
 /// 超界直接 [`DropReason::OverCap`] 拒收（先到先拒）。
 /// **超过硬护栏属违约洪泛，以权威日志为准**（确定性契约对违约输入豁免）。
 pub(crate) const ADMIT_HARD_CAP: usize = 2048;
+
+/// 每 tick 归档的空操作记录上限：超出后**停止记录**并累计截断计数
+/// （[`crate::engine::Engine::no_ops_truncated`]）——拒绝指令洪泛不得无界增长
+/// 权威日志/内存。空操作只是日志占位，不参与世界复现。
+pub const NO_OP_RECORD_CAP: usize = 256;
+
+/// 每 tick 每席位**提交尝试**计数（含被拒）：与 [`ADMIT_HARD_CAP`] 同口径，
+/// 超限后该席位本 tick 后续提交直接拒收、不再记录（违约洪泛豁免）。
+pub(crate) type AttemptCounter = BTreeMap<(u64, PlayerId), u32>;
+
 
 /// 待生效指令队列：键 `(tick_to_apply, player, seq)`。
 /// 迭代序即应用序（tick → `player_id` 升序 → `seq` 升序）。
@@ -103,6 +117,23 @@ pub struct NoOpRecord {
 fn tick_len_ms(cfg: &EngineConfig) -> u64 {
     1000 / u64::from(cfg.tick_hz)
 }
+
+/// 记录一次提交尝试（含被拒）：返回 `true` = 仍在硬护栏内，`false` = 本 tick
+/// 本席位已超 [`ADMIT_HARD_CAP`]，调用方应**直接拒收、不再记录空操作**。
+///
+/// 计数与到达序无关（每 tick 每席位一个计数），只用于**内存/日志上界**；
+/// 生效顺序仍由 [`drain`] 的规范序决定。
+pub(crate) fn note_attempt(attempts: &mut AttemptCounter, tick: u64, player: PlayerId) -> bool {
+    let count = attempts.entry((tick, player)).or_insert(0);
+    *count = count.saturating_add(1);
+    *count <= ADMIT_HARD_CAP as u32
+}
+
+/// 丢弃不再可能被提交的旧 tick 尝试计数（step 归档后清理，防跨 tick 无界增长）。
+pub(crate) fn prune_attempts(attempts: &mut AttemptCounter, keep_from_tick: u64) {
+    attempts.retain(|(tick, _), _| *tick >= keep_from_tick);
+}
+
 
 /// 当前逻辑 tick 的截止时刻（逻辑毫秒）：tick `T` 覆盖 `[T*len, (T+1)*len)`。
 pub(crate) fn tick_deadline_ms(cfg: &EngineConfig, tick: u64) -> u64 {

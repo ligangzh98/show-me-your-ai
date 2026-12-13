@@ -22,8 +22,9 @@ fn meta() -> LogMeta {
     LogMeta {
         seed: SEED,
         engine_version: "0.1.0".to_string(),
-        ruleset_hash: "ruleset-m0".to_string(),
-        map_hash: "map-m0".to_string(),
+        // 真哈希口径（replay 元数据门禁逐项比对 `map.hash()` / `rules.hash()`）。
+        ruleset_hash: Ruleset::default().hash(),
+        map_hash: map().hash(),
         tick_hz: 20,
         coord_scale: 1024,
         unit_table_version: 1,
@@ -38,6 +39,7 @@ fn map() -> MapData {
         walk: vec![1; 16],
         build: vec![1; 16],
         ore: vec![0; 16],
+        ore_regen_per_tick: 0,
         initial: Vec::new(),
     }
 }
@@ -470,6 +472,58 @@ fn test_no_ops_recorded_and_replay_stable() {
     let replayed = replay(&opened, &cfg, &map, &Ruleset::default()).unwrap();
     assert_eq!(replayed.hashes, run_hashes, "含空操作日志回放的逐 tick 哈希必须 == 原局");
     let _ = fs::remove_file(&path);
+}
+
+/// 拒绝指令洪泛有界：单 tick 百万次同 seq 提交——空操作记录受
+/// [`engine::intake::NO_OP_RECORD_CAP`] 限制、超出累计截断计数（不再无界 push），
+/// 被拒提交也计入硬护栏（超限后直接拒收），模拟照常推进。
+#[test]
+fn test_flood_rejections_are_bounded() {
+    let cfg = EngineConfig::default();
+    let mut engine = Engine::new(cfg, SEED, map(), Ruleset::default()).expect("构造引擎");
+    let seat = Session::human_player(0);
+    engine.attach_session(seat.clone());
+    let cmd = PlayerCommand {
+        player: 0,
+        seq: 1,
+        tick: 0,
+        kind: CommandKind::Stop { units: vec![] },
+    };
+
+    let mut accepted = 0usize;
+    for _ in 0..1_000_000 {
+        match engine.submit(&seat, cmd.clone()) {
+            Ok(()) => accepted += 1,
+            Err(SubmitError::DuplicateSeq | SubmitError::OverCap) => {}
+            Err(other) => panic!("洪泛提交只应出现丢弃类错误，得到 {other:?}"),
+        }
+    }
+    assert_eq!(accepted, 1, "同 seq 只应被接收一次");
+    engine.step();
+    let rec = engine.applied_log().last().expect("step 必归档账本");
+    assert!(
+        rec.no_ops.len() <= engine::intake::NO_OP_RECORD_CAP,
+        "空操作记录必须有界（≤ {}），实际 {}",
+        engine::intake::NO_OP_RECORD_CAP,
+        rec.no_ops.len()
+    );
+    assert!(engine.no_ops_truncated() > 0, "超出记录上限的洪泛必须计入截断计数");
+    assert_eq!(engine.world().tick, 1, "洪泛不得影响模拟推进");
+
+    // 新 tick 尝试计数已清理：正常提交仍可入队并被应用。
+    let cmd2 = PlayerCommand {
+        player: 0,
+        seq: 2,
+        tick: 1,
+        kind: CommandKind::Stop { units: vec![] },
+    };
+    engine.submit(&seat, cmd2).expect("新 tick 应恢复正常接收");
+    engine.step();
+    assert_eq!(
+        engine.applied_log().last().expect("step 必归档账本").applied.len(),
+        1,
+        "新 tick 的正常指令必须生效"
+    );
 }
 
 /// `append_tick` → `open` → 读回 `TickRecord` 与写入相等（含 reason 枚举序列化

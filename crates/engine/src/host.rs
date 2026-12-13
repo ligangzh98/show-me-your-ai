@@ -24,7 +24,7 @@
 //!   [`HostError::BotViolation`] 中止。
 //! - **日志头元数据走真哈希**：[`run_headless`] 的 `ruleset_hash`/`map_hash` 取
 //!   [`Ruleset::hash`] / [`MapData::hash`]（Task 13 `--map` 接管真哈希）；
-//!   [`m0_meta`] 保留 M0 占位口径（[`M0_MAP_HASH`] 常量）给 M0 夹具/手拼日志。
+//!   [`m0_meta`] 也用 empty-map 真哈希（M0 夹具/回放门禁同口径）。
 
 use std::fmt;
 use std::path::Path;
@@ -40,7 +40,8 @@ use crate::session::Session;
 
 /// 引擎版本（握手与日志头 `engine_version` 同一口径）。
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// M0 占位地图哈希（[`m0_meta`] 夹具口径；`run_headless` 走 [`MapData::hash`] 真哈希）。
+/// M0 占位地图哈希（历史握手夹具口径；`m0_meta` 已改真哈希，
+/// `run_headless`/`run_tcp_host` 一律 [`MapData::hash`]）。
 pub const M0_MAP_HASH: &str = "map-empty";
 
 /// M0 空地图（缺省 `--map`，M0 兼容）：1×1 可走可建、无矿、无初始实体。
@@ -52,6 +53,7 @@ pub fn m0_map() -> MapData {
         walk: vec![1],
         build: vec![1],
         ore: vec![0],
+        ore_regen_per_tick: 0,
         initial: Vec::new(),
     }
 }
@@ -67,19 +69,19 @@ pub fn m0_ruleset_hash() -> String {
     m0_rules().hash()
 }
 
-/// M0 日志头部元数据（seed + 空地图占位哈希 + 真规则集哈希 + 协议换算口径）。
-/// `unit_table_version` 固定 1（HP/资金/坐标换算契约版本，见 [`crate::log`]）、
-/// `log_format` = [`crate::log::LOG_FORMAT`]（日志格式版本门禁）。
+/// M0 日志头部元数据（seed + **empty-map 真哈希** + 真规则集哈希 + 协议换算口径）。
+/// `unit_table_version` = [`crate::log::UNIT_TABLE_VERSION`]（HP/资金/坐标换算契约
+/// 版本）、`log_format` = [`crate::log::LOG_FORMAT`]（日志格式版本门禁）。
 /// 真地图对局用 [`run_headless`] 内建的真哈希口径（[`MapData::hash`]）。
 pub fn m0_meta(seed: u64, cfg: &EngineConfig) -> LogMeta {
     LogMeta {
         seed,
         engine_version: ENGINE_VERSION.to_string(),
         ruleset_hash: m0_ruleset_hash(),
-        map_hash: M0_MAP_HASH.to_string(),
+        map_hash: m0_map().hash(),
         tick_hz: cfg.tick_hz,
         coord_scale: protocol::COORD_SCALE as u32,
-        unit_table_version: 1,
+        unit_table_version: crate::log::UNIT_TABLE_VERSION,
         log_format: crate::log::LOG_FORMAT,
     }
 }
@@ -94,7 +96,7 @@ pub fn game_meta(seed: u64, cfg: &EngineConfig, map: &MapData, rules: &Ruleset) 
         map_hash: map.hash(),
         tick_hz: cfg.tick_hz,
         coord_scale: protocol::COORD_SCALE as u32,
-        unit_table_version: 1,
+        unit_table_version: crate::log::UNIT_TABLE_VERSION,
         log_format: crate::log::LOG_FORMAT,
     }
 }
@@ -144,7 +146,8 @@ pub enum HostError {
     /// TCP 宿主握手拒连（[`protocol::verify_handshake`] 逐字段校验不符）。
     Handshake(protocol::HandshakeError),
     /// TCP 宿主线格式/席位违规（握手行缺失/非法 JSON/读超时/行超长/
-    /// 席位越界/席位撞号——不可信对端一律拒连或断开该席位）。
+    /// 席位越界/席位撞号/旁观席位数非法/**等待参赛席位连接超时**——
+    /// 不可信对端一律拒连或断开该席位；期限超时中止开局并列出未连上席位）。
     Wire(String),
 }
 
@@ -226,7 +229,8 @@ pub fn run_headless(
 ) -> Result<RunSummary, HostError> {
     let mut engine = Engine::new(cfg, seed, map.clone(), rules.clone()).map_err(HostError::Init)?;
     let meta = game_meta(seed, &cfg, &map, &rules);
-    let mut log = CommandLog::create(log_path, &meta).map_err(HostError::Io)?;
+    let mut log =
+        CommandLog::create(log_path, &meta).map_err(|e| HostError::Log(LogError::Io(e)))?;
 
     let tick_len_ms = 1000 / u64::from(cfg.tick_hz);
     let mut seats = bots;
@@ -264,7 +268,7 @@ pub fn run_headless(
             let _ = push_frame(&engine, session);
         }
         let rec = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
-        log.append_tick(rec).map_err(HostError::Io)?;
+        log.append_tick(rec).map_err(|e| HostError::Log(LogError::Io(e)))?;
         hashes.push(engine.state_hash());
         // 终局即提前收束（与 TCP 宿主同口径；日志/哈希只记实际跑过的 tick）。
         if engine.end_state().is_some() {

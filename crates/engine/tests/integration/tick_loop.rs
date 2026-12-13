@@ -38,6 +38,7 @@ fn small_map() -> MapData {
         walk: vec![1; 16],
         build: vec![1; 16],
         ore: vec![0; 16],
+        ore_regen_per_tick: 0,
         initial: Vec::new(),
     }
 }
@@ -75,6 +76,7 @@ fn obs(tick: u64) -> Observation {
         pending_placement: vec![],
         spectator_economy: None,
         end_state: None,
+        delta: None,
     }
 }
 

@@ -161,6 +161,7 @@ fn test_echo_bot_seq_strictly_increasing() {
         pending_placement: vec![],
         spectator_economy: None,
         end_state: None,
+        delta: None,
     };
     let seqs: Vec<u64> = (0..3)
         .map(|_| {

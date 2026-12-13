@@ -210,6 +210,7 @@ mod tests {
             pending_placement: vec![],
             spectator_economy: None,
             end_state: None,
+            delta: None,
         }
     }
 

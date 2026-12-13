@@ -357,6 +357,7 @@ fn test_power_settle_before_tick_step() {
             walk: vec![1; 16],
             build: vec![1; 16],
             ore: vec![0; 16],
+            ore_regen_per_tick: 0,
             initial: Vec::new(),
         },
         Ruleset::default(),

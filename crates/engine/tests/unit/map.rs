@@ -26,7 +26,7 @@ fn rules() -> Ruleset {
 /// 全可走/可建的小地图。
 fn blank_map(w: u32, h: u32) -> MapData {
     let n = (w * h) as usize;
-    MapData { w, h, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], initial: Vec::new() }
+    MapData { w, h, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], ore_regen_per_tick: 0, initial: Vec::new() }
 }
 
 /// 1×1 实体，格坐标 → 定点（`pos` = 占地矩形左上角格）。
@@ -263,6 +263,7 @@ fn test_engine_construction_rejects_invalid_map() {
         walk: vec![1; 64],
         build: vec![1; 64],
         ore: vec![0; 64],
+        ore_regen_per_tick: 0,
         initial: vec![
             InitialEntity { owner: 0, item: MCV, at: GridPos { x: 1, y: 1 } },
             InitialEntity { owner: 0, item: MCV, at: GridPos { x: 4, y: 1 } },
@@ -303,6 +304,7 @@ fn test_engine_construction_rejects_invalid_map() {
         walk: vec![1; 64],
         build: vec![1; 64],
         ore: vec![0; 64],
+        ore_regen_per_tick: 0,
         initial: vec![InitialEntity { owner: 0, item: MCV, at: GridPos { x: 1, y: 1 } }],
     };
     let e = Engine::new(EngineConfig::default(), 0xDEAD_BEEF, good, r)
@@ -334,6 +336,11 @@ fn test_map_hash_covers_all_static_data() {
     let mut m = map.clone();
     m.ore[100] += 1;
     assert_ne!(m.hash(), h0, "ore 层必须入 map_hash");
+
+    // 预留字段也参与哈希（v1 默认 0、不实现再生；避免未来数据静默不进哈希）。
+    let mut m = map.clone();
+    m.ore_regen_per_tick = 1;
+    assert_ne!(m.hash(), h0, "ore_regen_per_tick 预留字段必须入 map_hash");
 
     let mut m = map.clone();
     m.initial.push(InitialEntity {
@@ -518,6 +525,51 @@ fn test_validate_map_rejects_blocked_cell_and_overlap() {
     ];
     let err = validate_map(&map, &r).expect_err("初始实体重叠必须拒绝");
     assert!(matches!(err, MapError::Occupied { .. }), "应为 Occupied，得到 {err:?}");
+}
+
+// ===========================================================================
+// 开局配置：席位数 / 时基单真源
+// ===========================================================================
+
+/// 第一版只支持 1v1：地图初始实体 `owner` 去重后 > 2 → 明确拒绝开局
+///（不静默让决策表永不终局）。
+#[test]
+fn test_validate_map_rejects_more_than_two_players() {
+    let r = rules();
+    let mut map = blank_map(16, 16);
+    map.initial = vec![
+        InitialEntity { owner: 0, item: MCV, at: GridPos { x: 1, y: 1 } },
+        InitialEntity { owner: 1, item: MCV, at: GridPos { x: 8, y: 8 } },
+        InitialEntity { owner: 2, item: MCV, at: GridPos { x: 12, y: 12 } },
+    ];
+    assert_eq!(
+        validate_map(&map, &r),
+        Err(MapError::TooManyPlayers { got: 3 }),
+        "3 席位必须明确拒绝"
+    );
+    let err = match Engine::new(EngineConfig::default(), 7, map, r.clone()) {
+        Err(e) => e,
+        Ok(_) => panic!("3 席位必须拒绝开局（Engine::new）"),
+    };
+    assert!(
+        matches!(err, InitError::Map(MapError::TooManyPlayers { got: 3 })),
+        "Engine::new 须返回 InitError::Map(TooManyPlayers)：{err:?}"
+    );
+}
+
+/// `EngineConfig::tick_hz` 必须等于 `Ruleset::tick_hz`（时基单真源；不一致拒绝开局，
+/// 不靠 debug_assert 静默漂移）。
+#[test]
+fn test_engine_rejects_tick_hz_mismatch() {
+    let cfg = EngineConfig { tick_hz: 30, ..EngineConfig::default() };
+    let err = match Engine::new(cfg, 7, blank_map(8, 8), rules()) {
+        Err(e) => e,
+        Ok(_) => panic!("cfg.tick_hz 与 rules.tick_hz 不一致必须拒绝开局"),
+    };
+    assert!(
+        matches!(&err, InitError::InvalidConfig(msg) if msg.contains("tick_hz")),
+        "须报 InvalidConfig(tick_hz)：{err:?}"
+    );
 }
 
 // ===========================================================================

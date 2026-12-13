@@ -28,7 +28,9 @@
 //!   seed 取自日志头；逐 tick「submit → 离场事件重建 → step → 比对生效账本 →
 //!   全状态哈希」，回放的终局 [`crate::verdict::EndState`] 与原局一致
 //!   （含 `reason=disconnect`）。
-//!   **跨 Hz 回放拒绝**（[`LogError::VersionMismatch`]）——静默错位 = 假绿。
+//!   **回放元数据门禁**：构造引擎前逐项比对 `tick_hz` / `map_hash` /
+//!   `ruleset_hash` / `coord_scale` / `unit_table_version`——换地图/规则/换算
+//!   口径回放一律 [`LogError::VersionMismatch`]（静默错位 = 假绿）。
 //! - **日志按生效 tick 记录完整账本**：[`CommandLog::append_tick`] 落盘的是
 //!   [`crate::engine::TickRecord`] 整条最终账本——生效指令（`applied`，`player_id`
 //!   → `seq` 规范序、含 cap 裁决后的最终生效集）**落盘原样** + **显式空操作**
@@ -54,7 +56,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use protocol::{PlayerCommand, PlayerId};
+use protocol::{PlayerCommand, PlayerId, COORD_SCALE};
 
 use crate::engine::{Engine, EngineConfig, TickRecord};
 use crate::intake::NoOpRecord;
@@ -93,6 +95,10 @@ pub struct LogMeta {
 /// `LOG_FORMAT` 与 crate 版本**——两者是格式契约的显式门禁，不依赖
 /// `engine_version` 的隐式纪律。
 pub const LOG_FORMAT: u32 = 2;
+
+/// 数值换算表版本（日志头 `unit_table_version` 口径；HP/资金/坐标换算契约的
+/// 版本号）。换算常量变更须升本值（与 `ruleset_hash` 双闸）。
+pub const UNIT_TABLE_VERSION: u32 = 1;
 
 /// 日志读写/回放失败。加载期任何不完整/不匹配一律拒绝（不「尽力兼容」）。
 #[derive(Debug)]
@@ -225,7 +231,10 @@ pub struct Replay {
 
 /// 回放：`seed + 指令日志 → 逐 tick 状态哈希序列`（每 tick 步进后全状态哈希）。
 ///
-/// 只重放日志、不重驱 Bot；seed 取自日志头。逐 tick 走唯一生效路径
+/// 只重放日志、不重驱 Bot；seed 取自日志头。**构造引擎前逐项校验元数据**：
+/// `tick_hz` / `map_hash == map.hash()` / `ruleset_hash == rules.hash()` /
+/// `coord_scale` / `unit_table_version` 任一不符 → [`LogError::VersionMismatch`]
+/// （换地图/规则/换算口径回放 = 假绿，必须拒绝）。逐 tick 走唯一生效路径
 /// （`submit` → `step`），并**比对生效账本**：提交被拒或账本与日志不符 =
 /// 该 tick 不可复现，[`LogError::ChecksumMismatch`] 中止（语义完整性第二道），
 /// 不静默续跑出假哈希序列。**回放消费 `cmds` 与 `disconnected`**：指令重驱世界；
@@ -241,7 +250,12 @@ pub fn replay(
     map: &MapData,
     rules: &Ruleset,
 ) -> Result<Replay, LogError> {
-    if cfg.tick_hz != log.meta.tick_hz {
+    if cfg.tick_hz != log.meta.tick_hz
+        || log.meta.map_hash != map.hash()
+        || log.meta.ruleset_hash != rules.hash()
+        || log.meta.coord_scale != COORD_SCALE as u32
+        || log.meta.unit_table_version != UNIT_TABLE_VERSION
+    {
         return Err(LogError::VersionMismatch);
     }
     let mut engine = Engine::new(*cfg, log.meta.seed, map.clone(), rules.clone())

@@ -403,6 +403,7 @@ fn map() -> MapData {
         walk: vec![1; 64],
         build: vec![1; 64],
         ore: vec![0; 64],
+        ore_regen_per_tick: 0,
         initial: vec![
             InitialEntity { owner: 0, item: GUNNER, at: GridPos { x: 0, y: 0 } },
             InitialEntity { owner: 1, item: DUCK, at: GridPos { x: 5, y: 0 } },

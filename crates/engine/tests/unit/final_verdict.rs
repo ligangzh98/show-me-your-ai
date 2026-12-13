@@ -28,9 +28,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use engine::{
     evaluate, game_meta, replay, timeout_score, CommandKind, CommandLog, DeployState, EndState,
-    Engine, EngineConfig, Entity, EntityId, Fixed, GridPos, InitialEntity, ItemId, MapData,
-    MapState, MoveIntegrator, Outcome, PlayerCommand, PlayerId, PlayerResult, PlayerState, Reason,
-    RngState, Ruleset, Session, Verdict, WorldState, COORD_SCALE,
+    Engine, EngineConfig, Entity, EntityId, Fixed, GridPos, InitialEntity, ItemId, LogError,
+    MapData, MapState, MoveIntegrator, Outcome, PlayerCommand, PlayerId, PlayerResult, PlayerState,
+    Reason, RngState, Ruleset, Session, Verdict, WorldState, COORD_SCALE,
 };
 
 /// 真数据表（测试即校验仓库内数据文件可加载且自洽）。
@@ -48,7 +48,7 @@ fn rules() -> Ruleset {
 /// 全可走/可建的小地图（引擎构造必填地形真源）。
 fn blank_map(w: u32, h: u32) -> MapData {
     let n = (w * h) as usize;
-    MapData { w, h, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], initial: Vec::new() }
+    MapData { w, h, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], ore_regen_per_tick: 0, initial: Vec::new() }
 }
 
 /// 双 MCV 开局 16×16 图（日志/回放用例：双方都有建造手段、无 rout 干扰；
@@ -566,5 +566,58 @@ fn test_disconnect_event_recorded_and_replay_reproduces_endstate() {
     let out = replay(&opened, &cfg, &map, &r).expect("回放不应失败");
     assert_eq!(out.hashes, hashes, "无事件局回放行为不变（逐 tick 哈希一致）");
     assert!(out.end_state.is_none(), "无事件局回放不生成终局");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// 回放元数据门禁：构造引擎前逐项比对 `map_hash` / `ruleset_hash` /
+/// `coord_scale` / `unit_table_version`——换地图/规则/换算口径回放一律拒绝
+/// （[`LogError::VersionMismatch`]），绝不带病跑出假哈希。
+#[test]
+fn test_replay_rejects_map_rules_and_scale_mismatch() {
+    let r = rules();
+    let map = duel_map();
+    let cfg = EngineConfig::default();
+    let seed = 11u64;
+    let meta = game_meta(seed, &cfg, &map, &r);
+    let path = std::env::temp_dir().join(format!(
+        "engine_final_verdict_replay_gate_{}.jsonl",
+        std::process::id()
+    ));
+    let log = CommandLog::create(&path, &meta).expect("建日志");
+
+    // 控制组：元数据一致的空日志可回放。
+    replay(&log, &cfg, &map, &r).expect("同元数据空日志应可回放");
+
+    // 换一张地图 → 拒绝。
+    match replay(&log, &cfg, &blank_map(8, 8), &r) {
+        Err(LogError::VersionMismatch) => {}
+        other => panic!("换地图回放必须 VersionMismatch，得到 {other:?}"),
+    }
+    // 换规则集 → 拒绝。
+    match replay(&log, &cfg, &map, &Ruleset::default()) {
+        Err(LogError::VersionMismatch) => {}
+        other => panic!("换规则集回放必须 VersionMismatch，得到 {other:?}"),
+    }
+    drop(log);
+
+    // 换算口径不符（coord_scale / unit_table_version）→ 拒绝。
+    for (name, mutate) in [
+        ("coord_scale", (|m: &mut engine::LogMeta| m.coord_scale = 512) as fn(&mut engine::LogMeta)),
+        ("unit_table_version", |m: &mut engine::LogMeta| m.unit_table_version = 99),
+    ] {
+        let mut bad_meta = meta.clone();
+        mutate(&mut bad_meta);
+        let bad_path = std::env::temp_dir().join(format!(
+            "engine_final_verdict_replay_gate_{name}_{}.jsonl",
+            std::process::id()
+        ));
+        let bad_log = CommandLog::create(&bad_path, &bad_meta).expect("建日志");
+        match replay(&bad_log, &cfg, &map, &r) {
+            Err(LogError::VersionMismatch) => {}
+            other => panic!("{name} 不符必须 VersionMismatch，得到 {other:?}"),
+        }
+        let _ = std::fs::remove_file(&bad_path);
+    }
+
     let _ = std::fs::remove_file(&path);
 }

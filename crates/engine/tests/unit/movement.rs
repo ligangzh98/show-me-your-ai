@@ -36,6 +36,7 @@ fn map() -> MapData {
         walk: vec![1; 64],
         build: vec![1; 64],
         ore: vec![0; 64],
+        ore_regen_per_tick: 0,
         initial: vec![InitialEntity { owner: 0, item: 1, at: GridPos { x: 0, y: 0 } }],
     }
 }
@@ -80,10 +81,8 @@ fn test_move_command_drives_unit_and_arrives() {
     assert_eq!(u.move_target, None, "到达即停（目标清空）");
 
     // 到达后继续 step 不再位移
-    let h = e.state_hash();
     e.step();
     assert_eq!(e.world().entities[&id].pos_x, Fixed(5 * COORD_SCALE), "到达后不再位移");
-    let _ = h;
 }
 
 /// 规约（Task 14 接线）：`Stop` 清移动目标，原地停住。

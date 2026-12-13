@@ -121,6 +121,7 @@ pub fn build_observation(
             pending_placement: own_pending_placement(world, viewer),
             spectator_economy: None,
             end_state: None,
+            delta: None,
         },
         // 上帝分支 = **角色权限**（不是过滤开关的副作用）：旁观不经参赛过滤
         // 入口、直接全量可见——加真雾战后旁观仍是全图（参赛 Bot 仍走 visible）。
@@ -136,6 +137,7 @@ pub fn build_observation(
                 world.players.keys().map(|&p| (p, economy_of(p))).collect(),
             ),
             end_state: None,
+            delta: None,
         },
     }
 }

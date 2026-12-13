@@ -7,8 +7,10 @@
 //!   升序生效——指令顺序绝不依赖网络到达序。
 //! - **生效上限 `cmd_cap_per_tick`，规范序丢更大 `seq`**：应用阶段每席位按
 //!   `seq` 升序取最小 N 条生效，超出记空操作（`OverCap`）；`submit` 另设硬内存
-//!   护栏 [`crate::intake`] 的 `ADMIT_HARD_CAP`（2048 条/tick/席位，先到先拒）
-//!   ——超过硬护栏属违约洪泛，以权威日志为准。
+//!   护栏 [`crate::intake`] 的 `ADMIT_HARD_CAP`（2048 条/tick/席位，被拒提交也
+//!   计数，先到先拒）——超过硬护栏属违约洪泛，以权威日志为准。
+//! - **空操作记录有界**（[`crate::intake::NO_OP_RECORD_CAP`]）：超出后停止记录并
+//!   累计 [`Engine::no_ops_truncated`]——拒绝洪泛不得无界增长日志/内存。
 //! - **`seq` 水位**：发送方严格递增；引擎水位只前进，`seq ≤` 水位的跨 tick 重传
 //!   幂等丢弃（`DuplicateSeq`）。
 //! - `step()` 顺序写死：⓪ 电力结算（start-of-tick 实体集合）→ ① 应用排队指令
@@ -43,6 +45,10 @@ use crate::state::{PlayerState, WorldState};
 use crate::verdict::{self, EndState};
 
 /// 引擎配置。默认值为协议常量：20 Hz、256 条/tick/席位、软超时 24000 tick。
+/// **`tick_hz` 必须等于 [`crate::ruleset::Ruleset::tick_hz`]**（时基单真源；
+/// 不一致 [`InitError::InvalidConfig`] 拒绝开局）。协议 scale 常量
+/// （`COORD_SCALE`/`HP_SCALE`/`MONEY_SCALE`）在 v1 **冻结**——变更即规则破坏性
+/// 变更，须同步升协议版本 / 换算表版本 / `ruleset_hash`。
 /// **宽限不入引擎配置**——按席位角色取值（决议：human [`crate::session::HUMAN_PLAYER_GRACE_MS`] = 10ms、
 /// Bot [`crate::session::BOT_PLAYER_GRACE_MS`] = 0ms，见 [`crate::session`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +133,15 @@ pub struct Engine {
     /// 每 tick 应用记录（Task 5 日志按生效 tick 复用）。
     applied_log: Vec<TickRecord>,
     /// submit 期丢弃的空操作，step 时归档进当 tick 的 [`TickRecord`]。
+    /// **每 tick 有界**（[`crate::intake::NO_OP_RECORD_CAP`]）：超出后停止记录并
+    /// 累计 [`Engine::no_ops_truncated`]——拒绝洪泛不得无界增长日志/内存。
     pending_no_ops: Vec<NoOpRecord>,
+    /// 因空操作记录上限被截断的**累计**条数（**非权威状态**，不入日志/哈希；
+    /// 供宿主/测试观测违约洪泛规模）。
+    no_ops_truncated: u64,
+    /// 每 tick 每席位提交尝试计数（含被拒；[`crate::intake::AttemptCounter`]）——
+    /// 被拒提交同样计入硬护栏，超限后直接拒收、不再记录。
+    admit_attempts: intake::AttemptCounter,
     /// 逻辑时钟（毫秒）。`inject_now` 注入；引擎自身绝不读墙钟。
     now_ms: u64,
     /// 当前 tick 电力结算缓存（⓪ 相位（start-of-tick）派生；`None` = 构造后尚未经历结算）。
@@ -206,6 +220,17 @@ impl Engine {
         if cfg.tick_hz == 0 {
             return Err(InitError::InvalidConfig("tick_hz 必须 > 0"));
         }
+        // 时基单真源：`EngineConfig::tick_hz` 与 `Ruleset::tick_hz` 必须一致
+        //（协议/握手/日志头均以 rules.tick_hz 为口径；不一致 = 配置错误）。
+        if cfg.tick_hz != rules.tick_hz {
+            return Err(InitError::InvalidConfig(
+                "cfg.tick_hz 必须等于 rules.tick_hz（时基单真源）",
+            ));
+        }
+        // 第一版决策表只覆盖 1v1（两席位）：> 2 席位明确拒绝开局，不静默永不终局。
+        if world.players.len() > 2 {
+            return Err(InitError::InvalidConfig("席位至多 2（v1 仅支持 1v1）"));
+        }
         validate_map(&map, &rules).map_err(InitError::Map)?;
         Ok(Engine {
             world,
@@ -217,6 +242,8 @@ impl Engine {
             sessions: BTreeMap::new(),
             applied_log: Vec::new(),
             pending_no_ops: Vec::new(),
+            no_ops_truncated: 0,
+            admit_attempts: BTreeMap::new(),
             now_ms: 0,
             power: None,
             resigned: BTreeSet::new(),
@@ -254,6 +281,11 @@ impl Engine {
             return Err(crate::intake::SubmitError::WrongRole);
         }
         session.check_submit(&cmd)?;
+        // ③ 硬护栏：**被拒提交也计数**——同 tick 同席位超限后直接拒收、
+        //    不再记录空操作（拒绝洪泛的内存/日志上界）。
+        if !intake::note_attempt(&mut self.admit_attempts, self.world.tick, player) {
+            return Err(crate::intake::SubmitError::OverCap);
+        }
         match intake::admit(
             &mut self.pending,
             &self.seq_watermark,
@@ -265,7 +297,12 @@ impl Engine {
         ) {
             Ok(()) => Ok(()),
             Err(reason) => {
-                self.pending_no_ops.push(NoOpRecord { player, seq, reason });
+                // 空操作记录每 tick 有界：超出后只累计截断计数（不再 push）。
+                if self.pending_no_ops.len() < intake::NO_OP_RECORD_CAP {
+                    self.pending_no_ops.push(NoOpRecord { player, seq, reason });
+                } else {
+                    self.no_ops_truncated = self.no_ops_truncated.saturating_add(1);
+                }
                 Err(reason.into())
             }
         }
@@ -290,10 +327,13 @@ impl Engine {
         let tick = self.world.tick;
         let (applied, mut no_ops) =
             intake::drain(&mut self.pending, &mut self.seq_watermark, tick, self.cfg.cmd_cap_per_tick);
-        // 空操作归档序：submit 期丢弃（规范序）→ 应用期 cap 护栏丢弃。
+        // 空操作归档序（与代码一致）：先应用期 cap 护栏丢弃（规范序），再追加
+        // submit 期丢弃（各自规范序）——两类互不重叠，整体仍是有界日志占位。
         let mut submit_no_ops = std::mem::take(&mut self.pending_no_ops);
         submit_no_ops.sort_by_key(|n| (n.player, n.seq));
         no_ops.append(&mut submit_no_ops);
+        // 旧 tick 的提交尝试计数已不可能再被提交：清理防跨 tick 无界增长。
+        intake::prune_attempts(&mut self.admit_attempts, tick.saturating_add(1));
         // 离场事件归档：`mark_disconnected` 上报（两次 step 之间）归入**本 tick**
         // 账本（席位号升序、每席位只记首次——见 mark_disconnected 的 set 守卫），
         // 随 `append_tick` 落盘、回放可见（设计：离场事件必须进指令日志）。
@@ -374,6 +414,13 @@ impl Engine {
     /// 逐 tick 指令应用记录（Task 5 日志复用）。
     pub fn applied_log(&self) -> &[TickRecord] {
         &self.applied_log
+    }
+
+    /// 因空操作记录上限（[`crate::intake::NO_OP_RECORD_CAP`]）被截断的**累计**
+    /// 条数（非权威状态、不入日志/哈希）。拒绝洪泛下日志/内存有界，
+    /// 截断规模可由此观测（宿主告警/测试断言用）。
+    pub fn no_ops_truncated(&self) -> u64 {
+        self.no_ops_truncated
     }
 
     /// 只读规则集。
@@ -525,7 +572,9 @@ fn apply_command(
                 at.clone(),
             );
         }
-        // SetRally：出兵点/集结点随 Task 14 移动/寻路接线（v1 占位出兵点不受指令影响）。
+        // SetRally：**协议 v1 未实现**（设计预留出轨点/集结点，见
+        // `protocol::CommandKind::SetRally` doc）——收到后无世界效果，不视为违规；
+        // M4/debt，勿在 v1 测试中期待其生效。
         // Resign：置席位败因（随指令日志逐 tick 复现；「投降指令到达即记录入日志，
         // 但败因与其余同场生效」——终局只在 ③ 唯一评估点裁决）。
         CommandKind::SetRally { .. } => {}

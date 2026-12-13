@@ -628,6 +628,7 @@ mod tests {
             walk,
             build: vec![1u8; 36],
             ore: vec![0u32; 36],
+            ore_regen_per_tick: 0,
             initial: Vec::new(),
         }
     }

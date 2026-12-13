@@ -49,7 +49,7 @@ fn rules() -> Ruleset {
 /// 全可走/可建的小地图（部署放置校验用）。
 fn blank_map(w: u32, h: u32) -> MapData {
     let n = (w * h) as usize;
-    MapData { w, h, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], initial: Vec::new() }
+    MapData { w, h, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], ore_regen_per_tick: 0, initial: Vec::new() }
 }
 
 /// 实体构造（`pos` = 占地矩形左上角格；部署态显式传入）。

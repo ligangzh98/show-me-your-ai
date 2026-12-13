@@ -41,6 +41,10 @@ pub struct MapData {
     pub build: Vec<u8>,
     /// 矿脉储量层：每格储量（0 = 无矿；行主序）。
     pub ore: Vec<u32>,
+    /// **协议 schema 预留：矿脉再生速率**（每 tick 每矿格恢复量；默认 0 = 不再生）。
+    /// v1 **不实现再生逻辑**（M4/debt），仅占位与默认值；参与 [`MapData::hash`]
+    /// （静态定义字段，避免未来数据静默不进哈希）。
+    pub ore_regen_per_tick: u32,
     /// 初始实体列表（第一版：两席位各 1 个 MCV）。
     pub initial: Vec<InitialEntity>,
 }
@@ -58,7 +62,7 @@ pub struct InitialEntity {
 }
 
 /// 地图哈希域分隔前缀（[`MapData::hash`] 编码结构版本）。
-const MAP_DOMAIN: &[u8] = b"ra2-map-v1";
+const MAP_DOMAIN: &[u8] = b"ra2-map-v2";
 
 /// 地图加载/校验失败（失败即拒绝开局）。
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +87,8 @@ pub enum MapError {
     UnknownItem { item: ItemId, at: GridPos },
     /// 同席位建造手段类初始实体超限（`build_method().is_some()` 计数，第一版每席位 ≤ 1）。
     ExtraDeployableFactory { owner: PlayerId },
+    /// 席位数超限（第一版决策表只覆盖 1v1：初始实体 `owner` 去重后 > 2 拒开局）。
+    TooManyPlayers { got: usize },
 }
 
 /// 放置校验失败。
@@ -120,6 +126,9 @@ impl fmt::Display for MapError {
             }
             MapError::ExtraDeployableFactory { owner } => {
                 write!(f, "席位 {owner} 建造手段类初始实体超限（每席位 ≤ 1）")
+            }
+            MapError::TooManyPlayers { got } => {
+                write!(f, "席位数 {got} 超限（第一版仅支持 1v1，至多 2 席位）")
             }
         }
     }
@@ -162,7 +171,12 @@ pub fn validate_map(map: &MapData, rules: &Ruleset) -> Result<(), MapError> {
 
     let mut rects: Vec<(i64, i64, i64, i64)> = Vec::with_capacity(map.initial.len());
     let mut deploy_count: BTreeMap<PlayerId, u32> = BTreeMap::new();
+    let mut owners: BTreeMap<PlayerId, ()> = BTreeMap::new();
     for e in &map.initial {
+        owners.insert(e.owner, ());
+        if owners.len() > 2 {
+            return Err(MapError::TooManyPlayers { got: owners.len() });
+        }
         let def = rules
             .items
             .get(&e.item)
@@ -267,6 +281,9 @@ struct MapFile {
     walk: Vec<Vec<u32>>,
     build: Vec<Vec<u32>>,
     ore: Vec<Vec<u32>>,
+    /// 矿脉再生速率（预留，默认 0 = 不再生；v1 不实现，见 [`MapData::ore_regen_per_tick`]）。
+    #[serde(default)]
+    ore_regen_per_tick: u32,
     #[serde(default)]
     initial: Vec<InitialEntity>,
 }
@@ -323,8 +340,9 @@ impl MapData {
     }
 
     /// 地图哈希（blake3 小写十六进制）：日志头/握手 `map_hash` 的**真哈希**口径
-    ///（覆盖 `w`/`h`/`walk`/`build`/`ore`/`initial` 全部静态定义）。编码纪律同
-    /// [`crate::ruleset::Ruleset::hash`]（定长大端 + 个数前缀；层为行主序原样字节）。
+    ///（覆盖 `w`/`h`/`walk`/`build`/`ore`/`ore_regen_per_tick`/`initial` 全部
+    /// 静态定义）。编码纪律同 [`crate::ruleset::Ruleset::hash`]（定长大端 + 个数前缀；
+    /// 层为行主序原样字节）。**预留字段 `ore_regen_per_tick` 也入哈希**（默认 0）。
     pub fn hash(&self) -> String {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(MAP_DOMAIN);
@@ -338,6 +356,7 @@ impl MapData {
         for &a in &self.ore {
             out.extend_from_slice(&a.to_be_bytes());
         }
+        out.extend_from_slice(&self.ore_regen_per_tick.to_be_bytes());
         out.extend_from_slice(&(self.initial.len() as u64).to_be_bytes());
         for e in &self.initial {
             out.push(e.owner);
@@ -372,6 +391,7 @@ impl MapData {
             walk: walk.into_iter().map(|v| v as u8).collect(),
             build: build.into_iter().map(|v| v as u8).collect(),
             ore,
+            ore_regen_per_tick: f.ore_regen_per_tick,
             initial: f.initial,
         })
     }
