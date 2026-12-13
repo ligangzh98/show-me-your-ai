@@ -101,12 +101,13 @@ fn entity_alpha() -> Entity {
         attack_target: Some(3),
         attack_cooldown: 5,
         deploy: Some(DeployState::BuildingComplete { from_item: 2 }),
-        // 矿车态代表值（Task 10）：override/载量/目标格/阶段全字段占位。
+        // 矿车态代表值（Task 10，真实行程版）：override/载量/目标矿格/目标精炼厂/阶段。
         miner: Some(MinerState {
             override_active: true,
             load: 3,
             target_ore: Some((2, 3)),
-            phase: MinerPhase::TravelingToOre { ticks_left: 4 },
+            target_refinery: Some(5),
+            phase: MinerPhase::TravelingToOre,
         }),
     }
 }
@@ -289,7 +290,7 @@ fn test_hash_changes_on_any_authoritative_field() {
 
     let mut w = base.clone();
     w.entities.get_mut(&3).unwrap().miner =
-        Some(MinerState { override_active: false, load: 1, target_ore: None, phase: MinerPhase::Mining });
+        Some(MinerState { override_active: false, load: 1, target_ore: None, target_refinery: None, phase: MinerPhase::Mining });
     assert_ne!(hash_state(&w), h0, "entity.miner 必须进哈希");
 
     let mut w = base.clone();
@@ -484,6 +485,14 @@ fn test_miner_state_and_ore_reserves_in_state_hash() {
     assert_ne!(hash_state(&w), h0, "miner.target_ore 必须进哈希");
 
     let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().miner.as_mut().unwrap().target_refinery = None;
+    assert_ne!(hash_state(&w), h0, "miner.target_refinery 必须进哈希");
+
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().miner.as_mut().unwrap().target_refinery = Some(6);
+    assert_ne!(hash_state(&w), h0, "miner.target_refinery 载荷必须进哈希");
+
+    let mut w = base.clone();
     w.entities.get_mut(&7).unwrap().miner.as_mut().unwrap().phase = MinerPhase::Mining;
     assert_ne!(hash_state(&w), h0, "miner.phase 必须进哈希");
 
@@ -491,20 +500,20 @@ fn test_miner_state_and_ore_reserves_in_state_hash() {
     w.entities.get_mut(&7).unwrap().miner = None;
     assert_ne!(hash_state(&w), h0, "miner None/Some 区分必须进哈希");
 
-    // ---- MinerState 全取值两两不同哈希（编码单射：override/load/目标格 ±1/四阶段）----
+    // ---- MinerState 全取值两两不同哈希（编码单射：override/load/目标格 ±1/精炼厂 ±1/四阶段）----
     let variants = [
         None,
-        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: true, load: 0, target_ore: None, phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 1, target_ore: None, phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 0, target_ore: Some((2, 3)), phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 0, target_ore: Some((2, 4)), phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 0, target_ore: Some((3, 3)), phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::TravelingToOre { ticks_left: 0 } }),
-        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::TravelingToOre { ticks_left: 4 } }),
-        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::Mining }),
-        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::TravelingToRefinery { ticks_left: 0 } }),
-        Some(MinerState { override_active: false, load: 0, target_ore: None, phase: MinerPhase::TravelingToRefinery { ticks_left: 4 } }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: true, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 1, target_ore: None, target_refinery: None, phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 0, target_ore: Some((2, 3)), target_refinery: None, phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 0, target_ore: Some((2, 4)), target_refinery: None, phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 0, target_ore: Some((3, 3)), target_refinery: None, phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: Some(5), phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: Some(6), phase: MinerPhase::Idle }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::TravelingToOre }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::Mining }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::TravelingToRefinery }),
     ];
     for (i, a) in variants.iter().enumerate() {
         for b in &variants[i + 1..] {
@@ -713,7 +722,7 @@ fn test_forbid_float_in_authoritative_state() {
         }
         match miner {
             None => {}
-            Some(MinerState { override_active: _, load, target_ore, phase }) => {
+            Some(MinerState { override_active: _, load, target_ore, target_refinery, phase }) => {
                 assert_no_float(load);
                 match target_ore {
                     None => {}
@@ -722,10 +731,15 @@ fn test_forbid_float_in_authoritative_state() {
                         assert_no_float(y);
                     }
                 }
+                match target_refinery {
+                    None => {}
+                    Some(id) => assert_no_float(id),
+                }
                 match phase {
-                    MinerPhase::Idle | MinerPhase::Mining => {}
-                    MinerPhase::TravelingToOre { ticks_left }
-                    | MinerPhase::TravelingToRefinery { ticks_left } => assert_no_float(ticks_left),
+                    MinerPhase::Idle
+                    | MinerPhase::TravelingToOre
+                    | MinerPhase::Mining
+                    | MinerPhase::TravelingToRefinery => {}
                 }
             }
         }

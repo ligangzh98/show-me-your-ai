@@ -1117,10 +1117,12 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
     assert!(miner.miner.is_some(), "出兵走 initial_miner_state 建不变量（必办项③）");
     assert_capability_invariants(&e);
 
-    // ⑥ 采矿闭环：自动寻矿 → 采集 → 返精炼卸货 → 资金上涨（矿脉储量递减）。
+    // ⑥ 采矿闭环：自动寻矿 → 真实行程 → 采集 → 返精炼卸货 → 资金上涨（矿脉储量递减）。
+    //    矿车 8 tick/格：基地→矿 13 格 + 采集 20 tick + 回精炼 9 格 ≈ 196 tick/车，
+    //    跑 800 tick 足够 ≥3 车满载入账。
     let funds_before = e.world().players[&0].funds;
     let ore_before: u64 = e.world().map.ore_amounts.values().map(|&a| u64::from(a)).sum();
-    for _ in 0..300 {
+    for _ in 0..800 {
         e.step();
     }
     let funds_after = e.world().players[&0].funds;

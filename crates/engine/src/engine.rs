@@ -351,8 +351,9 @@ impl Engine {
         //    ① 设的攻击目标同 tick 起追击/开火，与 Move 同 tick 起步同口径，
         //    详见 crate::combat 模块契约）；
         //    step_movement 移动积分器推进
-        //    （沿 find_path 结果连续推进、到达即停；纯运动学、不触碰矿车态；
-        //    追击移动目标由 tick_combat 逐 tick 重设后在此消费）；
+        //    （沿 find_path 结果连续推进、到达即停；纯运动学、不读写矿车态——
+        //    矿车自动行程由 tick_miners 把 TravelingTo* 的目标格写进 move_target
+        //    后在此真实推进；追击移动目标由 tick_combat 逐 tick 重设后在此消费）；
         //    tick_construction 推进部署链施工（每 tick +1，
         //    达 `build_time` 转「建造厂（完成）」——完成的建筑自下一 tick 的 ⓪
         //    计入电力、且 ① 的生产前置从下一 tick 起放行）；
@@ -485,8 +486,9 @@ impl Engine {
 /// 干预边界（矿车自动采矿的接管/恢复，非矿车透明），再记
 /// [`crate::state::Entity::order`] 当前指令（权威字段、入状态哈希）并按 Task 14/15
 /// 接线移动/攻击目标（`Move` 设 [`crate::state::Entity::move_target`]、`Attack` 设
-/// [`crate::state::Entity::attack_target`] 交战目标、其余单位类指令清之；移动
-/// 消费见 [`crate::move_`]、交战/追击消费见 [`crate::combat::tick_combat`]）。
+/// [`crate::state::Entity::attack_target`] 交战目标、`Stop` 清移动/攻击目标；
+/// `Mine` 的移动目标由干预边界按「恢复自动/指定矿区」写定，矿车不清、非矿车透明清之；
+/// 移动消费见 [`crate::move_`]、交战/追击消费见 [`crate::combat::tick_combat`]）。
 /// `SetRally` 本任务
 /// 无世界效果（出兵点随移动/寻路接线）；`Resign` 置席位败因集合（`resigned`，
 /// 终局裁决（[`crate::verdict`]）在 ③ 唯一评估点消费——败因与其余同场生效，
@@ -524,7 +526,10 @@ fn apply_command(
                     // Task 14/15 移动与交战接线：Move 设移动目标（新 leg 清
                     // path_param、积余严格保留）；Attack 设攻击目标（权威字段，
                     // 追击/开火由 tick_combat 逐 tick 驱动、同 tick 起效）；
-                    // Stop/Mine 清移动与攻击目标（矿车真实行程接管随后续任务）。
+                    // Stop 清移动与攻击目标。**Mine 不清移动目标**：矿车自动
+                    // 行程的 `move_target` 已由 `apply_miner_order` 按语义写定
+                    //（恢复自动 = 清、指定矿区 = 设该格），此处若再清会把自动行程
+                    // 打断；非矿车对 Mine 透明（沿用旧的清移动目标口径）。
                     match k {
                         CommandKind::Move { to, .. } => {
                             e.move_target = Some(to.clone());
@@ -536,9 +541,16 @@ fn apply_command(
                             e.move_int.path_param = 0;
                             e.attack_target = Some(*target);
                         }
-                        CommandKind::Stop { .. } | CommandKind::Mine { .. } => {
+                        CommandKind::Stop { .. } => {
                             e.move_target = None;
                             e.move_int.path_param = 0;
+                            e.attack_target = None;
+                        }
+                        CommandKind::Mine { .. } => {
+                            if e.miner.is_none() {
+                                e.move_target = None;
+                                e.move_int.path_param = 0;
+                            }
                             e.attack_target = None;
                         }
                         _ => unreachable!("本臂只匹配单位类指令"),

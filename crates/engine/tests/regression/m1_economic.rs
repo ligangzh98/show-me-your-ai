@@ -32,8 +32,9 @@ const REFINERY: ItemId = 4;
 const MINER: ItemId = 5;
 const WAR_FACTORY: ItemId = 7;
 
-/// 对局长度（tick）：脚本最后一条指令在 6106，其后 ~440 tick 让采矿闭环多轮入账。
-const TICKS: u64 = 6_550;
+/// 对局长度（tick）：脚本最后一条指令在 6106，其后约 1100 tick 让**真实行程**
+/// 的采矿闭环（8 tick/格）多轮入账。
+const TICKS: u64 = 7_200;
 
 fn rules() -> Ruleset {
     Ruleset::from_toml(FIRST_TOML).expect("data/factions/first.toml 应可加载")

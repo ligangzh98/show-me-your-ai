@@ -74,23 +74,27 @@ pub struct MoveIntegrator {
     pub remainder: Fixed,
 }
 
-/// 矿车工作阶段（[`MinerState::phase`]；Task 10）。
+/// 矿车工作阶段（[`MinerState::phase`]；Task 10，真实行程版）。
 ///
-/// 第一版**不做真移动**：往返用「阶段计时」表达（`ticks_left` = 占位行程
-/// 剩余 tick，速度 1 tick/格直线格距），实体位置不位移。**矿车阶段计时仍为
-/// 占位**——Task 14 只接管通用单位移动（[`crate::move_::step_movement`] 纯
-/// 运动学、不触碰 [`MinerState`]），矿车「真实行程」与阶段计时的缝合留后续
-/// 任务。测度断言状态转移与经济结果，**不断言位移路径**。
+/// **真实行程**：往返由通用移动积分器 [`crate::move_::step_movement`] 驱动
+/// （沿 [`crate::move_::find_path`] 路径、余数积分、到达停），矿车位置
+/// [`Entity::pos_x`]/[`Entity::pos_y`] 随行程真实推进——不再使用阶段计时占位。
+/// 阶段本身只表达状态（目标格/目标精炼厂分别记在
+/// [`MinerState::target_ore`]/[`MinerState::target_refinery`]，`move_target`
+/// 承载当前 leg 的到达判定；见 `economy::mining` 模块契约）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MinerPhase {
-    /// 空闲（无矿可采 / 无精炼可卸 / 被接管后复位）：每 tick 重新评估恢复条件。
+    /// 空闲（无矿可采 / 无精炼可卸 / 被接管后复位）：每 tick 重新评估恢复条件
+    /// 并选目标；选目标 = 本 tick 唯一一次 A*（见模块性能契约）。
     Idle,
-    /// 前往目标矿格（`ticks_left` 减到 0 后转 [`Self::Mining`]）。
-    TravelingToOre { ticks_left: u32 },
-    /// 矿格采集中（逐 tick 采入 [`MinerState::load`]）。
+    /// 前往 `target_ore` 格（由 `move_target` 驱动，位置落在该格后转
+    /// [`Self::Mining`]）。
+    TravelingToOre,
+    /// 矿格采集中（逐 tick 采入 [`MinerState::load`]；位置不动）。
     Mining,
-    /// 满载返精炼（`ticks_left` 减到 0 卸货 `funds += load` 并回矿）。
-    TravelingToRefinery { ticks_left: u32 },
+    /// 满载返 `target_refinery`（由 `move_target` 驱动，到达卸货
+    /// `funds += load` 并回矿）。
+    TravelingToRefinery,
 }
 
 /// 矿车自动采集状态（`MineOre` 能力，Task 10；挂 [`Entity::miner`]）。
@@ -100,7 +104,8 @@ pub enum MinerPhase {
 /// [`crate::economy::mining::initial_miner_state`] 在实体创建时建立，
 /// 由 [`crate::economy::mining`] 状态机与干预边界保持。
 ///
-/// **全部字段都是权威状态、入状态哈希**（override 标志/载量/目标矿格/工作阶段）。
+/// **全部字段都是权威状态、入状态哈希**（override 标志/载量/目标矿格/
+/// 目标精炼厂/工作阶段）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MinerState {
     /// 干预边界（方案 A，`miner_override` 标志）：true = 显式 `Move`/`Stop`
@@ -110,6 +115,9 @@ pub struct MinerState {
     pub load: u32,
     /// 目标矿格（与 [`MapState::ore_amounts`] 同键；`None` = 无目标）。
     pub target_ore: Option<(i32, i32)>,
+    /// 目标精炼厂（[`Self::phase`] = `TravelingToRefinery` 时有效；`None` =
+    /// 无目标）。到达判定取该实体锚点格；实体消失/非精炼厂 = 目标失效。
+    pub target_refinery: Option<EntityId>,
     /// 工作阶段。
     pub phase: MinerPhase,
 }
@@ -127,8 +135,9 @@ pub struct Entity {
     /// 当前指令（None = 无）。
     pub order: Option<CommandKind>,
     /// 移动目标格（Task 14；权威字段、入状态哈希）：`Move` 指令设之、
-    /// `Stop`/`Mine` 清之（`Attack` 先清、由 [`crate::combat::tick_combat`] 逐
-    /// tick 按目标当前位置重设——接敌移动 Task 15；矿车行程接管随后续任务）；
+    /// `Stop` 清之（矿车自动行程由 [`crate::economy::mining::tick_miners`] 在
+    /// `TravelingTo*` 阶段设之/到达清之）；`Attack` 先清、由
+    /// [`crate::combat::tick_combat`] 逐 tick 按目标当前位置重设——接敌移动 Task 15；
     /// [`crate::move_::step_movement`] 沿 [`crate::move_::find_path`] 结果推进、
     /// 到达目标格锚点即清（「到达停」）。`order` 只记指令原文不动，
     /// 移动驱动以本字段为唯一权威。

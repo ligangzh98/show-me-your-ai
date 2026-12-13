@@ -7,7 +7,7 @@
 //!   item/进度/总量及 FIFO 序都入哈希）、实体（含移动积分器余数、**移动目标**
 //!   [`Entity::move_target`]、**攻击目标/攻击冷却** [`Entity::attack_target`] /
 //!   [`Entity::attack_cooldown`]、**部署状态**
-//!   [`DeployState`]、**矿车态** [`MinerState`]）、地图（`w`/`h` 可走层尺寸、含**矿脉储量**
+//!   [`DeployState`]、**矿车态** [`MinerState`]（含目标矿格/目标精炼厂））、地图（`w`/`h` 可走层尺寸、含**矿脉储量**
 //!   [`MapState::ore_amounts`]）、**完成未放置建筑** [`WorldState::pending_placement`]
 //!   （完成序即写入序）与**实体 id 分配水位** [`WorldState::next_entity_id`]）。
 //!   **不含日志游标**——`hash_state` 只接受 `&WorldState`，而 [`WorldState`]
@@ -39,8 +39,10 @@ use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIn
 /// [`GridPos`]）→ v6（`Entity.order` 入编码，布局变更必须升域前缀）；
 /// 增 `Entity.move_target` 移动目标与 `MapState.w`/`h` 可走层尺寸（Task 14
 /// 移动/寻路字段布局变更）→ v7；增 `Entity.attack_target` 攻击目标与
-/// `Entity.attack_cooldown` 攻击冷却（Task 15 战斗字段布局变更）→ v8。
-const DOMAIN: &[u8] = b"ra2-world-state-v8";
+/// `Entity.attack_cooldown` 攻击冷却（Task 15 战斗字段布局变更）→ v8；
+/// 矿车真实行程：`MinerPhase` 阶段载荷改为无 `ticks_left`、`MinerState` 增
+/// `target_refinery`（矿车字段布局变更）→ v9。
+const DOMAIN: &[u8] = b"ra2-world-state-v9";
 
 /// 权威状态哈希（blake3，32 字节）。
 pub fn hash_state(state: &WorldState) -> [u8; 32] {
@@ -206,18 +208,16 @@ fn put_miner(out: &mut Vec<u8>, m: &Option<MinerState>) {
                     put_i32(out, y);
                 }
             }
-            match s.phase {
-                MinerPhase::Idle => put_u8(out, 0),
-                MinerPhase::TravelingToOre { ticks_left } => {
-                    put_u8(out, 1);
-                    put_u32(out, ticks_left);
-                }
-                MinerPhase::Mining => put_u8(out, 2),
-                MinerPhase::TravelingToRefinery { ticks_left } => {
-                    put_u8(out, 3);
-                    put_u32(out, ticks_left);
-                }
-            }
+            put_opt_entity_id(out, &s.target_refinery);
+            put_u8(
+                out,
+                match s.phase {
+                    MinerPhase::Idle => 0,
+                    MinerPhase::TravelingToOre => 1,
+                    MinerPhase::Mining => 2,
+                    MinerPhase::TravelingToRefinery => 3,
+                },
+            );
         }
     }
 }

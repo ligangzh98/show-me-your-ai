@@ -28,8 +28,10 @@
 //! 6. `path_param`：本 leg 沿路径累计消费的推进量（定点单位；到达清零）。
 //!
 //! 权威数值禁浮点；坐标一律 `i64` 算术（位置更新走 [`Fixed::add_sat`] /
-//! [`Fixed::sub_sat`] 饱和口径，Task 2）。本模块**不触碰**矿车态
-//! （[`MinerState`]）：矿车行程接管（真实行程缝合）留后续任务。
+//! [`Fixed::sub_sat`] 饱和口径，Task 2）。本模块是**纯运动学**：只按
+//! [`Entity::move_target`] 推进，不读/写 [`MinerState`]；矿车自动行程由
+//! [`crate::economy::mining::tick_miners`] 在 `TravelingTo*` 阶段把目标格写进
+//! `move_target`（到达由本模块清目标、矿车状态机在**同一 tick 的稍后**读位置判到达）。
 
 use protocol::{Fixed, GridPos, COORD_SCALE};
 
