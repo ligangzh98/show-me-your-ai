@@ -278,7 +278,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let conf = Conf {
+    let mut conf = Conf {
         window_title: if cfg.menu {
             "RA2-like RTS — 启动器".to_string()
         } else {
@@ -289,6 +289,9 @@ fn main() -> ExitCode {
         high_dpi: true,
         ..Default::default()
     };
+    // 4× MSAA：地物边缘在亚像素平移下保持平滑（否则要么锯齿闪烁、要么
+    // 整像素对齐产生 1px 跳动，看起来像矿田在「涨缩」）。
+    conf.sample_count = 4;
     macroquad::Window::from_config(conf, app(cfg));
     ExitCode::SUCCESS
 }

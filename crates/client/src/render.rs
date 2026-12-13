@@ -245,15 +245,14 @@ fn draw_ground(scene: &Scene) {
             let n = value_noise(cx as f32 * 0.055, cy as f32 * 0.055, 7) * 0.75
                 + value_noise(cx as f32 * 0.13, cy as f32 * 0.13, 19) * 0.25;
 
-            // 地物（矿/水/岩）quad 顶点对齐整像素：拖动时不会亚像素抖动
-            // （否则成片的矿格在平滑地形上会显得「一边移动一边涨缩」）。
+            // 地物（矿/水/岩）：**亚像素平滑移动**（配合 4× MSAA 抗锯齿）。
+            // 之前整像素对齐会让大块矿田按 1px 步进，视觉上像在「涨缩」。
             let diamond = |color: Color| {
                 let (gx, gy) = (cx as f32, cy as f32);
-                let snap = |p: (f32, f32)| (p.0.round(), p.1.round());
-                let p0 = snap(iso.project((sw, sh), gx, gy, 0.0));
-                let p1 = snap(iso.project((sw, sh), gx + 1.0, gy, 0.0));
-                let p2 = snap(iso.project((sw, sh), gx + 1.0, gy + 1.0, 0.0));
-                let p3 = snap(iso.project((sw, sh), gx, gy + 1.0, 0.0));
+                let p0 = iso.project((sw, sh), gx, gy, 0.0);
+                let p1 = iso.project((sw, sh), gx + 1.0, gy, 0.0);
+                let p2 = iso.project((sw, sh), gx + 1.0, gy + 1.0, 0.0);
+                let p3 = iso.project((sw, sh), gx, gy + 1.0, 0.0);
                 draw_triangle(Vec2::new(p0.0, p0.1), Vec2::new(p1.0, p1.1), Vec2::new(p2.0, p2.1), color);
                 draw_triangle(Vec2::new(p0.0, p0.1), Vec2::new(p2.0, p2.1), Vec2::new(p3.0, p3.1), color);
                 p0
@@ -275,12 +274,7 @@ fn draw_ground(scene: &Scene) {
                     let hx = hash01(cx, cy, 500 + d as u32);
                     let hy = hash01(cy, cx, 600 + d as u32);
                     let (dx, dy) = ((hx - 0.5) * 26.0, (hy - 0.5) * 15.0);
-                    draw_circle(
-                        (p0.0 + dx).round(),
-                        (p0.1 + dy).round(),
-                        1.1,
-                        art::c(art::ORE[0]),
-                    );
+                    draw_circle(p0.0 + dx, p0.1 + dy, 1.1, art::c(art::ORE[0]));
                 }
             } else if map.walk[idx] == 0 {
                 if border <= 3 {
