@@ -49,8 +49,20 @@ pub struct Camera {
 
 impl Camera {
     /// 等轴投影：格 → 屏幕（1 格宽 = `zoom` 像素，高为其半）。
+    ///
+    /// **平移吸附整像素**：把相机的平移量取整到屏幕像素，多出来的小数部分放进
+    /// `off`（与 `unproject` 共用，所以拾取依旧精确）。这样地面、地物、单位
+    /// **所有图层都以整像素步进移动**——不会出现「地物亚像素抖动 vs 地形平滑」
+    /// 的相对运动（那种差异会让人眼把矿田看成在涨缩）。
     pub fn iso(&self) -> crate::art::IsoCam {
-        crate::art::IsoCam { cx: self.x, cy: self.y, zoom: self.zoom, off: (0.0, 0.0) }
+        let k = self.zoom / 64.0;
+        let hw = crate::art::HW * k;
+        let hh = crate::art::HH * k;
+        let tx = (self.x - self.y) * hw;
+        let ty = (self.x + self.y) * hh;
+        let fx = tx - tx.floor();
+        let fy = ty - ty.floor();
+        crate::art::IsoCam { cx: self.x, cy: self.y, zoom: self.zoom, off: (fx, fy) }
     }
 
     /// 屏幕像素 → 世界格（浮点）。等轴：反解 2:1 投影。
@@ -1338,6 +1350,27 @@ mod tests {
         u.settings_open = true;
         let _ = u.on_event(Ev::Down { x: 400.0, y: 300.0, right: true }, &v);
         assert!(u.right_drag_from.is_none(), "设置面板（模态）里不起拖拽");
+    }
+
+    /// 相机平移**吸附整像素**：任何相机位置下，格点（含半格）都落在整像素上
+    /// （地面/地物/单位所有图层同步整像素步进，避免亚像素相对运动造成的“涨缩”错觉）。
+    #[test]
+    fn test_camera_projection_snaps_to_whole_pixels() {
+        for (dx, dy) in [(0.0f32, 0.0f32), (0.13, 0.0), (0.37, 0.61), (-1.7, 2.3)] {
+            let c = Camera { x: 10.0 + dx, y: 10.0 + dy, zoom: 48.0 };
+            for (gx, gy) in [(12.0f32, 11.0f32), (12.5, 11.5), (0.0, 0.0)] {
+                let (px, py) = c.world_to_screen((1280.0, 720.0), gx, gy);
+                assert!((px - px.round()).abs() < 1e-3, "x 应为整像素：{px}");
+                assert!((py - py.round()).abs() < 1e-3, "y 应为整像素：{py}");
+            }
+        }
+        // 亚像素微移（不跨像素）→ 投影完全一致
+        let mut c = Camera { x: 10.0, y: 10.0, zoom: 48.0 };
+        let p1 = c.world_to_screen((1280.0, 720.0), 12.0, 11.0);
+        c.x += 0.1;
+        c.y += 0.1;
+        let p2 = c.world_to_screen((1280.0, 720.0), 12.0, 11.0);
+        assert_eq!(p1.0, p2.0, "x 方向同像素内微移不应改变投影");
     }
 
     /// 相机平移符号约定：`pan_screen(+dx)` = 相机向右 → 画面内容左移。
