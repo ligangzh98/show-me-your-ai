@@ -183,8 +183,17 @@ pub fn pick_at<'a>(
     })
 }
 
-/// 矩形框选：世界格矩形（左闭右开）内、归属 `owner` 的实体 id（id 升序）。
-pub fn select_rect(
+/// 等轴下的**屏幕空间**框选：实体在屏幕上的包围盒与拖拽矩形相交 → 选中。
+///
+/// 为什么不用「四角反投影取世界包围盒」：等轴 2:1 投影把屏幕矩形映射成世界里的
+/// **菱形**，取其包围盒会额外框进视觉上在框外的单位；而只取两个对角点更糟——
+/// 会退化成一条细对角带（这正是「框选框不住一堆散开单位」的成因）。
+/// 屏幕空间求交 = 与眼睛所见一致。
+/// 实体包围盒 = 占地四角投影（`z = 0`）再向上扩到立绘高度（`z = 0.5` 单位 /
+/// `z = 1.6` 建筑），这样框住立绘上半身也能选中。
+pub fn select_screen_rect(
+    camera: &Camera,
+    screen: (f32, f32),
     rules: &Ruleset,
     entities: &[EntityView],
     owner: PlayerId,
@@ -196,8 +205,31 @@ pub fn select_rect(
         .filter(|e| e.owner == owner)
         .filter(|e| {
             let (x, y, w, h) = entity_cells(rules, e);
-            let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
-            x < rx1 && rx0 < x + w && y < ry1 && ry0 < y + h
+            let is_unit = rules
+                .items
+                .get(&e.kind)
+                .map(|d| d.category != ItemCategory::Building)
+                .unwrap_or(true);
+            let top_z = if is_unit { 0.5 } else { 1.6 };
+            let (mut sx0, mut sy0, mut sx1, mut sy1) =
+                (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            let corners = [
+                (x, y),
+                (x + w, y),
+                (x, y + h),
+                (x + w, y + h),
+            ];
+            for z in [0.0, top_z] {
+                for (gx, gy) in corners {
+                    let (px, py) =
+                        camera.iso().project(screen, gx as f32, gy as f32, z);
+                    sx0 = sx0.min(px);
+                    sy0 = sy0.min(py);
+                    sx1 = sx1.max(px);
+                    sy1 = sy1.max(py);
+                }
+            }
+            sx0 < rx1 && rx0 < sx1 && sy0 < ry1 && ry0 < sy1
         })
         .map(|e| e.id)
         .collect();
@@ -547,8 +579,6 @@ impl UiState {
 
     fn on_up(&mut self, view: &View, x: f32, y: f32) -> Vec<PlayerCommand> {
         let Some((ax, ay)) = self.drag_from.take() else { return Vec::new() };
-        let (x0, y0) = self.camera.screen_to_world(view.screen, ax.min(x), ay.min(y));
-        let (x1, y1) = self.camera.screen_to_world(view.screen, ax.max(x), ay.max(y));
         if (x - ax).abs() < 5.0 && (y - ay).abs() < 5.0 {
             // 单击（非拖拽）：点到己方 → 选中；否则 = 对当前选择**下令**（左键移动/攻击）。
             let (wx, wy) = self.camera.screen_to_world(view.screen, x, y);
@@ -567,8 +597,16 @@ impl UiState {
             self.status = "cleared".into();
             return Vec::new();
         } else {
-            self.selection =
-                select_rect(view.rules, view.entities, self.slot, (x0, y0, x1, y1));
+            // 框选在**屏幕空间**求交（等轴下反投影取世界矩形会退化成细对角带）。
+            let rect = (ax.min(x), ay.min(y), ax.max(x), ay.max(y));
+            self.selection = select_screen_rect(
+                &self.camera,
+                view.screen,
+                view.rules,
+                view.entities,
+                self.slot,
+                rect,
+            );
         }
         self.status = format!("selected {} units", self.selection.len());
         Vec::new()
@@ -816,6 +854,37 @@ mod tests {
 
     fn view<'a>(map: &'a MapData, rules: &'a Ruleset, ents: &'a [EntityView]) -> View<'a> {
         View { entities: ents, map, rules, screen: (1280.0, 720.0) }
+    }
+
+    /// 回归：等轴下框选必须在**屏幕空间**求交。
+    /// 旧实现只把拖拽矩形的两个对角点反投影成世界矩形——2:1 等轴下这会退化成
+    /// 一条细对角带，框里绝大多数单位都选不中（「框选框不住」的真因）。
+    #[test]
+    fn test_drag_select_covers_spread_units_in_iso() {
+        let (m, r) = (map(), rules());
+        // 三支己方部队散布在 map 三处（footprint 2×2），外加一支敌方。
+        let ents = vec![
+            ent(1, 0, 1, 1, 1),
+            ent(2, 0, 1, 4, 1),
+            ent(3, 0, 1, 1, 4),
+            ent(9, 1, 1, 4, 4),
+        ];
+        let mut u = ui(false);
+        u.camera.zoom = 64.0; // 放大到 1 格 ≈ 32px 半宽，三支部队在屏幕上真正散开
+        let v = view(&m, &r, &ents);
+
+        // 一个框覆盖前两支、但够不到第三支（屏幕 620..820 × 330..470）。
+        let _ = u.on_event(Ev::Down { x: 620.0, y: 330.0, right: false }, &v);
+        let _ = u.on_event(Ev::Move(820.0, 470.0), &v);
+        let out = u.on_event(Ev::Up { x: 820.0, y: 470.0, right: false }, &v);
+        assert!(out.is_empty(), "框选不发指令");
+        assert_eq!(u.selection, vec![1, 2], "框内两支己方部队都要选中（旧实现在此为空）");
+
+        // 整个视口都框上 → 三支己方全中，敌方 9 永不入选。
+        let _ = u.on_event(Ev::Down { x: 10.0, y: 10.0, right: false }, &v);
+        let _ = u.on_event(Ev::Move(1270.0, 710.0), &v);
+        let _ = u.on_event(Ev::Up { x: 1270.0, y: 710.0, right: false }, &v);
+        assert_eq!(u.selection, vec![1, 2, 3], "全屏框选 = 己方全部、不含敌方");
     }
 
     /// 屏幕 → 格换算：中心 = 相机格坐标，负坐标 floor 语义。
