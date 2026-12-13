@@ -196,8 +196,8 @@ fn draw_ground(scene: &Scene) {
     let cy1 = (vy1.ceil() as i32 + 2).min(map.h as i32);
     let (mw, mh) = (map.w as i32, map.h as i32);
 
-    // 地图外 = 深色海洋：避免视口贴边时大片纯黑，看起来像「地形没补全」。
-    draw_rectangle(0.0, 0.0, sw, sh, art::c(0x0e1a20));
+    // 地图外 = 近黑虚空（不是水）：视口贴边时不会和水域混淆成"湖"。
+    draw_rectangle(0.0, 0.0, sw, sh, art::c(0x0a0d10));
 
     // ---- 连续地形网格（半格步长；顶点共享 → 无接缝） ----
     {
@@ -325,6 +325,23 @@ fn draw_ground(scene: &Scene) {
                         art::c(art::HILL[0]));
                 }
             }
+        }
+    }
+
+    // 海岸线：地图四周描一圈浅色边界，明确「这里是地图边界」。
+    {
+        let edge = Color::new(0.35, 0.52, 0.6, 0.85);
+        let (w, h) = (map.w as f32, map.h as f32);
+        let corners = [
+            iso.project((sw, sh), 0.0, 0.0, 0.0),
+            iso.project((sw, sh), w, 0.0, 0.0),
+            iso.project((sw, sh), w, h, 0.0),
+            iso.project((sw, sh), 0.0, h, 0.0),
+        ];
+        for i in 0..4 {
+            let a = corners[i];
+            let b = corners[(i + 1) % 4];
+            draw_line(a.0, a.1, b.0, b.1, 2.0, edge);
         }
     }
 }
