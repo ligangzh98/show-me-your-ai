@@ -63,6 +63,7 @@ mod observe {
             move_target: None,
             attack_target: None,
             attack_cooldown: 0,
+            auto_attack: false,
             deploy: None,
             miner: None,
         }
@@ -908,6 +909,7 @@ mod m3_match {
             move_target: None,
             attack_target: None,
             attack_cooldown: 0,
+            auto_attack: false,
             deploy: if conyard {
                 Some(DeployState::BuildingComplete { from_item: CONYARD })
             } else {

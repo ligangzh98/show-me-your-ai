@@ -535,16 +535,20 @@ fn apply_command(
                             e.move_target = Some(to.clone());
                             e.move_int.path_param = 0;
                             e.attack_target = None;
+                            e.auto_attack = false;
                         }
                         CommandKind::Attack { target, .. } => {
                             e.move_target = None;
                             e.move_int.path_param = 0;
                             e.attack_target = Some(*target);
+                            // 玩家/有序攻击：允许追击（守备自动索敌则只原地开火）。
+                            e.auto_attack = false;
                         }
                         CommandKind::Stop { .. } => {
                             e.move_target = None;
                             e.move_int.path_param = 0;
                             e.attack_target = None;
+                            e.auto_attack = false;
                         }
                         CommandKind::Mine { .. } => {
                             if e.miner.is_none() {
@@ -552,6 +556,7 @@ fn apply_command(
                                 e.move_int.path_param = 0;
                             }
                             e.attack_target = None;
+                            e.auto_attack = false;
                         }
                         _ => unreachable!("本臂只匹配单位类指令"),
                     }

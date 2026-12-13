@@ -7,12 +7,12 @@
 //!   [`crate::move_::step_movement`]（[`crate::engine::Engine::step`] 相位注释
 //!   同口径）——① 设的攻击目标**同 tick** 起追击/开火，与 `Move` 同 tick 起步
 //!   同口径。
-//! - **交战触发**：显式 `Attack` 指令设置攻击目标；此外**守备自动索敌**：
+//! - **交战触发**：显式 `Attack` 指令设置攻击目标（可追击）；此外**守备自动索敌**：
 //!   有武器、没有攻击目标、也没有移动指令（`move_target == None`）的实体，每 tick
-//!   自动锁定 `range + AUTO_ACQUIRE_MARGIN`（切比雪夫格）内**最近**的敌方实体
-//!   （等距取最小 `EntityId`，确定性）——基地被袭时驻军会自动还击。
-//!   显式 `Move`/`Stop` 会清攻击目标（接管）；**显式 `Attack` 永远优先**（已有目标
-//!   不覆盖）。巡逻/警戒半径（leash）留后续任务。
+//!   自动锁定**武器射程内**最近的敌方实体（等距取最小 `EntityId`，确定性），并标记
+//!   [`crate::state::Entity::auto_attack`]——这类目标**只原地开火、绝不追击**，
+//!   目标走出射程就放弃（否则每来一波敌人驻军就被拖走一段，站位越跑越远）。
+//!   显式 `Move`/`Stop`/`Mine` 会清攻击目标（接管）；**显式 `Attack` 永远优先**。
 //! - **交战循环（v1 极简）**：有攻击目标的实体按 `EntityId` 升序结算（顺序写死
 //!   ——同 tick 内先死者的还击打不出）：目标死亡/丢失 → 清目标（连同追击
 //!   [`crate::state::Entity::move_target`]，防悬空）；射程内 → 站桩开火
@@ -111,10 +111,6 @@ pub fn tick_combat(world: &mut WorldState, rules: &Ruleset) {
     }
 }
 
-/// 守备自动索敌的额外半径（格）：在武器射程之外再多看几格，
-/// 让「敌人贴着射程边缘打建筑」时驻军也会扑上去（RA2 的防御手感）。
-const AUTO_ACQUIRE_MARGIN: i64 = 3;
-
 /// 守备自动索敌（每 tick 在 [`tick_combat`] 开头、按 `EntityId` 升序）：
 /// 只处理「有武器 + 无攻击目标 + 无移动指令」的实体；锁定最近敌方实体。
 /// 不到射程内会由 [`engage`] 的追击逻辑走过去（复用外围槽位分配）。
@@ -135,7 +131,9 @@ fn acquire_targets(world: &mut WorldState, rules: &Ruleset) {
             continue;
         };
         let ac = crate::move_::cell_at(e.pos_x, e.pos_y);
-        let radius = weapon.range + AUTO_ACQUIRE_MARGIN;
+        // **只锁定射程内的目标**：守备单位不追击（见 [`engage`] 的 out-of-range 分支），
+        // 否则每来一波敌人就被拖走一段，站位会越跑越远。
+        let radius = weapon.range;
         let mut best: Option<(i64, EntityId)> = None;
         for (tid, owner, tc) in &targets {
             if *owner == e.owner {
@@ -159,6 +157,8 @@ fn acquire_targets(world: &mut WorldState, rules: &Ruleset) {
         if let Some((_, tid)) = best {
             if let Some(e) = world.entities.get_mut(&id) {
                 e.attack_target = Some(tid);
+                // 标记为守备自动目标：只原地开火，不追击。
+                e.auto_attack = true;
             }
         }
     }
@@ -209,8 +209,16 @@ fn engage(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
             apply_damage(world, rules, target_id, dmg);
             cooldown = weapon.cooldown_ticks;
         }
+    } else if world.entities.get(&id).map(|e| e.auto_attack).unwrap_or(false) {
+        // 守备自动索敌：目标走出射程 → **放弃目标、原地不动**（不追击）。
+        // 下一 tick 目标若重新进入射程，会自动再锁定并开火。
+        clear_engagement(world, id);
+        if let Some(e) = world.entities.get_mut(&id) {
+            e.attack_cooldown = cooldown;
+        }
+        return;
     } else {
-        // 射程外：追击——走到**目标外围的槽位**（按 entity id 分配、避占），
+        // 射程外（有序攻击）：追击——走到**目标外围的槽位**（按 entity id 分配、避占），
         // 而不是所有人挤到目标锚点格（多单位围上去会重叠成一坨）。
         let footprint = rules
             .items
@@ -231,6 +239,7 @@ fn clear_engagement(world: &mut WorldState, id: EntityId) {
         e.attack_target = None;
         e.move_target = None;
         e.move_int.path_param = 0;
+        e.auto_attack = false;
     }
 }
 

@@ -453,6 +453,7 @@ fn ent(
         move_target: None,
         attack_target: None,
         attack_cooldown: 0,
+        auto_attack: false,
         deploy,
         miner: None,
     }

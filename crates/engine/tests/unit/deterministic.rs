@@ -100,6 +100,7 @@ fn entity_alpha() -> Entity {
         // 战斗态代表值（Task 15）：攻击目标 + 攻击冷却。
         attack_target: Some(3),
         attack_cooldown: 5,
+        auto_attack: false,
         deploy: Some(DeployState::BuildingComplete { from_item: 2 }),
         // 矿车态代表值（Task 10，真实行程版）：override/载量/目标矿格/目标精炼厂/阶段。
         miner: Some(MinerState {
@@ -125,6 +126,7 @@ fn entity_beta() -> Entity {
         move_target: None,
         attack_target: None,
         attack_cooldown: 0,
+        auto_attack: false,
         deploy: Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1 }),
         miner: None,
     }
@@ -821,6 +823,7 @@ fn runner(id: u64, x: i64, y: i64, target: Option<GridPos>) -> Entity {
         move_target: target,
         attack_target: None,
         attack_cooldown: 0,
+        auto_attack: false,
     }
 }
 

@@ -122,6 +122,7 @@ fn ent(id: EntityId, owner: PlayerId, kind: ItemId, gx: i64, gy: i64, hp: i64) -
         move_target: None,
         attack_target: None,
         attack_cooldown: 0,
+        auto_attack: false,
         deploy: None,
         miner: None,
     }
@@ -208,8 +209,8 @@ fn test_death_cleans_attack_references() {
     assert_eq!(e.move_target, None, "目标丢失必须解除追击");
 }
 
-/// 守备自动索敌：空闲（无移动指令）且有武器的单位，自动锁定
-/// `射程 + 3` 内最近的敌方实体，并在同 tick 开火（基地被袭时驻军会还击）。
+/// 守备自动索敌：空闲（无移动指令）且有武器的单位，自动锁定**射程内**最近的
+/// 敌方实体并在同 tick 开火；**不追击**——目标在射程外时完全不理会（也不移动）。
 #[test]
 fn test_idle_unit_auto_acquires_and_fires() {
     let r = rules();
@@ -219,13 +220,24 @@ fn test_idle_unit_auto_acquires_and_fires() {
     assert_eq!(w.entities[&1].attack_target, Some(2), "空闲守军自动索敌");
     assert!(w.entities[&2].hp < 1000, "进入射程即同 tick 开火（hp={}）", w.entities[&2].hp);
 
-    // 距离 = 射程 + 3 的边界仍可索敌；再远 1 格不索敌。
-    let mut w = world(vec![ent(1, 0, 1, 1, 1, 100), ent(2, 1, 2, 1, 6, 1000)]);
+    // 射程外 1 格 → 不锁定（守备不追击，因此没有「索敌半径」这一说）。
+    let mut w = world(vec![ent(1, 0, 1, 1, 1, 100), ent(2, 1, 2, 1, 4, 1000)]);
     tick_combat(&mut w, &r);
-    assert_eq!(w.entities[&1].attack_target, Some(2), "射程+3 边界内可索敌");
-    let mut w = world(vec![ent(1, 0, 1, 1, 1, 100), ent(2, 1, 2, 1, 7, 1000)]);
+    assert_eq!(w.entities[&1].attack_target, None, "射程外不锁定（守备不追击）");
+    assert_eq!(w.entities[&1].move_target, None, "守备单位不得移动");
+
+    // 目标走进射程 → 锁定并开火；随后走出射程 → 放弃目标，**位置不变**。
+    let mut w = world(vec![ent(1, 0, 1, 1, 1, 100), ent(2, 1, 2, 3, 1, 1000)]);
     tick_combat(&mut w, &r);
-    assert_eq!(w.entities[&1].attack_target, None, "超出索敌半径不锁定");
+    assert_eq!(w.entities[&1].attack_target, Some(2), "射程内自动锁定");
+    assert!(w.entities[&1].auto_attack, "标记为守备自动目标");
+    // 敌人后退到射程外
+    w.entities.get_mut(&2).unwrap().pos_x = Fixed(9 * COORD_SCALE);
+    tick_combat(&mut w, &r);
+    let u = &w.entities[&1];
+    assert_eq!(u.attack_target, None, "目标走出射程 → 放弃（不追击）");
+    assert_eq!(u.move_target, None, "绝不产生追击移动");
+    assert_eq!(u.pos_x, Fixed(1 * COORD_SCALE), "站位不变");
 }
 
 /// 自动索敌的边界：**移动指令优先**（不打断玩家走路）、**显式目标不被覆盖**、

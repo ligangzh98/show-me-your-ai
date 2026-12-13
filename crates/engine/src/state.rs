@@ -152,6 +152,10 @@ pub struct Entity {
     /// `武器 cooldown_ticks`，交战中（有 [`Self::attack_target`]）每 tick 递减 1、
     /// 归零方可再开火（脱离交战冻结）。
     pub attack_cooldown: u64,
+    /// 攻击目标来自**守备自动索敌**（而非玩家 `Attack` 指令）。
+    /// `true` → 只在本方射程内开火，**不追击、不离开原位**；目标走出射程即放弃。
+    /// `Attack` 指令设 `false`（有序追击）；`Move`/`Stop`/目标死亡清目标时一并清零。
+    pub auto_attack: bool,
     /// 部署链生命周期状态（见 [`DeployState`]；`None` = 非部署链「其它」类）。
     pub deploy: Option<DeployState>,
     /// 矿车自动采集状态（见 [`MinerState`]；`None` = 非矿车「其它」类）。

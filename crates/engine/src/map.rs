@@ -332,6 +332,7 @@ impl MapData {
                     move_target: None,
                     attack_target: None,
                     attack_cooldown: 0,
+                    auto_attack: false,
                     deploy: crate::deploy::initial_deploy_state(e.item, def),
                     miner: crate::economy::mining::initial_miner_state(def),
                 })

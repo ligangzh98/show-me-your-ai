@@ -601,6 +601,7 @@ fn ent(id: EntityId, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity 
         move_target: None,
         attack_target: None,
         attack_cooldown: 0,
+        auto_attack: false,
         deploy: None,
         miner: None,
     }
