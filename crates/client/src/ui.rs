@@ -563,7 +563,7 @@ pub fn settings_button_rect() -> (f32, f32, f32, f32) {
 /// 设置面板矩形（居中于游戏区，不压侧栏）。
 pub fn settings_panel_rect() -> (f32, f32, f32, f32) {
     let (sw, sh) = (screen_width(), screen_height());
-    let (w, h) = (400.0f32, 330.0f32);
+    let (w, h) = (400.0f32, 380.0f32);
     ((sw - SIDEBAR_W - w) / 2.0, (sh - h) / 2.0, w, h)
 }
 
@@ -614,6 +614,12 @@ pub fn zoom_button_rects() -> [(f32, (f32, f32, f32, f32)); 4] {
     out
 }
 
+/// 设置面板里的「退出游戏」按钮矩形（二次确认才真的退）。
+pub fn quit_button_rect() -> (f32, f32, f32, f32) {
+    let (px, py, _pw, _ph) = settings_panel_rect();
+    (px + 16.0, py + 278.0, 240.0, 38.0)
+}
+
 /// 侧栏底部「设置 / 游戏速度」按钮。
 pub fn draw_settings_button(open: bool, lang: Lang, font: Option<&Font>) {
     let (x, y, w, h) = settings_button_rect();
@@ -635,6 +641,7 @@ pub fn draw_settings_panel(
     open: bool,
     speed_permille: u64,
     zoom: f32,
+    quit_armed: bool,
     lang: Lang,
     font: Option<&Font>,
 ) {
@@ -732,12 +739,39 @@ pub fn draw_settings_panel(
         "Faster = production / movement / combat all advance faster"
     };
     l10n::text(font, hint, px + 16.0, py + 258.0, 12.5, c(TEXT_DIM));
+    // 退出游戏（二次确认，防误触）
+    let (qx, qy, qw, qh) = quit_button_rect();
+    draw_rectangle(qx, qy, qw, qh, c(if quit_armed { 0x4a2626 } else { 0x241a1a }));
+    draw_rectangle_lines(
+        qx,
+        qy,
+        qw,
+        qh,
+        if quit_armed { 2.0 } else { 1.0 },
+        Color::new(0.75, 0.35, 0.35, 0.95),
+    );
+    let qlabel = if quit_armed {
+        if lang.zh() { "再次点击确认退出" } else { "CLICK AGAIN TO QUIT" }
+    } else if lang.zh() {
+        "退出游戏"
+    } else {
+        "QUIT GAME"
+    };
+    let qdim = l10n::measure(font, qlabel, 16.0);
+    l10n::text(
+        font,
+        qlabel,
+        qx + (qw - qdim.width) / 2.0,
+        qy + 25.0,
+        16.0,
+        Color::new(0.95, 0.55, 0.55, 0.98),
+    );
     let close = if lang.zh() {
         "点击框外 / F2 / Esc 关闭"
     } else {
         "click outside / F2 / Esc to close"
     };
-    l10n::text(font, close, px + 16.0, py + ph - 20.0, 12.5, c(TEXT_DIM));
+    l10n::text(font, close, px + 16.0, py + ph - 18.0, 12.5, c(TEXT_DIM));
 }
 // ---- 命中测试（输入层用；与绘制共用同一套布局常量）----------------------
 

@@ -405,6 +405,8 @@ pub struct UiState {
     pub settings_open: bool,
     /// 游戏速度（千分比，1000 = 1×）。本地展示值；真正生效在宿主 pacing。
     pub speed_permille: u64,
+    /// 设置面板里「退出游戏」是否已进入二次确认（防误触）。
+    pub quit_armed: bool,
 }
 
 impl UiState {
@@ -429,6 +431,7 @@ impl UiState {
             tick: 0,
             settings_open: false,
             speed_permille: 1000,
+            quit_armed: false,
         }
     }
 
@@ -505,6 +508,7 @@ impl UiState {
             Ev::Move(x, y) => {
                 let (px, py) = self.cursor;
                 self.cursor = (x, y);
+                if !self.settings_open {
                 if let Some((sx, sy)) = self.right_drag_from {
                     if !self.right_dragging
                         && ((x - sx).abs() > RIGHT_DRAG_THRESHOLD
@@ -517,6 +521,7 @@ impl UiState {
                         self.camera.pan_screen(-(x - px), -(y - py));
                         self.camera.clamp_to_map(view.map.w, view.map.h, view.screen);
                     }
+                }
                 }
                 Vec::new()
             }
@@ -547,9 +552,14 @@ impl UiState {
                 } else if self.menu_open {
                     self.menu_open = false;
                     self.status = "build menu closed".into();
-                } else {
+                } else if !self.selection.is_empty() {
                     self.selection.clear();
                     self.status = "selection cleared".into();
+                } else {
+                    // 没有可取消的东西 → 打开设置面板（里面有「退出游戏」）。
+                    self.settings_open = true;
+                    self.quit_armed = false;
+                    self.status = "设置：Esc/F2 关闭 · 可退出游戏".into();
                 }
                 Vec::new()
             }
@@ -594,9 +604,12 @@ impl UiState {
         }
         // 右键先记锚点：抬起时若没拖动才当作「取消选中/退出放置」。
         // （旁观只读，但**平移地图**仍允许——相机不是指令。）
+        // 设置面板打开时（模态）不拖地图，避免在弹窗上误操作。
         if right {
-            self.right_drag_from = Some((x, y));
-            self.right_dragging = false;
+            if !self.settings_open {
+                self.right_drag_from = Some((x, y));
+                self.right_dragging = false;
+            }
             return Vec::new();
         }
         if self.spectator {
@@ -732,8 +745,20 @@ impl UiState {
         })
     }
 
+    /// 兜底：右键抬起事件丢失（在窗口外松开、失焦）时清拖拽状态，
+    /// 否则「鼠标一动地图就跟着跑」。
+    pub fn abort_right_drag(&mut self) {
+        self.right_drag_from = None;
+        self.right_dragging = false;
+    }
+
     /// 右键抬起：拖动过 = 只是平移地图；没拖动 = 原有的「取消」语义。
     fn on_right_up(&mut self, view: &View, x: f32, y: f32) -> Vec<PlayerCommand> {
+        if self.settings_open {
+            self.right_drag_from = None;
+            self.right_dragging = false;
+            return Vec::new();
+        }
         let Some((sx, sy)) = self.right_drag_from.take() else {
             return Vec::new();
         };
@@ -1087,6 +1112,42 @@ mod tests {
         let out = u.on_event(Ev::Up { x: 700.0, y: 320.0, right: true }, &v);
         assert!(out.is_empty(), "拖动抬起不下令");
         assert_eq!(u.selection, vec![1], "拖动抬起不取消选中");
+    }
+
+    /// Esc 语义：先取消（放置 → 菜单 → 选中），**没东西可取消时打开设置面板**
+    /// （里面有「退出游戏」）——这是窗口化下的退出入口。
+    #[test]
+    fn test_escape_cancels_then_opens_settings() {
+        let (m, r) = (map(), rules());
+        let ents = vec![ent(1, 0, 1, 1, 1)];
+        let v = view(&m, &r, &ents);
+        let mut u = ui(false);
+        u.selection = vec![1];
+        let _ = u.on_event(Ev::Esc, &v);
+        assert!(u.selection.is_empty(), "第一次 Esc = 清选中");
+        assert!(!u.settings_open, "还有东西可取消时不弹面板");
+        let _ = u.on_event(Ev::Esc, &v);
+        assert!(u.settings_open, "无对象可取消 → Esc 打开设置面板（退出入口）");
+    }
+
+    /// 拖拽态兜底：`abort_right_drag` 后鼠标移动不再平移；设置面板打开时也不起拖。
+    #[test]
+    fn test_right_drag_abort_and_modal_guard() {
+        let (m, r) = (map(), rules());
+        let ents = vec![ent(1, 0, 1, 1, 1)];
+        let v = view(&m, &r, &ents);
+        let mut u = ui(false);
+        let _ = u.on_event(Ev::Down { x: 600.0, y: 300.0, right: true }, &v);
+        let _ = u.on_event(Ev::Move(700.0, 320.0), &v);
+        assert!(u.right_dragging, "拖动中");
+        u.abort_right_drag();
+        let cam = (u.camera.x, u.camera.y);
+        let _ = u.on_event(Ev::Move(900.0, 500.0), &v);
+        assert_eq!((u.camera.x, u.camera.y), cam, "清拖拽后鼠标移动不再平移地图");
+
+        u.settings_open = true;
+        let _ = u.on_event(Ev::Down { x: 400.0, y: 300.0, right: true }, &v);
+        assert!(u.right_drag_from.is_none(), "设置面板（模态）里不起拖拽");
     }
 
     /// 相机平移符号约定：`pan_screen(+dx)` = 相机向右 → 画面内容左移。

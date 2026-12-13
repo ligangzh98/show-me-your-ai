@@ -106,7 +106,7 @@ fn usage() -> &'static str {
      \tclient [--connect <host:port> | --embedded] [--map <map.toml>] [--slot <u8>]\n\
      \t[--spectate] [--seed <u64>] [--echo-bots <n>] [--demo] [--shot-dir <dir>]\n\
      \t--connect 走 TCP 连宿主；--embedded 内嵌宿主（调试用）；--quick 跳过菜单直接开局。\n\
-     \t键位: 左键拖拽=框选 左键点地=移动/攻击 右键=取消选中 B=建造菜单 D=部署 Esc=取消 F10=投降\n\
+     \t键位: 左键拖拽=框选 左键点地=移动/攻击 右键=取消选中 B=建造菜单 D=部署 Esc=取消/设置 F10=投降\n\
      \t\tCtrl+1..9=设编队 1..9=选编队 方向键=平移 滚轮=缩放 小地图点击=跳转"
 }
 
@@ -680,6 +680,7 @@ async fn run(
         // F2 = 设置面板开关（游戏速度）。
         if is_key_pressed(KeyCode::F2) {
             ui.settings_open = !ui.settings_open;
+            ui.quit_armed = false;
         }
         // 1. 取最新观察帧（权威状态唯一来源）。
         if let Some(o) = net.obs.lock().expect("obs 锁").take() {
@@ -732,6 +733,20 @@ async fn run(
         if is_mouse_button_pressed(MouseButton::Left) && ui.settings_open {
             let (mx, my) = mouse_position();
             let inside = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
+            // 「退出游戏」：点一次进入确认态，再点一次才真的退出（防误触）。
+            let mut quit_clicked = false;
+            if inside(ui::quit_button_rect()) {
+                quit_clicked = true;
+                if ui.quit_armed {
+                    trace("退出游戏（用户确认）——关闭窗口，宿主与 AI 自行收尾");
+                    std::process::exit(0);
+                }
+                ui.quit_armed = true;
+                ui.status = "再点一次「退出游戏」确认".into();
+            }
+            if !quit_clicked {
+                ui.quit_armed = false;
+            }
             for (permille, r) in ui::speed_button_rects() {
                 if inside(r) {
                     for cmd in ui.set_speed(permille) {
@@ -755,8 +770,9 @@ async fn run(
                     break;
                 }
             }
-            if !inside(ui::settings_button_rect()) {
+            if !quit_clicked && !inside(ui::settings_button_rect()) {
                 ui.settings_open = false;
+                ui.quit_armed = false;
             }
             settings_consumed = true;
         }
@@ -867,6 +883,7 @@ async fn run(
             // 设置面板打开时：Esc 只关面板（不退放置/不投降）。
             if ui.settings_open && matches!(ev, Ev::Esc) {
                 ui.settings_open = false;
+                ui.quit_armed = false;
                 continue;
             }
             // 侧栏/设置那次点击已被消费 → 不再落到世界（避免"点图标顺手给单位下移动令"）。
@@ -890,6 +907,12 @@ async fn run(
                     trace("指令通道已关闭（宿主收尾）");
                 }
             }
+        }
+
+        // 右键抬起事件丢失（在窗口外松开 / 失焦）→ 兜底清拖拽状态，
+        // 否则拖拽态会卡住，之后鼠标一动地图就跟着跑。
+        if !is_mouse_button_down(MouseButton::Right) {
+            ui.abort_right_drag();
         }
 
         // 2.4 EVA 播报：新建筑/新单位出现即播；终局播胜负
@@ -1084,6 +1107,7 @@ async fn run(
             ui.settings_open,
             ui.speed_permille,
             ui.camera.zoom,
+            ui.quit_armed,
             lang,
             cjk_font.as_ref(),
         );
@@ -1179,6 +1203,7 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene, lang: l10n::Lan
         scene.ui.settings_open,
         scene.ui.speed_permille,
         scene.ui.camera.zoom,
+        scene.ui.quit_armed,
         lang,
         cjk_font,
     );
