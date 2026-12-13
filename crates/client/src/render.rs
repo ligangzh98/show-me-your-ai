@@ -245,12 +245,15 @@ fn draw_ground(scene: &Scene) {
             let n = value_noise(cx as f32 * 0.055, cy as f32 * 0.055, 7) * 0.75
                 + value_noise(cx as f32 * 0.13, cy as f32 * 0.13, 19) * 0.25;
 
+            // 地物（矿/水/岩）quad 顶点对齐整像素：拖动时不会亚像素抖动
+            // （否则成片的矿格在平滑地形上会显得「一边移动一边涨缩」）。
             let diamond = |color: Color| {
                 let (gx, gy) = (cx as f32, cy as f32);
-                let p0 = iso.project((sw, sh), gx, gy, 0.0);
-                let p1 = iso.project((sw, sh), gx + 1.0, gy, 0.0);
-                let p2 = iso.project((sw, sh), gx + 1.0, gy + 1.0, 0.0);
-                let p3 = iso.project((sw, sh), gx, gy + 1.0, 0.0);
+                let snap = |p: (f32, f32)| (p.0.round(), p.1.round());
+                let p0 = snap(iso.project((sw, sh), gx, gy, 0.0));
+                let p1 = snap(iso.project((sw, sh), gx + 1.0, gy, 0.0));
+                let p2 = snap(iso.project((sw, sh), gx + 1.0, gy + 1.0, 0.0));
+                let p3 = snap(iso.project((sw, sh), gx, gy + 1.0, 0.0));
                 draw_triangle(Vec2::new(p0.0, p0.1), Vec2::new(p1.0, p1.1), Vec2::new(p2.0, p2.1), color);
                 draw_triangle(Vec2::new(p0.0, p0.1), Vec2::new(p2.0, p2.1), Vec2::new(p3.0, p3.1), color);
                 p0
@@ -278,7 +281,8 @@ fn draw_ground(scene: &Scene) {
                 diamond(art::c(art::WATER[1]));
             } else {
                 let (gx, gy) = (cx as f32, cy as f32);
-                let p0 = iso.project((sw, sh), gx, gy, 0.0);
+                let (p0x, p0y) = iso.project((sw, sh), gx, gy, 0.0);
+                let p0 = ((p0x).round(), (p0y).round());
                 // 细颗粒纹理：每格 3 颗 1px 颗粒（世界锚定；由哈希决定位置/明暗），
                 // 给平滑色块加「沙砾/草皮」质感，但不会形成格子边。
                 for k in 0..3i32 {
