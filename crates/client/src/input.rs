@@ -579,6 +579,11 @@ impl UiState {
         }
     }
 
+    /// 从侧栏图标选条目（与 `B` 菜单同一路径：建筑→放置模式，单位→入队）。
+    pub fn pick_item(&mut self, view: &View, item: ItemId) -> Vec<PlayerCommand> {
+        self.on_pick_item(view, item)
+    }
+
     fn on_pick_item(&mut self, view: &View, item: ItemId) -> Vec<PlayerCommand> {
         let Some(def) = view.rules.items.get(&item) else { return Vec::new() };
         match def.category {

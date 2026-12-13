@@ -287,3 +287,90 @@ pub fn draw_message_bar(text: &str) {
     panel(12.0, sh - 42.0, w, 30.0, 0x0e1114, true);
     draw_text(if text.is_empty() { "READY" } else { text }, 20.0, sh - 21.0, 15.0, c(0xa8d8b0));
 }
+
+
+// ---- 命中测试（输入层用；与绘制共用同一套布局常量）----------------------
+
+/// 页签三块矩形。
+pub fn tab_rects() -> [(f32, f32, f32, f32); 3] {
+    let x = screen_width() - SIDEBAR_W;
+    let ty = 12.0 + RADAR + 12.0;
+    let tw = (SIDEBAR_W - 16.0) / 3.0;
+    [
+        (x + 8.0, ty, tw - 2.0, 24.0),
+        (x + 8.0 + tw, ty, tw - 2.0, 24.0),
+        (x + 8.0 + 2.0 * tw, ty, tw - 2.0, 24.0),
+    ]
+}
+
+/// 雷达矩形。
+pub fn radar_rect() -> (f32, f32, f32, f32) {
+    let x = screen_width() - SIDEBAR_W;
+    (x + (SIDEBAR_W - RADAR) / 2.0, 12.0, RADAR, RADAR)
+}
+
+/// 当前页签下的图标格（与 `draw_sidebar` 同一布局）。
+pub fn icon_rects(rules: &Ruleset, active_tab: usize) -> Vec<(u32, (f32, f32, f32, f32))> {
+    let x = screen_width() - SIDEBAR_W;
+    let gy0 = 12.0 + RADAR + 12.0 + 32.0;
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    for (kind, def) in rules.items.iter() {
+        if category_of(def) != active_tab {
+            continue;
+        }
+        let col = (idx % 3) as f32;
+        let row = (idx / 3) as f32;
+        if row >= 4.0 {
+            break;
+        }
+        out.push((
+            *kind,
+            (x + 10.0 + col * (CELL + GAP), gy0 + row * (CELL + GAP), CELL, CELL),
+        ));
+        idx += 1;
+    }
+    out
+}
+
+/// 上下文光标徽标（画在指针右下角；RA 靠这个表达"当前能在干什么"）。
+pub fn draw_cursor_hint(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::input::UiState) {
+    let (mx, my) = mouse_position();
+    if mx <= 0.5 && my <= 0.5 {
+        return;
+    }
+    // 悬停敌我判定
+    let mut enemy = false;
+    let mut own = false;
+    if let Some(obs) = obs {
+        let at = crate::input::screen_to_grid(&ui.camera, (screen_width(), screen_height()), mx, my);
+        for e in &obs.entities {
+            let def = rules.items.get(&e.kind);
+            let (fw, fh) = def
+                .map(|d| (d.footprint.0 as f32, d.footprint.1 as f32))
+                .unwrap_or((1.0, 1.0));
+            let gx = e.pos_x as f32 / protocol::COORD_SCALE as f32;
+            let gy = e.pos_y as f32 / protocol::COORD_SCALE as f32;
+            if (at.x as f32) >= gx && (at.x as f32) < gx + fw && (at.y as f32) >= gy && (at.y as f32) < gy + fh {
+                if e.owner == ui.slot {
+                    own = true;
+                } else {
+                    enemy = true;
+                }
+            }
+        }
+    }
+    let placing_bad = ui.placing.is_some();
+    let (col, glyph) = if std::ptr::eq(&ui.slot, &ui.slot) && enemy && !ui.spectator {
+        (Color::new(0.95, 0.3, 0.3, 0.95), "X")
+    } else if placing_bad {
+        (Color::new(0.95, 0.85, 0.25, 0.95), "+")
+    } else if own {
+        (Color::new(0.9, 0.95, 1.0, 0.9), ">")
+    } else {
+        (Color::new(0.85, 0.9, 0.95, 0.75), "o")
+    };
+    let (x, y) = (mx + 14.0, my + 20.0);
+    draw_rectangle(x - 5.0, y - 11.0, 18.0, 16.0, Color::new(0.0, 0.0, 0.0, 0.55));
+    draw_text(glyph, x, y, 15.0, col);
+}

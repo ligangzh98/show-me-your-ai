@@ -30,6 +30,9 @@ pub struct Audio {
     pub victory: Sound,
     pub defeat: Sound,
     pub click: Sound,
+    pub shot: Sound,
+    pub build: Sound,
+    pub harvest: Sound,
     pub boom: Sound,
 }
 
@@ -53,6 +56,9 @@ impl Audio {
             victory: l!(snd!("eva/victory.wav")),
             defeat: l!(snd!("eva/defeat.wav")),
             click: l!(snd!("sfx/click.wav")),
+            shot: l!(snd!("sfx/shot.wav")),
+            build: l!(snd!("sfx/build.wav")),
+            harvest: l!(snd!("sfx/harvest.wav")),
             boom: l!(snd!("sfx/boom.wav")),
         })
     }

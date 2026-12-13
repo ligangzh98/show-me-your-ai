@@ -383,6 +383,10 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
     let mut low_power_announced = false;
     let mut last_incoming_sfx = Instant::now() - std::time::Duration::from_secs(10);
     let mut last_nofunds_sfx = Instant::now() - std::time::Duration::from_secs(20);
+    let mut last_shot_sfx = Instant::now() - std::time::Duration::from_secs(5);
+    let mut last_harvest_sfx = Instant::now() - std::time::Duration::from_secs(5);
+    let mut last_build_sfx = Instant::now() - std::time::Duration::from_secs(5);
+    let mut prev_funds: Option<i64> = None;
     let mut announced_end = false;
     let mut last_obs: Option<Observation> = None;
     let mut framed_once = false;
@@ -414,19 +418,6 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
                 }
                 ui.camera.clamp_to_map(map.w, map.h, screen);
 
-        // 页签点击（渲染状态；在借用 scene 之前处理）
-        if is_mouse_button_pressed(MouseButton::Left) {
-            let (mx, my) = mouse_position();
-            let x0 = screen_width() - ui::SIDEBAR_W;
-            let ty = 12.0 + ui::RADAR + 12.0;
-            if mx >= x0 && my >= ty && my <= ty + 24.0 {
-                let tw = (ui::SIDEBAR_W - 16.0) / 3.0;
-                let idx = ((mx - (x0 + 8.0)) / tw).floor();
-                if (0.0..3.0).contains(&idx) {
-                    ui.active_tab = idx as usize;
-                }
-            }
-        }
                 trace(&format!(
                     "首帧观察: tick {} 实体 {} 经济 funds {} power {}/{}",
                     obs.tick,
@@ -436,6 +427,50 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
                     obs.economy.power_demand
                 ));
             }
+        }
+
+        // 侧栏交互（页签 / 雷达 / 图标）——在借用 scene 之前处理，且**不**落到世界点击。
+        let mut sidebar_consumed = false;
+        if is_mouse_button_pressed(MouseButton::Left) {
+            let (mx, my) = mouse_position();
+            let inside = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
+            let mut consumed = false;
+            for (i, r) in ui::tab_rects().iter().enumerate() {
+                if inside(*r) {
+                    ui.active_tab = i;
+                    consumed = true;
+                }
+            }
+            // 雷达点击 = 相机跳转（旁观也允许）
+            if !consumed {
+                let r = ui::radar_rect();
+                if inside(r) {
+                    let gx = ((mx - r.0) / r.2 * map.w as f32).clamp(0.0, map.w as f32);
+                    let gy = ((my - r.1) / r.3 * map.h as f32).clamp(0.0, map.h as f32);
+                    ui.camera.x = gx;
+                    ui.camera.y = gy;
+                    ui.camera.clamp_to_map(map.w, map.h, screen);
+                    consumed = true;
+                }
+            }
+            // 图标格 = 点选条目（与 B 菜单同一路径）
+            if !consumed {
+                let hits: Vec<_> = ui::icon_rects(&rules, ui.active_tab)
+                    .into_iter()
+                    .filter(|(_, r)| inside(*r))
+                    .collect();
+                if let Some((item, _)) = hits.first().copied() {
+                    let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, rules: &rules, screen };
+                    for cmd in ui.pick_item(&view, item) {
+                        if let Some(a) = sfx.as_ref() {
+                            a.play(&a.click);
+                        }
+                        let _ = net.cmd_tx.send(cmd);
+                    }
+                    consumed = true;
+                }
+            }
+            sidebar_consumed = consumed;
         }
 
         // 2. 输入 → 抽象事件（每帧无条件推 Ev::Move，含无按键悬停——放置预览逐帧
@@ -459,6 +494,10 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
             screen,
         };
         for ev in evs {
+            // 侧栏那次点击已被消费 → 不再落到世界（避免"点图标顺手给单位下移动令"）。
+            if sidebar_consumed && matches!(ev, Ev::Down { .. } | Ev::Up { .. }) {
+                continue;
+            }
             for cmd in ui.on_event(ev, &view) {
                 trace(&format!(
                     "→ 指令 seq {} tick {} {:?} ({})",
@@ -532,15 +571,38 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
                 cur.insert(e.id, (e.owner, e.hp, is_cy));
             }
             for (id, (owner, hp, _is_cy)) in cur.iter() {
-                if let Some((p_owner, p_hp, _)) = prev.get(id) {
-                    if *owner == ui.slot && hp < p_hp
-                        && last_damage_sfx.elapsed().as_secs_f32() > 1.2
-                    {
-                        a.play(&a.base_attacked);
-                        last_damage_sfx = Instant::now();
+                if let Some((_p_owner, p_hp, _)) = prev.get(id) {
+                    if hp < p_hp {
+                        // 任意掉血 = 有交火：枪声（高频节流）
+                        if last_shot_sfx.elapsed().as_secs_f32() > 0.12 {
+                            a.play(&a.shot);
+                            last_shot_sfx = Instant::now();
+                        }
+                        // 己方建筑挨打 → EVA（低频节流）
+                        if *owner == ui.slot && last_damage_sfx.elapsed().as_secs_f32() > 1.2 {
+                            a.play(&a.base_attacked);
+                            last_damage_sfx = Instant::now();
+                        }
                     }
-                    let _ = p_owner;
                 }
+            }
+            // 资金上涨 = 矿车卸货 → 采矿音（节流 2.5s）
+            if !ui.spectator {
+                let f = obs.economy.funds;
+                if let Some(p) = prev_funds {
+                    if f > p && last_harvest_sfx.elapsed().as_secs_f32() > 2.5 {
+                        a.play(&a.harvest);
+                        last_harvest_sfx = Instant::now();
+                    }
+                }
+                prev_funds = Some(f);
+            }
+            // 生产队列推进 = 建造音（节流 2s）
+            if obs.production.iter().any(|q| q.progress > 0)
+                && last_build_sfx.elapsed().as_secs_f32() > 2.0
+            {
+                a.play(&a.build);
+                last_build_sfx = Instant::now();
             }
             // 消失的实体 → 爆炸；敌方建造厂消失 → 专门播报
             for (id, (owner, _, is_cy)) in prev.iter() {
@@ -621,6 +683,7 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
         );
         ui::draw_selection_panel(scene.obs, scene.rules, &ui.selection);
         ui::draw_message_bar(&ui.status);
+        ui::draw_cursor_hint(scene.obs, scene.rules, scene.ui);
 
         if cfg.demo && demo_next >= DEMO_TIMELINE.len() {
             let (last_at, _) = DEMO_TIMELINE[DEMO_TIMELINE.len() - 1];
@@ -706,6 +769,7 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene) {
     );
     ui::draw_selection_panel(scene.obs, scene.rules, &scene.ui.selection);
     ui::draw_message_bar(&scene.ui.status);
+    ui::draw_cursor_hint(scene.obs, scene.rules, scene.ui);
     set_default_camera();
     let img = rt.texture.get_texture_data();
     let path = dir.join(format!("{name}.bmp"));
