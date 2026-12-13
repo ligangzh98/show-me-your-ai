@@ -44,11 +44,16 @@ use items::*;
 /// 建造顺序（决议 1：电厂→精炼→兵营→车厂；条目 + 造价，`first.toml` 口径）。
 /// 顺序串行：前一建筑**放置完成**才发下一个 `Build`（建筑队列本就串行推进，
 /// 串行发令不损失吞吐，且资金确认启发式只在无矿车收入的阶段才精确）。
-const BUILD_ORDER: [(ItemId, i64); 4] = [
-    (POWER_PLANT, 600),
-    (REFINERY, 2000),
-    (BARRACKS, 500),
-    (WAR_FACTORY, 2000),
+/// 建造序（条目, 造价, **需要累计多少栋**）。
+///
+/// 弱 AI 只建一座电厂：精炼 60 + 兵营 30 + 车厂 60 = 150 耗电 > 100 供电，
+/// 会落到低电档（生产变慢但仍能推进，且不阻塞自救）——这是刻意接受的「弱」，
+/// 不是 bug（平衡数据见 `data/factions/first.toml`）。
+const BUILD_ORDER: [(ItemId, i64, u64); 4] = [
+    (POWER_PLANT, 600, 1),
+    (REFINERY, 2000, 1),
+    (BARRACKS, 500, 1),
+    (WAR_FACTORY, 2000, 1),
 ];
 
 /// 矿车目标数量（经济底线；训练优先于军备）。
@@ -186,9 +191,9 @@ impl OfficialBot {
         if self.stage >= BUILD_ORDER.len() {
             return;
         }
-        let (item, cost) = BUILD_ORDER[self.stage];
-        // 已放置 → 进下一阶段（阶段状态清零）。
-        if counts.get(item) > 0 {
+        let (item, cost, need) = BUILD_ORDER[self.stage];
+        // 已放置到**需求栋数** → 进下一阶段（阶段状态清零）。
+        if counts.get(item) >= need {
             self.stage += 1;
             self.st = BuildStage::fresh();
             return;
@@ -216,7 +221,7 @@ impl OfficialBot {
                 // 观察面的 `production` / `pending_placement` 是服务端权威字段。
                 let seen = obs.production.iter().any(|q| q.item == item)
                     || obs.pending_placement.iter().any(|i| *i == item)
-                    || counts.get(item) > 0;
+                    || counts.get(item) >= need;
                 if seen {
                     self.st.confirmed = true;
                     let powered = obs.economy.power_supply >= obs.economy.power_demand;

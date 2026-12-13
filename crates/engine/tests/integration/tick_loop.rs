@@ -636,7 +636,7 @@ fn seeded_world(
 /// ⓪ 结算值逐 tick 经 [`Engine::power`] 可观察（`power` 字段构造 + 缓存接线同测）。
 #[test]
 fn test_step_wires_tick_production_with_power() {
-    // 席位 0：电厂（+100 供电、0 需求）→ 充足档；席位 1：只有精炼（-50 耗电）
+    // 席位 0：电厂（+100 供电、0 需求）→ 充足档；席位 1：只有精炼（-60 耗电）
     // → 断电走规则表地板（low_power_floor_permille = 250，数据钉死）。
     let players = BTreeMap::from([
         (0, PlayerState { funds: 10_000 }),
@@ -661,7 +661,7 @@ fn test_step_wires_tick_production_with_power() {
         e.power(),
         Some(BTreeMap::from([
             (0, PowerState { supply: 100, demand: 0 }),
-            (1, PowerState { supply: 0, demand: 50 }),
+            (1, PowerState { supply: 0, demand: 60 }),
         ])),
         "⓪ 按席位结算：A 的电厂不给 B 供电"
     );
@@ -970,7 +970,10 @@ fn test_deploy_construction_progress_and_build_gate() {
 /// 训载具（矿车）须有已完成车厂。
 #[test]
 fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
-    let rules = rules();
+    // 本用例只验证经济闭环；电力平衡（一座电厂不够全基地）由数据表 + 生产用例覆盖。
+    // 这里把电厂供给调到 200，保证精炼 60 + 车厂 60 = 120 仍在充足档。
+    let mut rules = rules();
+    rules.items.get_mut(&POWER_PLANT).expect("电厂条目应存在").power = 200;
     let mut e = Engine::new(EngineConfig::default(), 0xDECAF00D, duel_map(), rules.clone())
         .expect("构造引擎不应失败");
 
@@ -1124,10 +1127,10 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
     assert_eq!(
         e.power(),
         Some(BTreeMap::from([
-            (0, PowerState { supply: 100, demand: 50 }),
+            (0, PowerState { supply: 200, demand: 60 }),
             (1, PowerState { supply: 0, demand: 0 }),
         ])),
-        "放置当 tick ⓪ 已定格：车厂需求自下一 tick 计入（本 tick 仍只有精炼 50）"
+        "放置当 tick ⓪ 已定格：车厂需求自下一 tick 计入（本 tick 仍只有精炼 60）"
     );
 
     // ⑤ 出矿车：Train 入队（载具队列）→ cost tick → 出兵创建实体（id 5）。
@@ -1140,10 +1143,10 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
     assert_eq!(
         e.power(),
         Some(BTreeMap::from([
-            (0, PowerState { supply: 100, demand: 80 }),
+            (0, PowerState { supply: 200, demand: 120 }),
             (1, PowerState { supply: 0, demand: 0 }),
         ])),
-        "下一 tick ⓪ 计入车厂需求（精炼 50 + 车厂 30）"
+        "下一 tick ⓪ 计入车厂需求（精炼 60 + 车厂 60）"
     );
     assert_eq!(
         e.world().players[&0].funds,

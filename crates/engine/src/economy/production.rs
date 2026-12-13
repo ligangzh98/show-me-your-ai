@@ -9,7 +9,8 @@
 //!   逐类别 `VecDeque`，逐 tick 只推进**队首**一条）。**不变量：键存在 ⟺ 队列
 //!   非空**（完成/取消清空即移除键）。
 //! - **多生产建筑加速**：同类别每多一栋**已完成**的生产建筑（`produces == 类别`，
-//!   在建不算），该类别队列推进速度 +50%，封顶 2×（1 栋 1×、2 栋 1.5×、3 栋及以上 2×）。
+//!   在建不算），该类别队列推进速度 +50%，封顶 **4×**（1 栋 1×、2 栋 1.5×、
+//!   3 栋 2×、5 栋 3×、7 栋及以上 4×）。
 //!   只放大速度、不并行多条队列（队列仍按 `(席位, 类别)` 单条、FIFO）。
 //! - **进度单位 = ‰资金 / 渐进扣款（RA2 口径）**：[`apply_enqueue`] 只校验
 //!   「当前可负担」、**不当场扣钱**；[`tick_production`] 按进度占比逐 tick 扣款
@@ -304,7 +305,7 @@ fn has_completed_producer(
 /// （「键存在 ⟺ 队列非空」不变量）。条目缺失规则表属不变量违例，
 /// 防御性丢弃不 panic（确定性不破坏）。
 /// 多生产建筑加速倍率（‰）：该类别**已完成**的生产建筑数量 n →
-/// `1000 + 500×(n−1)`，封顶 `2000`（1 栋 1×、2 栋 1.5×、3 栋及以上 2×）。
+/// `1000 + 500×(n−1)`，封顶 `4000`（1 栋 1×、2 栋 1.5×、3 栋 2×、7 栋及以上 4×）。
 /// 在建（`BuildingUnderConstruction`）不计；确定性：只按实体表计数。
 fn producer_multiplier_permille(
     world: &WorldState,
@@ -324,7 +325,7 @@ fn producer_multiplier_permille(
                 )
         })
         .count() as u64;
-    (1000 + 500 * n.saturating_sub(1)).min(2000)
+    (1000 + 500 * n.saturating_sub(1)).min(4000)
 }
 
 pub fn tick_production(
@@ -338,7 +339,7 @@ pub fn tick_production(
         let base = production_speed_permille(&power.get(&player).copied().unwrap_or_default(), rules)
             // 「进度永不归零」硬约束的防御收口（正常口径由非零下限保证）。
             .max(1) as u64;
-        // 多生产建筑加速（同类别每多一栋已完成的生产建筑 +50%，封顶 2×）。
+        // 多生产建筑加速（同类别每多一栋已完成的生产建筑 +50%，封顶 4×）。
         let speed = (base * producer_multiplier_permille(world, rules, player, category) / 1000)
             .max(1);
         // **渐进扣款**：按「进度占比」付款 —— paid_target = cost × progress / total。

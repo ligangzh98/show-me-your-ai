@@ -138,53 +138,60 @@ fn full_power() -> BTreeMap<PlayerId, PowerState> {
 // 多生产建筑加速（RA2 手感）：同类别每多一栋已完成的生产建筑 +50%，封顶 2×
 // ===========================================================================
 
-/// 2 栋兵营 = 1.5×、3 栋 = 2×、4 栋仍 2×（封顶）；在建的不计；低电地板同倍率放大。
+/// 多生产建筑加速：每多一栋已完成的生产建筑 +50%，封顶 4×（7 栋）；
+/// 在建的不计；低电地板同倍率放大。
 #[test]
 fn test_extra_producers_speed_up_production() {
     let r = rules();
-    let mut w = world(
-        10_000,
-        vec![ent(1, 0, BARRACKS, 0, 0), ent(2, 0, BARRACKS, 4, 0)],
-    );
+    let mut w = world(100_000, vec![ent(1, 0, BARRACKS, 0, 0)]);
     apply_enqueue(&mut w, &r, 0, INFANTRY).expect("有兵营应可入队");
-    tick_production(&mut w, &r, &full_power());
-    assert_eq!(
-        q(&w, 0, ItemCategory::Infantry)[0].progress,
-        1_500,
-        "2 栋兵营 = 1.5×（1000‰ × 1500‰ / 1000）"
-    );
 
-    w.entities.insert(3, ent(3, 0, BARRACKS, 0, 4));
-    tick_production(&mut w, &r, &full_power());
-    assert_eq!(
-        q(&w, 0, ItemCategory::Infantry)[0].progress,
-        3_500,
-        "3 栋 = 2×（1500 + 2000）"
-    );
+    // n 栋 → 每 tick 推进量（‰）：1× 1000、2 栋 1500、3 栋 2000、4 栋 2500、
+    // 5 栋 3000、6 栋 3500、7 栋 4000（封顶）、8 栋仍 4000。
+    let mut prev = 0u64;
+    for (n, want) in [
+        (2u64, 1_500u64),
+        (3, 2_000),
+        (4, 2_500),
+        (5, 3_000),
+        (6, 3_500),
+        (7, 4_000),
+        (8, 4_000),
+    ] {
+        while (w
+            .entities
+            .values()
+            .filter(|e| e.kind == BARRACKS && e.owner == 0)
+            .count() as u64)
+            < n
+        {
+            let id = w.entities.keys().next_back().copied().unwrap_or(0) + 2;
+            let k = id as i64;
+            w.entities.insert(id, ent(id, 0, BARRACKS, (k * 3) % 40, (k * 5) % 40));
+        }
+        tick_production(&mut w, &r, &full_power());
+        let now = q(&w, 0, ItemCategory::Infantry)[0].progress;
+        assert_eq!(now - prev, want, "{n} 栋兵营 → 每 tick 推进 {want}‰");
+        prev = now;
+    }
 
-    // 第 4 栋不再加速（封顶 2×）。
-    w.entities.insert(4, ent(4, 0, BARRACKS, 4, 4));
-    tick_production(&mut w, &r, &full_power());
-    assert_eq!(
-        q(&w, 0, ItemCategory::Infantry)[0].progress,
-        5_500,
-        "封顶 2×（3500 + 2000）"
-    );
-
-    // 在建的不算：把两栋改成「在建」→ 只剩 2 栋有效 → 1.5×。
-    for id in [3u64, 4] {
-        let e = w.entities.get_mut(&id).expect("兵营存在");
+    // 在建的不算：把 6 栋改成「在建」→ 只剩 2 栋有效 → 1.5×。
+    let ids: Vec<u64> = w
+        .entities
+        .values()
+        .filter(|e| e.kind == BARRACKS && e.owner == 0)
+        .map(|e| e.id)
+        .collect();
+    for id in ids.iter().skip(2) {
+        let e = w.entities.get_mut(id).expect("兵营存在");
         e.deploy = Some(engine::DeployState::BuildingUnderConstruction {
             progress: 1,
             from_item: 1,
         });
     }
     tick_production(&mut w, &r, &full_power());
-    assert_eq!(
-        q(&w, 0, ItemCategory::Infantry)[0].progress,
-        7_000,
-        "在建不计：2 栋有效 → 1000×1500/1000 = 1500（5500 + 1500）"
-    );
+    let now = q(&w, 0, ItemCategory::Infantry)[0].progress;
+    assert_eq!(now - prev, 1_500, "在建不计：2 栋有效 → 1.5×");
 
     // 低电地板（250‰）也按倍率放大：250 × 1500 / 1000 = 375。
     let low = BTreeMap::from([(0, PowerState { supply: 0, demand: 100 })]);

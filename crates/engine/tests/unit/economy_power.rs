@@ -50,7 +50,7 @@ const REFINERY: ItemId = 4;
 
 /// 数据表电力口径（钉死 first.toml 的 power 值；改动 = 规则破坏性变更）。
 const PLANT_POWER: i64 = 100;
-const REFINERY_POWER: i64 = -50;
+const REFINERY_POWER: i64 = -60;
 
 fn rules() -> Ruleset {
     Ruleset::from_toml(FIRST_TOML).expect("data/factions/first.toml 应加载")
@@ -138,7 +138,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
 fn test_power_building_under_construction_no_consume_no_provide() {
     // 测试本地规则表：建造厂条目两侧各给非零 power，让「在建不计」可观察。
     let r_supply = rules_conyard_power(PLANT_POWER); // 在建若误计 → A 供给多 100
-    let r_demand = rules_conyard_power(REFINERY_POWER); // −50：在建若误计 → A 需求多 50
+    let r_demand = rules_conyard_power(REFINERY_POWER); // −60：在建若误计 → A 需求多 60
 
     // 实体：A（席位 0）已建电厂 + 已建精炼 + **在建建造厂（部署链）**；
     //       B（席位 1）已建电厂。
