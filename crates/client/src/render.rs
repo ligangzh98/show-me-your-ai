@@ -15,7 +15,7 @@
 
 use macroquad::prelude::*;
 
-use engine::ruleset::{ItemCategory, Ruleset};
+use engine::ruleset::{ItemCategory, ItemDef, Ruleset};
 use engine::{EndState, MapData, Outcome, Verdict};
 use protocol::{EntityView, Observation, PlayerId, ProductionCategory};
 
@@ -61,6 +61,37 @@ fn owner_color(owner: PlayerId, me: PlayerId, spectator: bool) -> Color {
     }
 }
 
+/// 实体短标签（ASCII，macroquad 内置字体无 CJK）——**由规则表能力字段派生**，
+/// 不依赖条目 id 顺序（id 是数据表序，不是协议契约）。
+fn kind_tag(def: &ItemDef) -> &'static str {
+    if def.can_deploy && def.produces_conyard {
+        "MCV"
+    } else if def.is_conyard {
+        "CY"
+    } else if def.is_refinery {
+        "REF"
+    } else if def.mine_ore.is_some() {
+        "MIN"
+    } else if def.produces == Some(ItemCategory::Infantry) {
+        "BRK"
+    } else if def.produces == Some(ItemCategory::Vehicle) {
+        "FAC"
+    } else if def.power > 0 {
+        "PWR"
+    } else if def.category == ItemCategory::Infantry {
+        "INF"
+    } else if def.category == ItemCategory::Vehicle {
+        "VEH"
+    } else {
+        "BLD"
+    }
+}
+
+/// 单位（步兵/载具/矿车/MCV）画成圆点、建筑画成方块 —— 眼一瞄就分得出两类。
+fn kind_is_unit(def: &ItemDef) -> bool {
+    def.category != ItemCategory::Building
+}
+
 /// 绘制一帧。
 pub fn draw(scene: &Scene) {
     clear_background(Color::new(0.07, 0.08, 0.10, 1.0));
@@ -74,6 +105,7 @@ pub fn draw(scene: &Scene) {
     }
     draw_queue(scene);
     draw_minimap(scene);
+    draw_legend(scene);
     draw_status(scene);
     draw_banner(scene);
 }
@@ -102,11 +134,32 @@ fn draw_ground(scene: &Scene) {
             };
             let (px, py) = ui.camera.world_to_screen((sw, sh), cx as f32, cy as f32);
             draw_rectangle(px, py, z + 1.0, z + 1.0, color);
+            if map.ore[idx] > 0 {
+                // 矿脉纹理：小方点，避免整片金色看起来像建筑。
+                let d = (z * 0.22).max(1.0);
+                let dot = Color::new(0.86, 0.72, 0.24, 0.85);
+                for (fx, fy) in [(0.25, 0.25), (0.7, 0.3), (0.35, 0.7), (0.75, 0.72)] {
+                    draw_rectangle(px + z * fx, py + z * fy, d, d, dot);
+                }
+            }
+        }
+    }
+    // 网格线（放大到一定倍率才画，避免糊成一片）。
+    if z >= 14.0 {
+        let grid = Color::new(1.0, 1.0, 1.0, 0.055);
+        for cy in cy0..=cy1 {
+            let (_, py) = ui.camera.world_to_screen((sw, sh), 0.0, cy as f32);
+            draw_line(0.0, py, sw, py, 1.0, grid);
+        }
+        for cx in cx0..=cx1 {
+            let (px, _) = ui.camera.world_to_screen((sw, sh), cx as f32, 0.0);
+            draw_line(px, 0.0, px, sh, 1.0, grid);
         }
     }
 }
 
-/// 实体色块 + 血条 + 选中框。
+/// 实体：建筑 = 方块（带顶面高光），单位 = 圆点；块内画短标签（MCV/CY/PWR/...）；
+/// 血条、选中框、悬停提示。
 fn draw_entities(scene: &Scene) {
     let Scene { obs, map: _, rules, ui, .. } = scene;
     let (sw, sh) = (screen_width(), screen_height());
@@ -118,11 +171,38 @@ fn draw_entities(scene: &Scene) {
         if px + wpx < 0.0 || py + hpx < 0.0 || px > sw || py > sh {
             continue;
         }
+        let def = rules.items.get(&e.kind);
         let color = owner_color(e.owner, ui.slot, ui.spectator);
-        draw_rectangle(px + 1.0, py + 1.0, wpx - 2.0, hpx - 2.0, color);
-        draw_rectangle_lines(px + 1.0, py + 1.0, wpx - 2.0, hpx - 2.0, 1.5, Color::new(0.0, 0.0, 0.0, 0.8));
+        let unit = def.map(kind_is_unit).unwrap_or(false);
+        if unit {
+            // 单位：圆点（比建筑小一圈，边缘可见地面）。
+            let r = (wpx.min(hpx) * 0.36).max(3.0);
+            let (mx, my) = (px + wpx / 2.0, py + hpx / 2.0);
+            draw_circle(mx, my, r, color);
+            draw_circle_lines(mx, my, r, 1.5, Color::new(0.0, 0.0, 0.0, 0.85));
+        } else {
+            // 建筑：方块 + 顶部高光条（俯视屋顶感）。
+            draw_rectangle(px + 1.0, py + 1.0, wpx - 2.0, hpx - 2.0, color);
+            draw_rectangle(px + 1.0, py + 1.0, wpx - 2.0, (hpx * 0.18).max(2.0), Color::new(1.0, 1.0, 1.0, 0.22));
+            draw_rectangle_lines(px + 1.0, py + 1.0, wpx - 2.0, hpx - 2.0, 1.5, Color::new(0.0, 0.0, 0.0, 0.85));
+        }
+        // 短标签（块够大才画）。
+        if let Some(def) = def {
+            if wpx >= 20.0 && hpx >= 13.0 {
+                let tag = kind_tag(def);
+                let size = (hpx * 0.42).clamp(9.0, 18.0);
+                let dim = measure_text(tag, None, size as u16, 1.0);
+                draw_text(
+                    tag,
+                    px + wpx / 2.0 - dim.width / 2.0,
+                    py + hpx / 2.0 + dim.height / 2.0 - 1.0,
+                    size,
+                    Color::new(0.03, 0.03, 0.05, 0.92),
+                );
+            }
+        }
         // 血条（满血 = 规则表 hp）。
-        let max_hp = rules.items.get(&e.kind).map(|d| d.hp).unwrap_or(e.hp.max(1));
+        let max_hp = def.map(|d| d.hp).unwrap_or(e.hp.max(1));
         let frac = (e.hp as f32 / max_hp as f32).clamp(0.0, 1.0);
         let hp_color = if frac > 0.6 {
             Color::new(0.25, 0.85, 0.35, 1.0)
@@ -135,6 +215,31 @@ fn draw_entities(scene: &Scene) {
         // 选中框。
         if ui.selection.contains(&e.id) {
             draw_rectangle_lines(px, py, wpx, hpx, 2.0, Color::new(1.0, 1.0, 1.0, 0.95));
+        }
+    }
+    // 悬停提示：鼠标所在格的实体（名称由能力字段派生 + 血量/归属）。
+    let at = screen_to_grid(&ui.camera, (sw, sh), ui.cursor.0, ui.cursor.1);
+    if let Some(e) = obs.entities.iter().find(|e| {
+        let (cx, cy, w, h) = entity_cells(rules, e);
+        i64::from(at.x) >= cx
+            && i64::from(at.x) < cx + w
+            && i64::from(at.y) >= cy
+            && i64::from(at.y) < cy + h
+    }) {
+        if let Some(def) = rules.items.get(&e.kind) {
+            let max_hp = def.hp.max(1);
+            let text = format!(
+                "{}  hp {}/{}  seat {}  id {}",
+                kind_tag(def),
+                e.hp,
+                max_hp,
+                e.owner,
+                e.id
+            );
+            let dim = measure_text(&text, None, 18, 1.0);
+            let (tx, ty) = (ui.cursor.0 + 16.0, ui.cursor.1 + 22.0);
+            draw_rectangle(tx - 6.0, ty - 16.0, dim.width + 12.0, 24.0, Color::new(0.0, 0.0, 0.0, 0.75));
+            draw_text(&text, tx, ty, 18.0, WHITE);
         }
     }
 }
@@ -324,6 +429,16 @@ fn draw_minimap(scene: &Scene) {
     draw_rectangle(mx, my, mw, mh, Color::new(0.05, 0.06, 0.08, 0.9));
     let sx = mw / map.w as f32;
     let sy = mh / map.h as f32;
+    // 矿脉（地形，画成暗金小点，与实体区分）。
+    for cy in 0..map.h {
+        for cx in 0..map.w {
+            if map.ore[(cy * map.w + cx) as usize] > 0 {
+                let px = mx + cx as f32 * sx;
+                let py = my + cy as f32 * sy;
+                draw_rectangle(px, py, sx.max(1.0), sy.max(1.0), Color::new(0.55, 0.44, 0.10, 0.9));
+            }
+        }
+    }
     if let Some(obs) = obs {
         for e in &obs.entities {
             let (cx, cy, w, h) = entity_cells(scene.rules, e);
@@ -342,6 +457,37 @@ fn draw_minimap(scene: &Scene) {
     draw_rectangle_lines(rx, ry, rw, rh, 1.5, Color::new(1.0, 1.0, 1.0, 0.9));
     draw_rectangle_lines(mx, my, mw, mh, 1.0, Color::new(1.0, 1.0, 1.0, 0.5));
     let _ = MINIMAP_SIZE;
+}
+
+/// 图例：席位配色 + 地形 + 「圆=单位 / 方=建筑」——一眼看懂的素颜说明。
+fn draw_legend(scene: &Scene) {
+    let Scene { obs, ui, .. } = scene;
+    let (_, sh) = (screen_width(), screen_height());
+    let x = 12.0;
+    let y = sh - 78.0;
+    draw_rectangle(x - 4.0, y - 18.0, 360.0, 32.0, Color::new(0.0, 0.0, 0.0, 0.5));
+    let mut cx = x;
+    let seats: Vec<PlayerId> = match obs {
+        Some(o) => {
+            let mut v: Vec<PlayerId> = o.entities.iter().map(|e| e.owner).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+        None => vec![ui.slot],
+    };
+    for seat in seats.iter().take(4) {
+        let c = owner_color(*seat, ui.slot, ui.spectator);
+        draw_rectangle(cx, y - 11.0, 11.0, 11.0, c);
+        let label = if !ui.spectator && *seat == ui.slot {
+            format!("YOU({seat})")
+        } else {
+            format!("seat {seat}")
+        };
+        draw_text(&label, cx + 15.0, y, 16.0, WHITE);
+        cx += 15.0 + measure_text(&label, None, 16, 1.0).width + 14.0;
+    }
+    draw_text("circle=unit  square=building  hover=info", x + 232.0, y, 15.0, Color::new(0.8, 0.85, 0.9, 0.85));
 }
 
 /// 状态栏（最近操作反馈）。
