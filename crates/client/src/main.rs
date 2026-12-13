@@ -199,7 +199,24 @@ fn trace(msg: &str) {
     println!("[client] {msg}");
 }
 
+/// 工作目录兜底：双击/从别处启动时也能找到 `data/` 与同目录二进制
+/// （从可执行文件路径向上找 `data/maps`）。
+fn ensure_project_root() {
+    if std::path::Path::new("data/maps").is_dir() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1) {
+            if anc.join("data/maps").is_dir() {
+                let _ = std::env::set_current_dir(anc);
+                return;
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    ensure_project_root();
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => {

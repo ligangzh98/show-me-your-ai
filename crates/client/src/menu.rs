@@ -146,8 +146,8 @@ fn random_seed() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(1);
-    // 与进程号混一下，避免同一纳秒内的两次点击同种子。
-    nanos ^ ((std::process::id() as u64) << 32)
+    // 与进程号混一下，避免同一纳秒内的两次点击同种子；收敛到 1..=999999。
+    (nanos ^ ((std::process::id() as u64) << 17)) % 999_999 + 1
 }
 
 fn speed_label(permille: u64) -> String {
@@ -240,14 +240,14 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
             .and_then(|s| s.to_str())
             .unwrap_or("?")
             .to_string();
-        if button(font, (cx, ry + 2.0, 34.0, 30.0), "◀", false, 15.0, mx, my, pressed) {
+        if button(font, (cx, ry + 2.0, 34.0, 30.0), "<", false, 15.0, mx, my, pressed) {
             map_idx = (map_idx + maps.len() - 1) % maps.len();
         }
         let box_r = (cx + 42.0, ry + 2.0, 300.0, 30.0);
         panel(box_r.0, box_r.1, box_r.2, box_r.3, PANEL_DARK);
         let mw = l10n::measure(font, &map_name, 15.0);
         l10n::text(font, &map_name, box_r.0 + (box_r.2 - mw.width) / 2.0, box_r.1 + 21.0, 15.0, art::c(TEXT));
-        if button(font, (cx + 350.0, ry + 2.0, 34.0, 30.0), "▶", false, 15.0, mx, my, pressed) {
+        if button(font, (cx + 350.0, ry + 2.0, 34.0, 30.0), ">", false, 15.0, mx, my, pressed) {
             map_idx = (map_idx + 1) % maps.len();
         }
         ry += rowh;
@@ -352,7 +352,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
                 art::c(DIM),
             ),
         };
-        l10n::text(font, &msg, px + 28.0, py + ph - 84.0, 13.0, col);
+        l10n::text(font, &msg, px + 28.0, py + ph - 108.0, 13.0, col);
 
         // 开始 / 退出
         let start_r = (px + 120.0, py + 388.0, 280.0, 54.0);
