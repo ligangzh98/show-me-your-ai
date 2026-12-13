@@ -1,0 +1,417 @@
+//! Task 15：战斗与伤害定点结算（`Attack` 指令接线 + `tick_combat` 交战循环）。
+//!
+//! 用例（brief + 决议 ①②③④⑤）：
+//! 1. `test_cooldown_fires_every_n_ticks`（决议 ⑤）：冷却节奏精确——
+//!    `cooldown_ticks = 3` 恰 3 tick 一发（第 1/4/7 次 `tick_combat` 各一发），
+//!    单发伤害 = `damage × armor_permille / 1000` trunc（3 × 750‰ → 2）；
+//!    `cooldown_ticks = 1` = 每 tick 一发。
+//! 2. `test_death_cleans_attack_references`（决议 ④，确定性红线）：目标死亡 →
+//!    全表 `attack_target` 引用清理 + 追击 `move_target` 解除（防悬空指针）；
+//!    目标丢失（id 不存在）同规。
+//! 3. `test_kill_production_building_refunds_queue_through_tick_combat`（Task 12
+//!    硬纪律测试钉）：`tick_combat` 杀生产建筑 → **实体移除之前**
+//!    `on_building_destroyed` → 队列取消 + 按剩余进度退款到账（顺序反了退款
+//!    读不到实体，金额精确钉死）。
+//! 4. `test_attack_command_engages_chases_and_fires`（决议 ①③）：`Attack` 真链路
+//!    ——① 设攻击目标、② 同 tick 起追击（复用 `step_movement` 路径）、进射程
+//!    站桩开火（护甲减伤精确 2）。
+//! 5. `test_stop_and_move_clear_attack_target`（决议 ①）：`Stop`/`Move` 清攻击
+//!    目标（与 `move_target` 并列的权威字段口径）。
+//! 6. `test_ruleset_combat_fields_validation_and_hash`（决议 ②）：`from_toml`
+//!    校验战斗字段非负（damage/range/armor_permille；cooldown 由 u64 类型保证）；
+//!    `armor_permille` 入 `ruleset_hash`。
+//! 7. `test_combat_runs_deterministic_per_tick_hashes`：同 seed 两跑逐 tick 状态
+//!    哈希全等（战斗不引入非确定性）。
+//!
+//! 纪律：测试禁 `HashMap`/墙钟——容器一律 `BTreeMap`/`VecDeque`，时间只用逻辑 tick。
+
+use std::collections::BTreeMap;
+
+use engine::{
+    apply_enqueue, settle_power, tick_combat, tick_production, CommandKind,
+    Engine, EngineConfig, Entity, EntityId, Fixed, GridPos, InitialEntity, ItemCategory, ItemId,
+    MapData, MapState, MoveIntegrator, PlayerCommand, PlayerId, PlayerState, RngState, Ruleset,
+    RulesetError, Session, WorldState, COORD_SCALE,
+};
+
+/// 战斗夹具规则表：gunner（伤害 3 / 射程 2 / 冷却 3）、sitting_duck（护甲 750‰）、
+/// barracks（produces = infantry）、infantry（造价 200）、killer（伤害 1000 /
+/// 射程 5 / 冷却 1，一发致死位）。
+const RULES_TOML: &str = r#"
+[[items]]
+id = 1
+name = "gunner"
+build_time = 1
+footprint = [1, 1]
+hp = 100
+cost = 0
+power = 0
+category = "vehicle"
+speed = 1024
+weapon = { damage = 3, range = 2, cooldown_ticks = 3 }
+
+[[items]]
+id = 2
+name = "sitting_duck"
+build_time = 1
+footprint = [1, 1]
+hp = 1000
+cost = 0
+power = 0
+category = "vehicle"
+speed = 0
+armor_permille = 750
+
+[[items]]
+id = 3
+name = "barracks"
+build_time = 1
+footprint = [2, 2]
+hp = 800
+cost = 500
+power = 0
+category = "building"
+produces = "infantry"
+speed = 0
+
+[[items]]
+id = 4
+name = "infantry"
+build_time = 1
+footprint = [1, 1]
+hp = 125
+cost = 200
+power = 0
+category = "infantry"
+speed = 102
+
+[[items]]
+id = 5
+name = "killer"
+build_time = 1
+footprint = [1, 1]
+hp = 100
+cost = 0
+power = 0
+category = "vehicle"
+speed = 0
+weapon = { damage = 1000, range = 5, cooldown_ticks = 1 }
+"#;
+
+const GUNNER: ItemId = 1;
+const DUCK: ItemId = 2;
+const BARRACKS: ItemId = 3;
+const INFANTRY: ItemId = 4;
+const KILLER: ItemId = 5;
+
+fn rules() -> Ruleset {
+    Ruleset::from_toml(RULES_TOML).expect("战斗夹具规则表应可加载")
+}
+
+/// 实体构造（「其它」类：`deploy`/`miner` 均 `None`；战斗态显式给定）。
+fn ent(id: EntityId, owner: PlayerId, kind: ItemId, gx: i64, gy: i64, hp: i64) -> Entity {
+    Entity {
+        id,
+        owner,
+        kind,
+        pos_x: Fixed(gx * COORD_SCALE),
+        pos_y: Fixed(gy * COORD_SCALE),
+        hp,
+        move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
+        order: None,
+        move_target: None,
+        attack_target: None,
+        attack_cooldown: 0,
+        deploy: None,
+        miner: None,
+    }
+}
+
+fn world(entities: Vec<Entity>) -> WorldState {
+    let mut players = BTreeMap::new();
+    players.insert(0, PlayerState { funds: 1_000 });
+    players.insert(1, PlayerState { funds: 1_000 });
+    WorldState {
+        tick: 0,
+        rng: RngState(0),
+        players,
+        queues: BTreeMap::new(),
+        entities: entities.into_iter().map(|e| (e.id, e)).collect(),
+        map: MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() },
+        pending_placement: Vec::new(),
+        next_entity_id: 100,
+    }
+}
+
+/// 规约（brief Step 1 + 决议 ⑤）：冷却节奏精确——`cooldown_ticks = 3` 恰 3 tick
+/// 一发（开火置冷却 3、交战中每 tick 递减 1、归零方可再开火），单发护甲减伤
+/// trunc 精确 2；`cooldown_ticks = 1` = 每 tick 一发。
+#[test]
+fn test_cooldown_fires_every_n_ticks() {
+    let r = rules();
+    // (0,0) 与 (1,0) 格距 1 ≤ 射程 2：全程站桩对射。
+    let mut w = world(vec![ent(1, 0, GUNNER, 0, 0, 100), ent(2, 1, DUCK, 1, 0, 1_000)]);
+    w.entities.get_mut(&1).unwrap().attack_target = Some(2);
+
+    let mut hp = vec![w.entities[&2].hp];
+    let mut cooldowns = Vec::new();
+    for _ in 0..7 {
+        tick_combat(&mut w, &r);
+        hp.push(w.entities[&2].hp);
+        cooldowns.push(w.entities[&1].attack_cooldown);
+    }
+    assert_eq!(
+        hp,
+        vec![1_000, 998, 998, 998, 996, 996, 996, 994],
+        "冷却 3 tick 恰一发；单发 = 3 × 750‰ = 2.25 → trunc 2"
+    );
+    assert_eq!(cooldowns, vec![3, 2, 1, 3, 2, 1, 3], "开火置冷却 N、交战中每 tick 递减 1、归零再开火");
+
+    // cooldown_ticks = 1：每 tick 一发（killer 1000 × 750‰ = 750/发，两发致死）。
+    let mut w = world(vec![ent(1, 0, KILLER, 0, 0, 100), ent(2, 1, DUCK, 1, 0, 1_000)]);
+    w.entities.get_mut(&1).unwrap().attack_target = Some(2);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&2].hp, 250, "冷却 1 = 每 tick 一发，首 tick 即开火");
+    tick_combat(&mut w, &r);
+    assert!(!w.entities.contains_key(&2), "第二发致死（hp ≤ 0 → 移除）");
+}
+
+/// 规约（决议 ④，确定性红线）：目标死亡/丢失 → 死亡实体的 `attack_target`
+/// 引用全表清理、追击 `move_target` 解除（防悬空指针）。
+#[test]
+fn test_death_cleans_attack_references() {
+    let r = rules();
+    // chaser(3) 射程外追击目标(2)（tick 内先置追击 move_target）；killer(4)
+    // 射程内随后一发致死（750 ≥ hp 500）——死亡清理必须回头清掉 chaser 的引用。
+    let mut w = world(vec![
+        ent(2, 1, DUCK, 5, 0, 500),
+        ent(3, 0, GUNNER, 0, 0, 100),
+        ent(4, 0, KILLER, 4, 0, 100),
+    ]);
+    w.entities.get_mut(&3).unwrap().attack_target = Some(2);
+    w.entities.get_mut(&4).unwrap().attack_target = Some(2);
+
+    tick_combat(&mut w, &r);
+    assert!(!w.entities.contains_key(&2), "目标被击毁移除");
+    let chaser = &w.entities[&3];
+    assert_eq!(chaser.attack_target, None, "死亡实体的攻击目标引用必须清理（防悬空）");
+    assert_eq!(chaser.move_target, None, "追击移动目标随交战解除（防悬空）");
+    assert_eq!(w.entities[&4].attack_target, None, "开火者的交战同样解除");
+
+    // 目标丢失（id 不存在）同规：解除交战（清攻击目标 + 追击移动目标）。
+    let mut w = world(vec![ent(3, 0, GUNNER, 0, 0, 100)]);
+    w.entities.get_mut(&3).unwrap().attack_target = Some(999);
+    w.entities.get_mut(&3).unwrap().move_target = Some(GridPos { x: 5, y: 0 });
+    tick_combat(&mut w, &r);
+    let e = &w.entities[&3];
+    assert_eq!(e.attack_target, None, "目标丢失必须清攻击目标");
+    assert_eq!(e.move_target, None, "目标丢失必须解除追击");
+}
+
+/// 规约（Task 12 硬纪律测试钉）：`tick_combat` 杀生产建筑（`produces` 有值）→
+/// **实体移除之前** `on_building_destroyed` → 所产类别队列取消 + 按剩余进度
+/// 退款**到账**。顺序反了（先移除再退款）钩子读不到实体、退款为 0——金额
+/// 精确 195 就是顺序钉。
+#[test]
+fn test_kill_production_building_refunds_queue_through_tick_combat() {
+    let r = rules();
+    let mut w = world(vec![ent(1, 0, BARRACKS, 0, 0, 800), ent(2, 0, KILLER, 1, 0, 100)]);
+    w.entities.get_mut(&2).unwrap().attack_target = Some(1);
+
+    // 真链路入队（一次性扣全款 200）→ 5 tick 生产推进（全速 1000‰/tick）。
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("兵营在场（普通建筑放置即完成）应可入队");
+    let power = settle_power(&mut w, &r);
+    for _ in 0..5 {
+        tick_production(&mut w, &r, &power);
+    }
+    let entry = w.queues[&(0, ItemCategory::Infantry)].front().copied().expect("队首应存在");
+    assert_eq!((entry.progress, entry.total), (5_000, 200_000), "全速 5 tick 推进 5000‰");
+    assert_eq!(w.players[&0].funds, 800, "入队一次性扣全款");
+
+    // 穿 tick_combat 杀生产建筑：先退款（移除前）再移除。
+    tick_combat(&mut w, &r);
+    assert!(!w.entities.contains_key(&1), "兵营被击毁移除");
+    assert!(!w.queues.contains_key(&(0, ItemCategory::Infantry)), "所产类别队列取消");
+    // refund = 200 × (200000 − 5000) / 200000 = 195（trunc 精确）→ 800 + 195。
+    assert_eq!(
+        w.players[&0].funds,
+        995,
+        "按剩余进度退款必须在实体移除前结算（穿 tick_combat；顺序反了为 800）"
+    );
+}
+
+/// 规约（决议 ①③，`Attack` 真链路）：① 设攻击目标（权威字段）→ ② `tick_combat`
+/// 同 tick 起追击（复用 `step_movement` 路径）→ 进射程站桩开火（护甲减伤精确 2、
+/// 冷却 3 tick 一发）。
+#[test]
+fn test_attack_command_engages_chases_and_fires() {
+    let mut e = engine(7);
+    let seat = Session::human_player(0);
+    e.attach_session(seat.clone());
+    e.submit(
+        &seat,
+        PlayerCommand {
+            player: 0,
+            seq: 1,
+            tick: 0,
+            kind: CommandKind::Attack { units: vec![0], target: 1 },
+        },
+    )
+    .expect("指令应入队");
+    e.step(); // ① 设攻击目标 → ② tick_combat 起追击 → step_movement 同 tick 起步
+    let u = &e.world().entities[&0];
+    assert_eq!(u.attack_target, Some(1), "Attack 必须设攻击目标（权威字段、入哈希）");
+    assert_eq!(u.pos_x, Fixed(COORD_SCALE), "追击同 tick 起步（1 格/tick）");
+
+    // 追击至 (3,0)（格距 2 ≤ 射程 2）站桩开火：单发 3 × 750‰ → 2，冷却 3 tick 一发。
+    // 追击 3 tick 到位（step 2-3 各 1 格），step 4 首发（step 7 再发）。
+    let mut hp = Vec::new();
+    for _ in 0..8 {
+        e.step();
+        hp.push(e.world().entities[&1].hp);
+    }
+    assert_eq!(
+        hp,
+        vec![1_000, 1_000, 998, 998, 998, 996, 996, 996],
+        "进射程站桩开火、护甲减伤 trunc 2、冷却 3 tick 一发"
+    );
+    let u = &e.world().entities[&0];
+    assert_eq!(u.move_target, None, "射程内站桩（清追击移动目标）");
+    assert_eq!(u.pos_x, Fixed(3 * COORD_SCALE), "站桩不再位移");
+}
+
+/// 规约（决议 ①）：`Stop`/`Move` 清攻击目标（`Attack` 设、其余单位类指令清——
+/// 与 `move_target` 并列的权威字段口径）。
+#[test]
+fn test_stop_and_move_clear_attack_target() {
+    let mut e = engine(7);
+    let seat = Session::human_player(0);
+    e.attach_session(seat.clone());
+    let cmd = |seq, kind| PlayerCommand { player: 0, seq, tick: 0, kind };
+
+    e.submit(&seat, cmd(1, CommandKind::Attack { units: vec![0], target: 1 })).expect("应入队");
+    e.step();
+    assert_eq!(e.world().entities[&0].attack_target, Some(1), "Attack 设攻击目标");
+
+    e.submit(&seat, cmd(2, CommandKind::Stop { units: vec![0] })).expect("应入队");
+    e.step();
+    assert_eq!(e.world().entities[&0].attack_target, None, "Stop 清攻击目标");
+    assert_eq!(e.world().entities[&0].move_target, None, "Stop 清移动目标");
+
+    e.submit(&seat, cmd(3, CommandKind::Attack { units: vec![0], target: 1 })).expect("应入队");
+    e.step();
+    assert_eq!(e.world().entities[&0].attack_target, Some(1), "再次 Attack 重新设目标");
+
+    e.submit(&seat, cmd(4, CommandKind::Move { units: vec![0], to: GridPos { x: 6, y: 6 } }))
+        .expect("应入队");
+    e.step();
+    assert_eq!(e.world().entities[&0].attack_target, None, "Move 清攻击目标");
+    assert_eq!(e.world().entities[&0].move_target, Some(GridPos { x: 6, y: 6 }), "Move 设移动目标");
+}
+
+/// 规约（决议 ②，Task 8 审查 Minor 顺带补上）：`from_toml` 校验战斗字段非负
+/// （damage/range/armor_permille 拒载；cooldown_ticks 由 u64 类型保证非负、
+/// TOML 负值解析即拒）；`armor_permille` 与武器载荷入 `ruleset_hash`。
+#[test]
+fn test_ruleset_combat_fields_validation_and_hash() {
+    fn one_item(extra: &str) -> Result<Ruleset, RulesetError> {
+        Ruleset::from_toml(&format!(
+            r#"
+[[items]]
+id = 1
+name = "x"
+build_time = 1
+footprint = [1, 1]
+hp = 10
+cost = 0
+power = 0
+category = "vehicle"
+speed = 0
+{extra}
+"#
+        ))
+    }
+
+    // 非负校验（拒载 = InvalidDef）。
+    assert!(
+        matches!(
+            one_item("weapon = { damage = -1, range = 2, cooldown_ticks = 3 }"),
+            Err(RulesetError::InvalidDef { .. })
+        ),
+        "damage 不得为负"
+    );
+    assert!(
+        matches!(
+            one_item("weapon = { damage = 1, range = -2, cooldown_ticks = 3 }"),
+            Err(RulesetError::InvalidDef { .. })
+        ),
+        "range 不得为负"
+    );
+    assert!(
+        matches!(one_item("armor_permille = -1"), Err(RulesetError::InvalidDef { .. })),
+        "armor_permille 不得为负"
+    );
+    assert!(one_item("weapon = { damage = 1, range = 2, cooldown_ticks = -3 }").is_err(),
+        "cooldown_ticks 为负 → u64 解析失败拒载");
+
+    // 缺省护甲 = 1000‰（无减伤）。
+    assert_eq!(one_item("").expect("缺省应可加载").items[&1].armor_permille, 1000);
+
+    // armor_permille 入 ruleset_hash（差分）。
+    let a = one_item("armor_permille = 750").unwrap();
+    let b = one_item("armor_permille = 1000").unwrap();
+    assert_ne!(a.hash(), b.hash(), "armor_permille 必须进 ruleset_hash");
+    // 武器载荷入 ruleset_hash（damage 差分）。
+    let c = one_item("weapon = { damage = 1, range = 2, cooldown_ticks = 3 }").unwrap();
+    let d = one_item("weapon = { damage = 2, range = 2, cooldown_ticks = 3 }").unwrap();
+    assert_ne!(c.hash(), d.hash(), "weapon.damage 必须进 ruleset_hash");
+}
+
+/// 规约（确定性回归）：同 seed 两跑、同指令序列 → 逐 tick 状态哈希全等
+///（交战/追击/死亡清理不得引入任何非确定性）。
+#[test]
+fn test_combat_runs_deterministic_per_tick_hashes() {
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let mut e = engine(0xDEAD_BEEF_CAFE_F00D);
+        let seat = Session::human_player(0);
+        e.attach_session(seat.clone());
+        let cmd = |seq, kind| PlayerCommand { player: 0, seq, tick: 0, kind };
+        e.submit(&seat, cmd(1, CommandKind::Attack { units: vec![0, 2], target: 1 }))
+            .expect("应入队");
+        e.submit(&seat, cmd(2, CommandKind::Move { units: vec![2], to: GridPos { x: 7, y: 7 } }))
+            .expect("应入队");
+        e.submit(&seat, cmd(3, CommandKind::Attack { units: vec![2], target: 1 }))
+            .expect("应入队");
+        let mut hashes = Vec::new();
+        for _ in 0..12 {
+            e.step();
+            hashes.push(e.state_hash());
+        }
+        runs.push(hashes);
+    }
+    assert_eq!(runs[0], runs[1], "同 seed 同指令必须逐 tick 哈希全等");
+}
+
+// ---- 真链路夹具（Engine 路径，同 movement.rs 口径）----
+
+/// 8×8 开阔图：席位 0 两个 gunner（id 0/2）、席位 1 一个 sitting_duck（id 1）。
+fn map() -> MapData {
+    MapData {
+        w: 8,
+        h: 8,
+        walk: vec![1; 64],
+        build: vec![1; 64],
+        ore: vec![0; 64],
+        ore_regen_per_tick: 0,
+        initial: vec![
+            InitialEntity { owner: 0, item: GUNNER, at: GridPos { x: 0, y: 0 } },
+            InitialEntity { owner: 1, item: DUCK, at: GridPos { x: 5, y: 0 } },
+            InitialEntity { owner: 0, item: GUNNER, at: GridPos { x: 2, y: 7 } },
+        ],
+    }
+}
+
+fn engine(seed: u64) -> Engine {
+    Engine::new(EngineConfig::default(), seed, map(), rules()).expect("构造引擎不应失败")
+}

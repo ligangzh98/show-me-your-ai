@@ -66,7 +66,7 @@
 #[test] fn test_message_roundtrip_all_core_types() // 每个消息类型 serde_json::to_string → from_str == 原值
 #[test] fn test_protocol_ints_within_53_bits()  // 世界量 i64 > 2^53 序列化 → Err；2^53-1 通过
 ```
-断言用规约值：浮点 `1.5` 必须 `Err`；`2^53` 必须 `Err`。
+断言用规约值：浮点 `1.5` 必须 `Err`；`2^53` **通过**、`2^53 + 1` 必须 `Err`（精度边界 `|v| ≤ 2^53`）。
 
 - [ ] **Step 2: 运行确认失败**
 
@@ -305,8 +305,8 @@ Run: `cargo test -p protocol` → FAIL（crate 不存在/类型未定义）
 **Interfaces:**
 - Consumes: Task 8 `Ruleset`（`power: i64` 字段）
 - Produces:
-  - `pub fn settle_power(world:&mut WorldState, rules:&Ruleset) -> PowerState`（每 tick **步进前**调用；建造中实体不计供需；建成下一 tick 计入供给）
-  - `pub struct PowerState { pub supply: i64, pub demand: i64 }`；`pub fn production_speed_permille(p:&PowerState) -> i64`（充足 1000；不足按缺口降档，**下限 250（1/4）**，含建筑生产）
+  - `pub fn settle_power(world:&mut WorldState, rules:&Ruleset) -> BTreeMap<PlayerId, PowerState>`（每 tick **步进前**调用、**按席位**结算；建造中实体不计供需；建成下一 tick 计入供给）
+  - `pub struct PowerState { pub supply: i64, pub demand: i64 }`；`pub fn production_speed_permille(p:&PowerState, rules:&Ruleset) -> i64`（充足 1000；不足按缺口降档，**下限 = `Ruleset.low_power_floor_permille`（默认 250，入 ruleset_hash）**，含建筑生产）
 
 - [ ] **Step 1: 写失败测试**（规约 M1-UNIT power 1/3 + 附录用例 5/6/7）：`test_power_building_under_construction_no_consume_no_provide`、`test_low_power_non_zero_floor`、`test_power_settle_before_tick_step`
 - [ ] **Step 2: 运行** → FAIL
@@ -323,7 +323,7 @@ Run: `cargo test -p protocol` → FAIL（crate 不存在/类型未定义）
 **Interfaces:**
 - Consumes: Task 8–11
 - Produces:
-  - `pub fn tick_production(world:&mut WorldState, rules:&Ruleset, power:&PowerState)`（队列推进按 `production_speed_permille`；完成出兵至集结点）
+  - `pub fn tick_production(world:&mut WorldState, rules:&Ruleset, power:&BTreeMap<PlayerId, PowerState>)`（队列推进按 `production_speed_permille`（**按席位**取 power）；完成出兵至集结点；普通建筑走「队列产出 → 完成未放置 → 放置即完成」，放置生效的建筑下一 tick 计入电力）
   - `pub fn on_building_destroyed(world:&mut WorldState, id:EntityId, rules:&Ruleset)`：队列取消、**按剩余进度比例退款** `refund = cost * remaining_progress / total`（trunc）。
   - 完成但未放置建筑：`pending_placement: Vec<(PlayerId, ItemId)>`——**不是建造手段**（Task 16 判定用）。
 
@@ -343,7 +343,7 @@ Run: `cargo test -p protocol` → FAIL（crate 不存在/类型未定义）
 
 - [ ] **Step 1: 写失败测试**：`test_mcv_deploy_mine_ore_refinery_economic_loop`（部署→造精炼→出矿车→资金上涨）、`test_m1_replay_economic_log`（经济日志两跑 + 回放逐 tick 哈希全等，**不再允许空日志**）
 - [ ] **Step 2: 运行** → FAIL
-- [ ] **Step 3: 实现**（补缝合逻辑；数据表 `data/factions/first.toml` 填齐 MCV/电厂/精炼/矿车/兵营/车厂条目）
+- [ ] **Step 3: 实现**（补缝合逻辑；数据表 `data/factions/first.toml` 填齐 MCV/电厂/精炼/矿车/兵营/车厂条目。**Task 10 审查移交的必办项**：① `PlayerCommand` 实体寻址定案（`Mine{target}` 语义一并定）并接线 `apply_command` 派发；② `apply_miner_order` 接入管线；③ 地图初始实体与出兵创建 `Entity` 一律走 `initial_miner_state` 建立 `miner: Some ⟺ mine_ore` 不变量——不接线则干预边界在成品里静默失效）
 - [ ] **Step 4: 运行** → PASS。**M1 验收**：设计「成功标准 1」上半程（部署→采矿→造建筑）可由引擎脚本跑通。✅ 检查点
 - [ ] **Step 5: Commit** `git commit -m "test: M1 经济闭环集成与回归"`
 
@@ -388,7 +388,7 @@ Run: `cargo test -p protocol` → FAIL（crate 不存在/类型未定义）
 
 **Interfaces:**
 - Consumes: Task 9/12
-- Produces: `pub fn has_build_means(world:&WorldState, player:PlayerId) -> bool`——否决项三条：存在建造厂（在建/完成）/ 存在可机动基地车 / 队列与数据仍有重建路径；`pending_placement` 与残兵**不**否决；数据/地图加载期校验复用同一「建造手段枚举」。
+- Produces: `pub fn has_build_means(world:&WorldState, rules:&Ruleset, player:PlayerId) -> bool`（三参——`rules` 供查 `build_method()`，Task 16 实现口径）——否决项三条：存在建造厂（在建/完成）/ 存在可机动基地车 / 队列与数据仍有重建路径；`pending_placement` 与残兵**不**否决；数据/地图加载期校验复用同一「建造手段枚举」。
 
 - [ ] **Step 1: 写失败测试**（规约 rout 1/4 + 附录用例 1）：`test_rout_check_includes_under_construction_factory`、`test_rout_no_factory_no_mcv_no_queue_trigger_rout`、`test_rout_surviving_units_do_not_prevent_rout`、`test_unplaced_completed_building_does_not_veto_rout`
 - [ ] **Step 2: 运行** → FAIL

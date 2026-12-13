@@ -1,0 +1,881 @@
+//! 输入 → 指令映射（**纯函数层**）：屏幕坐标 → [`GridPos`]、框选、放置预览、
+//! 键位 → [`PlayerCommand`]。
+//!
+//! # 语义契约
+//!
+//! - **零模拟逻辑**（设计反目标）：本层只把人类操作翻译成 Task 13 协议指令
+//!   （[`CommandKind`] 带 `units` 选择集 + 严格递增 `seq`），权威判定全在引擎。
+//!   [`placement_ok`] 是**渲染层预览**（红/绿框提示），引擎 `Place` 应用阶段
+//!   才是权威——预览与引擎不一致时以引擎为准（预览不产生任何世界效果）。
+//! - **旁观只读**（双保险其一）：[`UiState::on_event`] 对 [`Role::Spectator`]
+//!   席位**永不**产出指令（其二是引擎侧 `Session::check_submit` 拒 `WrongRole`）。
+//! - 本模块**不依赖 macroquad**：[`Ev`] 是抽象输入事件（屏幕像素坐标），
+//!   可直接单测；`render.rs` 负责画、`main.rs` 负责把 macroquad 事件转成 [`Ev`]。
+//! - 生产队列面板 = **本地命令侧账**（[`UiState::queue`]）：线上观察
+//!   （[`protocol::Observation`]）不含引擎队列字段（协议明文禁聚合面），
+//!   面板只显示本客户端已提交的生产单（渲染层状态，随实体出现/放置收敛）。
+
+use engine::ruleset::{ItemCategory, Ruleset};
+use engine::MapData;
+use protocol::{
+    CommandKind, EntityId, EntityView, GridPos, ItemId, PlayerCommand, PlayerId, COORD_SCALE,
+};
+
+// ---- 布局常量（`render.rs` 共用）----
+
+/// 小地图边长（像素）。
+pub const MINIMAP_SIZE: f32 = 180.0;
+/// 小地图边距（像素）。
+pub const MINIMAP_MARGIN: f32 = 12.0;
+/// 建造菜单起点 X。
+pub const MENU_X: f32 = 12.0;
+/// 建造菜单起点 Y。
+pub const MENU_Y: f32 = 170.0;
+/// 建造菜单行宽。
+pub const MENU_W: f32 = 300.0;
+/// 建造菜单行高。
+pub const MENU_ROW_H: f32 = 36.0;
+
+/// 相机：屏幕中心对应的世界格坐标 + 缩放（像素/格）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Camera {
+    /// 屏幕中心的世界 X（格，浮点）。
+    pub x: f32,
+    /// 屏幕中心的世界 Y（格）。
+    pub y: f32,
+    /// 缩放：像素 / 格。
+    pub zoom: f32,
+}
+
+impl Camera {
+    /// 屏幕像素 → 世界格（浮点）。
+    pub fn screen_to_world(&self, screen: (f32, f32), px: f32, py: f32) -> (f32, f32) {
+        let (sw, sh) = screen;
+        (self.x + (px - sw / 2.0) / self.zoom, self.y + (py - sh / 2.0) / self.zoom)
+    }
+
+    /// 世界格（浮点）→ 屏幕像素。
+    pub fn world_to_screen(&self, screen: (f32, f32), wx: f32, wy: f32) -> (f32, f32) {
+        let (sw, sh) = screen;
+        ((wx - self.x) * self.zoom + sw / 2.0, (wy - self.y) * self.zoom + sh / 2.0)
+    }
+
+    /// 当前视口的世界格矩形（x0, y0, x1, y1），小地图视口框消费。
+    pub fn view_world_rect(&self, screen: (f32, f32)) -> (f32, f32, f32, f32) {
+        let (x0, y0) = self.screen_to_world(screen, 0.0, 0.0);
+        let (x1, y1) = self.screen_to_world(screen, screen.0, screen.1);
+        (x0, y0, x1, y1)
+    }
+
+    /// 平移（格）。
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        self.x += dx;
+        self.y += dy;
+    }
+
+    /// 缩放（以屏幕中心为锚，倍率 > 1 = 放大）。
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(6.0, 96.0);
+    }
+
+    /// 相机中心钳进地图范围（留半屏余量，防漂出世界）。
+    pub fn clamp_to_map(&mut self, map_w: u32, map_h: u32, screen: (f32, f32)) {
+        let half_x = screen.0 / 2.0 / self.zoom;
+        let half_y = screen.1 / 2.0 / self.zoom;
+        let w = map_w as f32;
+        let h = map_h as f32;
+        // 地图比视口小就居中，否则钳到 [半屏, 地图-半屏]。
+        self.x = if w > half_x * 2.0 { self.x.clamp(half_x, w - half_x) } else { w / 2.0 };
+        self.y = if h > half_y * 2.0 { self.y.clamp(half_y, h - half_y) } else { h / 2.0 };
+    }
+}
+
+/// 屏幕像素 → 逻辑格（[`GridPos`]，格 = 世界坐标 `COORD_SCALE` 口径的整格）。
+pub fn screen_to_grid(cam: &Camera, screen: (f32, f32), px: f32, py: f32) -> GridPos {
+    let (wx, wy) = cam.screen_to_world(screen, px, py);
+    GridPos { x: wx.floor() as i32, y: wy.floor() as i32 }
+}
+
+/// 条目占地（查不到条目保守 1×1，与引擎 `can_place` 同口径）。
+pub fn footprint(rules: &Ruleset, kind: u32) -> (u32, u32) {
+    rules.items.get(&kind).map(|d| d.footprint).unwrap_or((1, 1))
+}
+
+/// 实体的占地格矩形（x, y, w, h；`pos` = 占地矩形左上角定点坐标）。
+pub fn entity_cells(rules: &Ruleset, e: &EntityView) -> (i64, i64, i64, i64) {
+    let (fw, fh) = footprint(rules, e.kind);
+    (
+        e.pos_x.div_euclid(COORD_SCALE),
+        e.pos_y.div_euclid(COORD_SCALE),
+        i64::from(fw),
+        i64::from(fh),
+    )
+}
+
+/// 命中测试：世界格点下的实体（id 大者在上 = 后绘先选，确定性取序）。
+pub fn pick_at<'a>(
+    rules: &Ruleset,
+    entities: &'a [EntityView],
+    wx: f32,
+    wy: f32,
+) -> Option<&'a EntityView> {
+    let (gx, gy) = (wx.floor() as i64, wy.floor() as i64);
+    entities.iter().rev().find(|e| {
+        let (x, y, w, h) = entity_cells(rules, e);
+        gx >= x && gx < x + w && gy >= y && gy < y + h
+    })
+}
+
+/// 矩形框选：世界格矩形（左闭右开）内、归属 `owner` 的实体 id（id 升序）。
+pub fn select_rect(
+    rules: &Ruleset,
+    entities: &[EntityView],
+    owner: PlayerId,
+    rect: (f32, f32, f32, f32),
+) -> Vec<EntityId> {
+    let (rx0, ry0, rx1, ry1) = rect;
+    let mut ids: Vec<EntityId> = entities
+        .iter()
+        .filter(|e| e.owner == owner)
+        .filter(|e| {
+            let (x, y, w, h) = entity_cells(rules, e);
+            let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
+            x < rx1 && rx0 < x + w && y < ry1 && ry0 < y + h
+        })
+        .map(|e| e.id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// 放置预览合法性（**渲染层提示**，非权威）：边界 + `walk`/`build` 两层
+/// （与引擎 `cell_placeable` 同口径）+ 与可见实体占地不撞。
+/// 引擎 `Place` 应用阶段（`can_place` + `pending_placement`）才是权威。
+pub fn placement_ok(
+    map: &MapData,
+    rules: &Ruleset,
+    entities: &[EntityView],
+    item: ItemId,
+    at: &GridPos,
+) -> bool {
+    let Some(def) = rules.items.get(&item) else { return false };
+    let (fw, fh) = (i64::from(def.footprint.0), i64::from(def.footprint.1));
+    let (ax, ay) = (i64::from(at.x), i64::from(at.y));
+    for dy in 0..fh {
+        for dx in 0..fw {
+            let (x, y) = (ax + dx, ay + dy);
+            if x < 0 || y < 0 || x >= i64::from(map.w) || y >= i64::from(map.h) {
+                return false;
+            }
+            let idx = (y * i64::from(map.w) + x) as usize;
+            if map.walk[idx] == 0 || map.build[idx] == 0 {
+                return false;
+            }
+        }
+    }
+    for e in entities {
+        let (ex, ey, ew, eh) = entity_cells(rules, e);
+        if ax < ex + ew && ex < ax + fw && ay < ey + eh && ey < ay + fh {
+            return false;
+        }
+    }
+    true
+}
+
+/// 小地图矩形（屏幕像素）：右下角。
+pub fn minimap_rect(screen: (f32, f32)) -> (f32, f32, f32, f32) {
+    let (sw, sh) = screen;
+    (
+        sw - MINIMAP_SIZE - MINIMAP_MARGIN,
+        sh - MINIMAP_SIZE - MINIMAP_MARGIN,
+        MINIMAP_SIZE,
+        MINIMAP_SIZE,
+    )
+}
+
+/// 建造菜单行（屏幕像素矩形 + 条目）。
+pub fn menu_rows(rules: &Ruleset) -> Vec<(ItemId, (f32, f32, f32, f32))> {
+    rules
+        .items
+        .keys()
+        .enumerate()
+        .map(|(i, &item)| {
+            (
+                item,
+                (MENU_X, MENU_Y + i as f32 * MENU_ROW_H, MENU_W, MENU_ROW_H - 2.0),
+            )
+        })
+        .collect()
+}
+
+fn hit(rect: (f32, f32, f32, f32), px: f32, py: f32) -> bool {
+    px >= rect.0 && px < rect.0 + rect.2 && py >= rect.1 && py < rect.1 + rect.3
+}
+
+/// 抽象输入事件（屏幕像素坐标；`main.rs` 从 macroquad 转发）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ev {
+    /// 指针移动。
+    Move(f32, f32),
+    /// 按下（`right` = 右键）。
+    Down { x: f32, y: f32, right: bool },
+    /// 松开。
+    Up { x: f32, y: f32, right: bool },
+    /// 滚轮（正 = 放大）。
+    Wheel(f32),
+    /// 字母键（小写）。
+    Key(char),
+    /// 数字键 1..9（选编队）。
+    Num(u8),
+    /// Ctrl + 数字键（设编队）。
+    CtrlNum(u8),
+    /// F10：投降。
+    ResignKey,
+    /// Esc：取消。
+    Esc,
+}
+
+/// 输入层所需的观察面（纯数据，无渲染/无模拟）。
+pub struct View<'a> {
+    /// 可见实体（来自 [`protocol::Observation`]）。
+    pub entities: &'a [EntityView],
+    /// 本地装载的静态地图（放置预览/小地图用；协议不下发地图数据）。
+    pub map: &'a MapData,
+    /// 本地装载的规则表（占地/部署能力等显示口径）。
+    pub rules: &'a Ruleset,
+    /// 屏幕尺寸（宽, 高）。
+    pub screen: (f32, f32),
+}
+
+/// 本地生产单（**渲染层账**）：本客户端已提交的 Build/Train。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QueueEntry {
+    /// 条目。
+    pub item: ItemId,
+    /// 类别（Build = Building、Train = Infantry/Vehicle）。
+    pub category: ItemCategory,
+    /// 提交时的观察 tick。
+    pub issued_tick: u64,
+    /// 提交时己方同 kind 实体数（完成收敛基线）。
+    pub own_count0: u32,
+}
+
+/// 输入状态机 + 指令产出（`seq` 从 1 起严格递增）。
+pub struct UiState {
+    /// 席位。
+    pub slot: PlayerId,
+    /// 旁观（只读，永不发指令）。
+    pub spectator: bool,
+    /// 相机。
+    pub camera: Camera,
+    /// 指针位置（屏幕像素）。
+    pub cursor: (f32, f32),
+    /// 框选拖拽锚点。
+    pub drag_from: Option<(f32, f32)>,
+    /// 当前选择集（EntityId 升序）。
+    pub selection: Vec<EntityId>,
+    /// 编队（0 未用，1..9）。
+    pub groups: [Vec<EntityId>; 10],
+    /// 建造菜单开。
+    pub menu_open: bool,
+    /// 放置模式（Some = 放置中的条目）。
+    pub placing: Option<ItemId>,
+    /// 本地生产单（渲染层账）。
+    pub queue: Vec<QueueEntry>,
+    /// 状态栏文字（最近一次操作反馈）。
+    pub status: String,
+    /// 下一条指令 `seq`（从 1 起严格递增）。
+    pub next_seq: u64,
+    /// 最近观察 tick（指令 `tick` 对齐提示字段）。
+    pub tick: u64,
+}
+
+impl UiState {
+    /// 新状态：`seq` 从 1 起。
+    pub fn new(slot: PlayerId, spectator: bool, camera: Camera) -> UiState {
+        UiState {
+            slot,
+            spectator,
+            camera,
+            cursor: (0.0, 0.0),
+            drag_from: None,
+            selection: Vec::new(),
+            groups: Default::default(),
+            menu_open: false,
+            placing: None,
+            queue: Vec::new(),
+            status: String::new(),
+            next_seq: 1,
+            tick: 0,
+        }
+    }
+
+    /// 每帧同步：更新指令对齐 tick + 本地生产单收敛（渲染层账）。
+    ///
+    /// 收敛口径 = **按实体出现**（kind 计数增量）：建筑放置成功后观察中出现新己方
+    /// 该条目实体才算完成、清放置模式；`Place` 发出即销账会谎报（引擎静默拒不可见，
+    /// 见 README 已知协议限制）。Task 22 协议补全后改读权威队列/待放置字段。
+    pub fn sync(&mut self, tick: u64, entities: &[EntityView], rules: &Ruleset) {
+        self.tick = tick;
+        let _ = rules;
+        let mut completed_building: Option<ItemId> = None;
+        self.queue.retain(|q| {
+            if tick.saturating_sub(q.issued_tick) > 1200 {
+                return false;
+            }
+            let own_now = entities
+                .iter()
+                .filter(|e| e.owner == self.slot && e.kind == q.item)
+                .count() as u32;
+            if own_now > q.own_count0 {
+                if q.category == ItemCategory::Building {
+                    completed_building = Some(q.item);
+                }
+                return false;
+            }
+            true
+        });
+        if let Some(item) = completed_building {
+            if self.placing == Some(item) {
+                self.placing = None;
+            }
+        }
+    }
+
+    /// 构造一条席位指令（`seq` 严格递增；`tick` = 最近观察 tick 对齐提示）。
+    fn cmd(&mut self, kind: CommandKind) -> PlayerCommand {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        PlayerCommand { player: self.slot, seq, tick: self.tick, kind }
+    }
+
+    /// 处理一个输入事件，返回要发往引擎的指令（可能为空）。
+    /// 旁观席位除相机外**永不**产出指令。
+    pub fn on_event(&mut self, ev: Ev, view: &View) -> Vec<PlayerCommand> {
+        match ev {
+            Ev::Move(x, y) => {
+                self.cursor = (x, y);
+                Vec::new()
+            }
+            Ev::Wheel(d) => {
+                self.camera.zoom_by(1.1f32.powf(d));
+                self.camera.clamp_to_map(view.map.w, view.map.h, view.screen);
+                Vec::new()
+            }
+            Ev::Down { x, y, right } => self.on_down(view, x, y, right),
+            Ev::Up { x, y, right: false } => self.on_up(view, x, y),
+            Ev::Up { .. } => Vec::new(),
+            Ev::Key('b') => {
+                if self.spectator {
+                    self.status = "SPECTATOR (read-only): command input disabled".into();
+                    return Vec::new();
+                }
+                self.menu_open = !self.menu_open;
+                self.status =
+                    if self.menu_open { "BUILD MENU: click an item" .into()} else { "build menu closed".into() };
+                Vec::new()
+            }
+            Ev::Key('d') => {
+                if self.spectator {
+                    self.status = "SPECTATOR (read-only): command input disabled".into();
+                    return Vec::new();
+                }
+                self.deploy(view)
+            }
+            Ev::Key(_) => Vec::new(),
+            Ev::Esc => {
+                if self.placing.take().is_some() {
+                    self.status = "placement cancelled".into();
+                } else if self.menu_open {
+                    self.menu_open = false;
+                    self.status = "build menu closed".into();
+                } else {
+                    self.selection.clear();
+                    self.status = "selection cleared".into();
+                }
+                Vec::new()
+            }
+            Ev::ResignKey => {
+                if self.spectator {
+                    self.status = "SPECTATOR (read-only): command input disabled".into();
+                    return Vec::new();
+                }
+                self.status = "resign sent (F10)".into();
+                vec![self.cmd(CommandKind::Resign)]
+            }
+            Ev::Num(n) => {
+                let ids = self.groups[n as usize].clone();
+                self.selection = ids
+                    .into_iter()
+                    .filter(|id| {
+                        view.entities
+                            .iter()
+                            .any(|e| e.id == *id && e.owner == self.slot)
+                    })
+                    .collect();
+                self.status = format!("group {n}: {} units", self.selection.len());
+                Vec::new()
+            }
+            Ev::CtrlNum(n) => {
+                self.groups[n as usize] = self.selection.clone();
+                self.status = format!("group {n} set ({} units)", self.selection.len());
+                Vec::new()
+            }
+        }
+    }
+
+    fn on_down(&mut self, view: &View, x: f32, y: f32, right: bool) -> Vec<PlayerCommand> {
+        self.cursor = (x, y);
+        // 小地图点击 = 相机跳转（旁观也允许）。
+        if !right && hit(minimap_rect(view.screen), x, y) {
+            let (mx, my, mw, mh) = minimap_rect(view.screen);
+            self.camera.x = (x - mx) / mw * view.map.w as f32;
+            self.camera.y = (y - my) / mh * view.map.h as f32;
+            self.camera.clamp_to_map(view.map.w, view.map.h, view.screen);
+            return Vec::new();
+        }
+        if self.spectator {
+            self.status = "SPECTATOR (read-only): command input disabled".into();
+            return Vec::new();
+        }
+        if right {
+            return self.on_right(view);
+        }
+        // 建造菜单点条目。
+        if self.menu_open {
+            for (item, rect) in menu_rows(view.rules) {
+                if hit(rect, x, y) {
+                    return self.on_pick_item(view, item);
+                }
+            }
+        }
+        // 放置模式：点格尝试放置（非法 = 红框拒绝，不发指令）。
+        // **发 Place 后保留放置模式**：引擎对未建成/无待放置条目的 `Place` 静默拒
+        //（无回执），销账会谎报——保留预览供重试，观察出现新己方实体才收敛（`sync`）。
+        if let Some(item) = self.placing {
+            let at = screen_to_grid(&self.camera, view.screen, x, y);
+            if placement_ok(view.map, view.rules, view.entities, item, &at) {
+                self.status = format!(
+                    "place item {item} at ({}, {}) sent - retry if refused, Esc to cancel",
+                    at.x, at.y
+                );
+                return vec![self.cmd(CommandKind::Place { item, at })];
+            }
+            self.status = format!("INVALID PLACE (red): item {item} at ({}, {}) - refused", at.x, at.y);
+            return Vec::new();
+        }
+        // 起框选。
+        self.drag_from = Some((x, y));
+        Vec::new()
+    }
+
+    fn on_up(&mut self, view: &View, x: f32, y: f32) -> Vec<PlayerCommand> {
+        let Some((ax, ay)) = self.drag_from.take() else { return Vec::new() };
+        let (x0, y0) = self.camera.screen_to_world(view.screen, ax.min(x), ay.min(y));
+        let (x1, y1) = self.camera.screen_to_world(view.screen, ax.max(x), ay.max(y));
+        if (x - ax).abs() < 5.0 && (y - ay).abs() < 5.0 {
+            // 点选：单个己方实体。
+            let (wx, wy) = self.camera.screen_to_world(view.screen, x, y);
+            self.selection = match pick_at(view.rules, view.entities, wx, wy) {
+                Some(e) if e.owner == self.slot => vec![e.id],
+                _ => Vec::new(),
+            };
+        } else {
+            self.selection =
+                select_rect(view.rules, view.entities, self.slot, (x0, y0, x1, y1));
+        }
+        self.status = format!("selected {} units", self.selection.len());
+        Vec::new()
+    }
+
+    fn on_right(&mut self, view: &View) -> Vec<PlayerCommand> {
+        let (x, y) = self.cursor;
+        if self.placing.take().is_some() {
+            self.status = "placement cancelled".into();
+            return Vec::new();
+        }
+        if self.menu_open {
+            self.menu_open = false;
+            return Vec::new();
+        }
+        if self.selection.is_empty() {
+            self.status = "no units selected".into();
+            return Vec::new();
+        }
+        let (wx, wy) = self.camera.screen_to_world(view.screen, x, y);
+        match pick_at(view.rules, view.entities, wx, wy) {
+            Some(e) if e.owner != self.slot => {
+                self.status = format!("attack target {}", e.id);
+                vec![self.cmd(CommandKind::Attack {
+                    units: self.selection.clone(),
+                    target: e.id,
+                })]
+            }
+            _ => {
+                let to = screen_to_grid(&self.camera, view.screen, x, y);
+                self.status = format!("move to ({}, {})", to.x, to.y);
+                vec![self.cmd(CommandKind::Move { units: self.selection.clone(), to })]
+            }
+        }
+    }
+
+    fn on_pick_item(&mut self, view: &View, item: ItemId) -> Vec<PlayerCommand> {
+        let Some(def) = view.rules.items.get(&item) else { return Vec::new() };
+        match def.category {
+            ItemCategory::Building => {
+                // Build → 关菜单 + 进放置模式（预览红/绿框；引擎完成后 Place 才生效）。
+                self.menu_open = false;
+                self.placing = Some(item);
+                self.status =
+                    format!("build item {item} (${}): move mouse to preview, LMB to place", def.cost);
+                let count0 = view
+                    .entities
+                    .iter()
+                    .filter(|e| e.owner == self.slot && e.kind == item)
+                    .count() as u32;
+                self.queue.push(QueueEntry {
+                    item,
+                    category: ItemCategory::Building,
+                    issued_tick: self.tick,
+                    own_count0: count0,
+                });
+                vec![self.cmd(CommandKind::Build { item })]
+            }
+            cat => {
+                self.menu_open = false;
+                self.status = format!("train item {item} (${})", def.cost);
+                let count0 = view
+                    .entities
+                    .iter()
+                    .filter(|e| e.owner == self.slot && e.kind == item)
+                    .count() as u32;
+                self.queue.push(QueueEntry {
+                    item,
+                    category: cat,
+                    issued_tick: self.tick,
+                    own_count0: count0,
+                });
+                vec![self.cmd(CommandKind::Train { item })]
+            }
+        }
+    }
+
+    /// 部署选中的可部署单位（每单位一条 `Deploy`；引擎侧单实体指令）。
+    fn deploy(&mut self, view: &View) -> Vec<PlayerCommand> {
+        let units: Vec<EntityId> = self
+            .selection
+            .iter()
+            .copied()
+            .filter(|id| {
+                view.entities
+                    .iter()
+                    .any(|e| e.id == *id && e.owner == self.slot)
+            })
+            .filter(|id| {
+                view.entities
+                    .iter()
+                    .find(|e| e.id == *id)
+                    .and_then(|e| view.rules.items.get(&e.kind))
+                    .map(|d| d.can_deploy)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if units.is_empty() {
+            self.status = "no deployable unit selected (MCV)".into();
+            return Vec::new();
+        }
+        self.status = format!("deploy {} units", units.len());
+        units.into_iter().map(|unit| self.cmd(CommandKind::Deploy { unit })).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::ruleset::ItemDef;
+    use std::collections::BTreeMap;
+
+    fn item(id: ItemId, category: ItemCategory, can_deploy: bool) -> (ItemId, ItemDef) {
+        (
+            id,
+            ItemDef {
+                footprint: (2, 2),
+                hp: 100,
+                cost: 100,
+                power: 0,
+                can_deploy,
+                produces_conyard: can_deploy,
+                is_conyard: false,
+                category,
+                produces: None,
+                build_time: 1,
+                speed: 0,
+                weapon: None,
+                armor_permille: 1000,
+                is_refinery: false,
+                mine_ore: None,
+            },
+        )
+    }
+
+    /// 6×6 夹具地图：全可走可建，仅 (0,0) 不可走。
+    fn map() -> MapData {
+        let mut walk = vec![1u8; 36];
+        walk[0] = 0;
+        MapData {
+            w: 6,
+            h: 6,
+            walk,
+            build: vec![1u8; 36],
+            ore: vec![0u32; 36],
+            ore_regen_per_tick: 0,
+            initial: Vec::new(),
+        }
+    }
+
+    fn rules() -> Ruleset {
+        let mut items = BTreeMap::new();
+        items.insert(1u32, item(1, ItemCategory::Vehicle, true).1);
+        items.insert(2u32, item(2, ItemCategory::Building, false).1);
+        items.insert(3u32, item(3, ItemCategory::Infantry, false).1);
+        Ruleset { items, ..Ruleset::default() }
+    }
+
+    fn ent(id: EntityId, owner: PlayerId, kind: u32, cx: i64, cy: i64) -> EntityView {
+        EntityView {
+            id,
+            owner,
+            kind,
+            pos_x: cx * COORD_SCALE,
+            pos_y: cy * COORD_SCALE,
+            hp: 100 * 256,
+        }
+    }
+
+    fn ui(spectator: bool) -> UiState {
+        UiState::new(0, spectator, Camera { x: 2.0, y: 2.0, zoom: 16.0 })
+    }
+
+    fn view<'a>(map: &'a MapData, rules: &'a Ruleset, ents: &'a [EntityView]) -> View<'a> {
+        View { entities: ents, map, rules, screen: (1280.0, 720.0) }
+    }
+
+    /// 屏幕 → 格换算：中心 = 相机格坐标，负坐标 floor 语义。
+    #[test]
+    fn test_screen_to_grid() {
+        let cam = Camera { x: 32.5, y: -1.25, zoom: 16.0 };
+        let s = (1280.0, 720.0);
+        assert_eq!(screen_to_grid(&cam, s, 640.0, 360.0), GridPos { x: 32, y: -2 });
+        let (wx, wy) = cam.screen_to_world(s, 640.0, 360.0);
+        assert!((wx - 32.5).abs() < 1e-4 && (wy + 1.25).abs() < 1e-4);
+        // 往返一致。
+        let (px, py) = cam.world_to_screen(s, wx, wy);
+        assert!((px - 640.0).abs() < 1e-3 && (py - 360.0).abs() < 1e-3);
+    }
+
+    /// 放置预览：越界/不可走/被占 = 非法；空可建格 = 合法。
+    #[test]
+    fn test_placement_preview() {
+        let (m, r) = (map(), rules());
+        let ents = vec![ent(7, 0, 2, 2, 2)];
+        // (0,0) 不可走 → 非法。
+        assert!(!placement_ok(&m, &r, &ents, 2, &GridPos { x: 0, y: 0 }));
+        // 越界（2×2 伸出 6×6 边）→ 非法。
+        assert!(!placement_ok(&m, &r, &ents, 2, &GridPos { x: 5, y: 5 }));
+        // 与实体占地（(2,2)-(3,3)）重叠 → 非法。
+        assert!(!placement_ok(&m, &r, &ents, 2, &GridPos { x: 1, y: 1 }));
+        // 空可建 2×2（(4,4)-(5,5)）→ 合法。
+        assert!(placement_ok(&m, &r, &ents, 2, &GridPos { x: 4, y: 4 }));
+    }
+
+    /// 框选 → 右键敌方 = Attack（带选择集 + seq 递增）；点空地 = Move（格坐标）。
+    #[test]
+    fn test_select_and_move_attack() {
+        let (m, r) = (map(), rules());
+        let ents = vec![
+            ent(1, 0, 1, 1, 1),
+            ent(2, 0, 1, 1, 2),
+            ent(9, 1, 1, 3, 3),
+        ];
+        let mut u = ui(false);
+        let v = view(&m, &r, &ents);
+        // 拖拽框选己方两个 2×2。
+        let _ = u.on_event(Ev::Down { x: 500.0, y: 200.0, right: false }, &v);
+        let _ = u.on_event(Ev::Move(700.0, 480.0), &v);
+        let out = u.on_event(Ev::Up { x: 700.0, y: 480.0, right: false }, &v);
+        assert!(out.is_empty(), "框选不发指令");
+        assert_eq!(u.selection, vec![1, 2]);
+
+        // 右键敌方实体（世界格 (3.5,3.5) → 屏幕）。
+        let (px, py) = u.camera.world_to_screen(v.screen, 3.5, 3.5);
+        let out = u.on_event(Ev::Down { x: px, y: py, right: true }, &v);
+        assert_eq!(out.len(), 1);
+        let c = &out[0];
+        assert_eq!((c.player, c.seq, c.tick), (0, 1, 0));
+        assert!(matches!(
+            &c.kind,
+            CommandKind::Attack { units, target } if units == &vec![1, 2] && *target == 9
+        ));
+
+        // 右键空地 = Move。
+        let (px, py) = u.camera.world_to_screen(v.screen, 3.2, 1.2);
+        let out = u.on_event(Ev::Down { x: px, y: py, right: true }, &v);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].seq, 2, "seq 严格递增");
+        assert!(matches!(
+            &out[0].kind,
+            CommandKind::Move { units, to } if units == &vec![1, 2] && to == &GridPos { x: 3, y: 1 }
+        ));
+    }
+
+    /// D = 部署选中 MCV（单实体 Deploy）；B 菜单点条目 = Build/Train；F10 = Resign；
+    /// 非法放置拒绝（不发指令）、合法放置发 Place。
+    #[test]
+    fn test_deploy_build_place_resign() {
+        let (m, r) = (map(), rules());
+        let ents = vec![ent(5, 0, 1, 1, 1)];
+        let mut u = ui(false);
+        let v = view(&m, &r, &ents);
+        u.selection = vec![5];
+        let out = u.on_event(Ev::Key('d'), &v);
+        assert!(matches!(&out[0].kind, CommandKind::Deploy { unit } if *unit == 5));
+
+        // B 开菜单，点第 2 行（item 2 建筑）→ Build + 放置模式。
+        let _ = u.on_event(Ev::Key('b'), &v);
+        assert!(u.menu_open);
+        let rows = menu_rows(&r);
+        let (_, rect) = rows[1];
+        let out = u.on_event(
+            Ev::Down { x: rect.0 + 4.0, y: rect.1 + 4.0, right: false },
+            &v,
+        );
+        assert!(matches!(&out[0].kind, CommandKind::Build { item } if *item == 2));
+        assert_eq!(u.placing, Some(2));
+
+        // 非法格（被实体占）→ 拒绝、不发指令、保持放置模式。
+        let (px, py) = u.camera.world_to_screen(v.screen, 1.5, 1.5);
+        let out = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        assert!(out.is_empty(), "非法放置必须拒绝");
+        assert_eq!(u.placing, Some(2), "拒绝后仍在放置模式");
+
+        // 合法格（(4,4)-(5,5)）→ Place 发出；**放置模式保留**（引擎可能静默拒，可重试）。
+        let (px, py) = u.camera.world_to_screen(v.screen, 4.5, 4.5);
+        let out = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        assert!(matches!(
+            &out[0].kind,
+            CommandKind::Place { item, at } if *item == 2 && at == &GridPos { x: 4, y: 4 }
+        ));
+        assert_eq!(u.placing, Some(2), "发 Place 后保留放置模式（可重试）");
+
+        let out = u.on_event(Ev::ResignKey, &v);
+        assert_eq!(out[0].kind, CommandKind::Resign);
+
+        // 非建筑条目（步兵）→ Train 指令 + 本地生产单。
+        let _ = u.on_event(Ev::Key('b'), &v);
+        let rows = menu_rows(&r);
+        let (_, rect) = rows[2];
+        let out = u.on_event(
+            Ev::Down { x: rect.0 + 4.0, y: rect.1 + 4.0, right: false },
+            &v,
+        );
+        assert!(matches!(&out[0].kind, CommandKind::Train { item } if *item == 3));
+        assert!(!u.menu_open, "点条目后菜单关闭");
+        assert_eq!(u.queue.len(), 2, "Build/Train 各记一条本地生产单");
+    }
+
+    /// 发 Place 后保留放置模式 + 条目「待放置」；可重发 Place；观察出现新己方
+    /// 该条目实体（kind 计数增量）→ 条目收敛完成 + 清放置模式。
+    #[test]
+    fn test_place_retry_until_entity_appears() {
+        let (m, r) = (map(), rules());
+        let ents = vec![ent(5, 0, 1, 1, 1)];
+        let mut u = ui(false);
+        let v = view(&m, &r, &ents);
+        // Build item 2 → 放置模式 + 待放置条目。
+        let _ = u.on_event(Ev::Key('b'), &v);
+        let rows = menu_rows(&r);
+        let (_, rect) = rows[1];
+        let out =
+            u.on_event(Ev::Down { x: rect.0 + 4.0, y: rect.1 + 4.0, right: false }, &v);
+        assert!(matches!(&out[0].kind, CommandKind::Build { item } if *item == 2));
+        assert_eq!(u.placing, Some(2));
+        assert_eq!(u.queue.len(), 1, "条目入账「待放置」");
+
+        // 合法格发 Place → 放置模式保留、条目不销账。
+        let (px, py) = u.camera.world_to_screen(v.screen, 4.5, 4.5);
+        let out = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        assert!(matches!(&out[0].kind, CommandKind::Place { .. }));
+        assert_eq!(u.placing, Some(2), "发 Place 后保留放置模式");
+        assert_eq!(u.queue.len(), 1, "条目仍在（待放置，不因 Place 销账）");
+
+        // 再点 = 重试 Place（引擎静默拒后可恢复）。
+        let out = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        assert!(matches!(&out[0].kind, CommandKind::Place { .. }), "可重发 Place");
+
+        // 观察出现新己方该条目建筑实体 → 收敛完成 + 清放置模式。
+        let mut ents2 = ents.clone();
+        ents2.push(ent(9, 0, 2, 4, 4));
+        u.sync(50, &ents2, &r);
+        assert!(u.queue.is_empty(), "实体出现 → 条目收敛");
+        assert_eq!(u.placing, None, "收敛后清放置模式");
+    }
+
+    /// 仅悬停移动（无按键）→ `ui.cursor` 逐帧更新、放置预览格随之变。
+    #[test]
+    fn test_hover_move_tracks_cursor_and_preview_cell() {
+        let (m, r) = (map(), rules());
+        let ents: Vec<EntityView> = Vec::new();
+        let mut u = ui(false);
+        let v = view(&m, &r, &ents);
+        u.placing = Some(2);
+        assert!(u.on_event(Ev::Move(640.0, 360.0), &v).is_empty(), "悬停不发指令");
+        assert_eq!(u.cursor, (640.0, 360.0));
+        assert_eq!(
+            screen_to_grid(&u.camera, v.screen, u.cursor.0, u.cursor.1),
+            GridPos { x: 2, y: 2 },
+            "预览格跟随指针（屏幕中心 = 相机格）"
+        );
+        let _ = u.on_event(Ev::Move(700.0, 360.0), &v);
+        assert_eq!(
+            screen_to_grid(&u.camera, v.screen, u.cursor.0, u.cursor.1),
+            GridPos { x: 5, y: 2 },
+            "预览格逐帧跟随（draw_ghost 同一换算）"
+        );
+    }
+
+    /// 旁观席位只读：任何输入事件都不产出指令（双保险其一）。
+    #[test]
+    fn test_spectator_never_emits_commands() {
+        let (m, r) = (map(), rules());
+        let ents = vec![ent(5, 0, 1, 1, 1)];
+        let mut u = ui(true);
+        let v = view(&m, &r, &ents);
+        u.selection = vec![5];
+        for ev in [
+            Ev::Key('d'),
+            Ev::Key('b'),
+            Ev::ResignKey,
+            Ev::Down { x: 640.0, y: 360.0, right: true },
+            Ev::Down { x: 640.0, y: 360.0, right: false },
+            Ev::Up { x: 640.0, y: 360.0, right: false },
+            Ev::CtrlNum(1),
+            Ev::Num(1),
+        ] {
+            assert!(u.on_event(ev, &v).is_empty(), "旁观不得发指令: {ev:?}");
+        }
+    }
+
+    /// 编队：Ctrl+N 记选择集、N 恢复（只保留仍存在且归属己方的实体）。
+    #[test]
+    fn test_control_groups() {
+        let (m, r) = (map(), rules());
+        let ents = vec![ent(1, 0, 1, 1, 1), ent(2, 0, 1, 1, 2)];
+        let mut u = ui(false);
+        let v = view(&m, &r, &ents);
+        u.selection = vec![1, 2, 99];
+        let _ = u.on_event(Ev::CtrlNum(3), &v);
+        u.selection.clear();
+        let _ = u.on_event(Ev::Num(3), &v);
+        assert_eq!(u.selection, vec![1, 2], "失效 id 过滤");
+    }
+}

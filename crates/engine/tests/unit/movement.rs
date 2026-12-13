@@ -1,0 +1,153 @@
+//! Task 14：`Move`/`Stop` 指令 → 移动积分器全链路接线。
+//!
+//! 走 `Engine::submit` + `Engine::step` 真链路（① 指令应用设移动目标 →
+//! ② `step_movement` 步进）：Move 设目标且同 tick 起步、到达即停；
+//! Stop 清目标；同 seed 两跑逐 tick 状态哈希全等（确定性回归）。
+
+use engine::{
+    CommandKind, Engine, EngineConfig, Entity, EntityId, GridPos, InitialEntity, MapData, MapState,
+    MoveIntegrator, PlayerCommand, Ruleset, Session, COORD_SCALE,
+};
+use protocol::Fixed;
+
+/// runner 条目（speed = 0.5 格/tick = 512 定点单位/tick，Q10）。
+const RULES_TOML: &str = r#"
+[[items]]
+id = 1
+name = "runner"
+build_time = 1
+footprint = [1, 1]
+hp = 100
+cost = 0
+power = 0
+category = "vehicle"
+speed = 512
+"#;
+
+fn rules() -> Ruleset {
+    Ruleset::from_toml(RULES_TOML).expect("runner 规则表应可加载")
+}
+
+/// 8×8 开阔图，席位 0 一个 runner（item 1）站在 (0,0)。
+fn map() -> MapData {
+    MapData {
+        w: 8,
+        h: 8,
+        walk: vec![1; 64],
+        build: vec![1; 64],
+        ore: vec![0; 64],
+        ore_regen_per_tick: 0,
+        initial: vec![InitialEntity { owner: 0, item: 1, at: GridPos { x: 0, y: 0 } }],
+    }
+}
+
+fn engine(seed: u64) -> Engine {
+    Engine::new(EngineConfig::default(), seed, map(), rules()).expect("构造引擎不应失败")
+}
+
+/// 挂载席位 0 会话并提交指令（seq 自增）。
+fn submit(engine: &mut Engine, seat: &Session, seq: u64, kind: CommandKind) {
+    engine
+        .submit(
+            seat,
+            PlayerCommand { player: 0, seq, tick: 0, kind },
+        )
+        .expect("指令应入队");
+}
+
+/// 规约（Task 14 接线）：`Move` 设移动目标且**同 tick 起步**（① 应用 → ② 步进）；
+/// 0.5 格/tick 10 tick 恰 5 格；到达即停（目标清空）。
+#[test]
+fn test_move_command_drives_unit_and_arrives() {
+    let mut e = engine(7);
+    let seat = Session::human_player(0);
+    e.attach_session(seat.clone());
+    let id: EntityId = 0; // 地图初始实体 id = 文件内序号 0
+
+    submit(&mut e, &seat, 1, CommandKind::Move { units: vec![id], to: GridPos { x: 5, y: 0 } });
+    e.step();
+    let w = e.world();
+    let u = &w.entities[&id];
+    assert_eq!(u.move_target, Some(GridPos { x: 5, y: 0 }), "Move 必须设移动目标（权威字段）");
+    assert_eq!(u.pos_x, Fixed(512), "① 应用后同 tick ② 起步（0.5 格/tick）");
+    assert_eq!(u.pos_y, Fixed(0));
+
+    for _ in 2..=10 {
+        e.step();
+    }
+    let w = e.world();
+    let u = &w.entities[&id];
+    assert_eq!(u.pos_x, Fixed(5 * COORD_SCALE), "10 tick 恰 5 格");
+    assert_eq!(u.move_target, None, "到达即停（目标清空）");
+
+    // 到达后继续 step 不再位移
+    e.step();
+    assert_eq!(e.world().entities[&id].pos_x, Fixed(5 * COORD_SCALE), "到达后不再位移");
+}
+
+/// 规约（Task 14 接线）：`Stop` 清移动目标，原地停住。
+#[test]
+fn test_stop_command_clears_move_target() {
+    let mut e = engine(7);
+    let seat = Session::human_player(0);
+    e.attach_session(seat.clone());
+    let id: EntityId = 0;
+
+    submit(&mut e, &seat, 1, CommandKind::Move { units: vec![id], to: GridPos { x: 5, y: 0 } });
+    e.step();
+    e.step();
+    assert_eq!(e.world().entities[&id].pos_x, Fixed(1024), "Move 两 tick 后推进 1 格");
+
+    submit(&mut e, &seat, 2, CommandKind::Stop { units: vec![id] });
+    e.step();
+    assert_eq!(e.world().entities[&id].move_target, None, "Stop 必须清移动目标");
+    for _ in 0..3 {
+        e.step();
+    }
+    assert_eq!(e.world().entities[&id].pos_x, Fixed(1024), "Stop 后不得再位移");
+}
+
+/// 规约（Task 14 确定性回归）：同 seed 两跑、同指令序列 → 逐 tick 状态哈希全等
+///（移动/寻路/积分器推进不得引入任何非确定性）。
+#[test]
+fn test_move_runs_deterministic_per_tick_hashes() {
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let mut e = engine(0xDEAD_BEEF_CAFE_F00D);
+        let seat = Session::human_player(0);
+        e.attach_session(seat.clone());
+        submit(&mut e, &seat, 1, CommandKind::Move { units: vec![0], to: GridPos { x: 5, y: 0 } });
+        submit(&mut e, &seat, 2, CommandKind::Move { units: vec![0], to: GridPos { x: 2, y: 2 } });
+        let mut hashes = Vec::new();
+        for _ in 0..12 {
+            e.step();
+            hashes.push(e.state_hash());
+        }
+        runs.push(hashes);
+    }
+    assert_eq!(runs[0], runs[1], "同 seed 同指令必须逐 tick 哈希全等");
+}
+
+/// 移动测试不需要浮点/哈希表——此处只钉实体移动链路的最小结构，
+/// 供 `Entity` 字段变更时的编译期表态（穷举解构，无 `..`）。
+#[test]
+fn test_entity_move_fields_compile_pin() {
+    let e = Entity {
+        id: 0,
+        owner: 0,
+        kind: 1,
+        pos_x: Fixed(0),
+        pos_y: Fixed(0),
+        hp: 1,
+        move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
+        order: None,
+        deploy: None,
+        miner: None,
+        move_target: None,
+        attack_target: None,
+        attack_cooldown: 0,
+    };
+    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int: _, order: _, deploy: _, miner: _, move_target: _, attack_target: _, attack_cooldown: _ } = &e;
+    let _m = MapState { w: 1, h: 1, cells: vec![1], ore_amounts: Default::default() };
+    let _ = Fixed(0);
+}

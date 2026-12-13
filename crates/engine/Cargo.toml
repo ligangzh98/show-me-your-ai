@@ -1,0 +1,87 @@
+[package]
+name = "engine"
+version = "0.5.0"
+edition = "2021"
+
+[dependencies]
+protocol = { path = "../protocol" }
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# 循环 dev-dependency（engine 测试借 bot_sdk 走内存连接/echo Bot；bot_sdk 依赖
+# engine）——cargo 支持 dev-dep 环，仅测试目标使用，不进库依赖图。
+[dev-dependencies]
+bot_sdk = { path = "../bot_sdk" }
+# Task 22 M3 集成用例：内存内接入官方 Bot 大脑（同 dev-dep 环口径，仅测试目标）。
+official = { path = "../../bots/official" }
+
+# tests/ 子目录不会被 cargo 自动发现；规约中每个测试文件逐个声明（名字固定，勿改）。
+[[test]]
+name = "unit_deterministic"
+path = "tests/unit/deterministic.rs"
+
+[[test]]
+name = "unit_map"
+path = "tests/unit/map.rs"
+
+[[test]]
+name = "unit_mcv_state"
+path = "tests/unit/mcv_state.rs"
+
+[[test]]
+name = "unit_mine_ore"
+path = "tests/unit/mine_ore.rs"
+
+[[test]]
+name = "unit_economy_power"
+path = "tests/unit/economy_power.rs"
+
+[[test]]
+name = "unit_movement"
+path = "tests/unit/movement.rs"
+
+[[test]]
+name = "unit_combat"
+path = "tests/unit/combat.rs"
+
+[[test]]
+name = "unit_production"
+path = "tests/unit/production.rs"
+
+[[test]]
+name = "unit_rout_judge"
+path = "tests/unit/rout_judge.rs"
+
+[[test]]
+name = "unit_final_verdict"
+path = "tests/unit/final_verdict.rs"
+
+[[test]]
+name = "integration_tick_loop"
+path = "tests/integration/tick_loop.rs"
+
+[[test]]
+name = "integration_headless"
+path = "tests/integration/headless.rs"
+
+[[test]]
+name = "integration_endgame_cases"
+path = "tests/integration/endgame_cases.rs"
+
+[[test]]
+name = "integration_battle_cases"
+path = "tests/integration/battle_cases.rs"
+
+[[test]]
+name = "regression_m0_smoke"
+path = "tests/regression/m0_smoke.rs"
+
+[[test]]
+name = "regression_m1_economic"
+path = "tests/regression/m1_economic.rs"
+
+[[test]]
+name = "regression_m2_combat_endgame"
+path = "tests/regression/m2_combat_endgame.rs"

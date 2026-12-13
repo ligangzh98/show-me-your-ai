@@ -1,0 +1,778 @@
+//! 客户端入口：macroquad 顶视薄客户端（**零模拟逻辑**）。
+//!
+//! # 语义契约
+//!
+//! - **权威状态全部来自引擎回包**：`--connect <host:port>` 走 [`bot_sdk::connect`]
+//!   TCP 连宿主（与 echo_bot 同握手逐字段校验）；`--embedded` 走
+//!   [`bot_sdk::connect_memory`] + 宿主线程（无宿主调试用——宿主线程跑的是
+//!   `engine` 权威模拟，不属于客户端模拟逻辑）。观察帧 → `input`（纯输入映射）
+//!   → `render`（薄绘制），客户端不做任何本地推演；预测只改渲染层。
+//! - **指令**：[`protocol::PlayerCommand`] 按 Task 13 协议构造——`seq` 从 1 起
+//!   严格递增、单位类指令带 `units` 选择集、`tick` 跟随最近观察（对齐提示字段，
+//!   引擎判定不读它）。
+//! - **旁观只读**：`--spectate` 席位（[`protocol::Role::Spectator`]）客户端隐藏
+//!   /禁用指令输入，永不发指令（双保险其二在引擎 `Session::check_submit`）。
+//! - `--demo`：冒烟自检脚本（合成输入走**同一条** `input::on_event` 路径，
+//!   逐步打印 trace、关键画面停留后自动退出），仅供实现者自检，不进玩法。
+
+mod input;
+mod render;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use macroquad::prelude::*;
+
+use bot_sdk::{connect, connect_memory, Connection};
+use engine::ruleset::Ruleset;
+use engine::{load_data, EndState, Engine, EngineConfig, HeadlessBot, MapData, Session, ENGINE_VERSION};
+use protocol::{
+    EndStateView, Handshake, Observation, OutcomeView, PlayerCommand, PlayerId, ReasonView, Role,
+    VerdictView, COORD_SCALE, HP_SCALE, MONEY_SCALE,
+};
+
+use input::{Camera, Ev, UiState, View};
+use render::Scene;
+
+/// 终局帧线格式 → 引擎 `EndState`（渲染层只读展示；客户端零模拟逻辑）。
+fn end_from_wire(wire: &EndStateView) -> EndState {
+    use engine::{Outcome, PlayerResult, Reason, Verdict};
+
+    let outcome = match wire.outcome {
+        OutcomeView::Winner(slot) => Outcome::Winner(slot),
+        OutcomeView::Draw => Outcome::Draw,
+    };
+    let detail = wire
+        .detail
+        .iter()
+        .map(|(slot, r)| {
+            let verdict = match r.verdict {
+                VerdictView::Win => Verdict::Win,
+                VerdictView::Lose => Verdict::Lose,
+                VerdictView::Draw => Verdict::Draw,
+            };
+            let reason = match r.reason {
+                ReasonView::Rout => Reason::Rout,
+                ReasonView::Timeout => Reason::Timeout,
+                ReasonView::Resign => Reason::Resign,
+                ReasonView::Disconnect => Reason::Disconnect,
+            };
+            (*slot, PlayerResult { verdict, reason })
+        })
+        .collect();
+    EndState { outcome, detail }
+}
+
+/// 客户端配置（命令行）。
+struct Cfg {
+    /// TCP 宿主地址（`None` = `--embedded` 内嵌宿主）。
+    connect_addr: Option<String>,
+    /// 地图 TOML（同数据根 `factions/first.toml` 装规则表）。
+    map: PathBuf,
+    /// 席位。
+    slot: PlayerId,
+    /// 旁观（只读）。
+    spectator: bool,
+    /// 内嵌宿主种子。
+    seed: u64,
+    /// 内嵌宿主 echo 对手席位数。
+    echo_bots: u8,
+    /// 冒烟自检脚本。
+    demo: bool,
+    /// 冒烟截图目录（`--shot-dir`：关键画面状态渲染到 RT 存 BMP；缺省关闭）。
+    shot_dir: Option<PathBuf>,
+}
+
+fn usage() -> &'static str {
+    "用法: client [--connect <host:port> | --embedded] [--map <map.toml>] [--slot <u8>]\n\
+     \t[--spectate] [--seed <u64>] [--echo-bots <n>] [--demo] [--shot-dir <dir>]\n\
+     \t默认 --embedded（无宿主调试）；--connect 走 TCP 连宿主。\n\
+     \t键位: 左键拖拽=框选 右键=移动/攻击 B=建造菜单 D=部署 Esc=取消 F10=投降\n\
+     \t\tCtrl+1..9=设编队 1..9=选编队 方向键=平移 滚轮=缩放 小地图点击=跳转"
+}
+
+fn parse_args() -> Result<Cfg, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut cfg = Cfg {
+        connect_addr: None,
+        map: PathBuf::from("data/maps/duel_64.toml"),
+        slot: 0,
+        spectator: false,
+        seed: 1,
+        echo_bots: 1,
+        demo: false,
+        shot_dir: None,
+    };
+    let mut slot_set = false;
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            // 布尔旗标：不吃参数值，指针前进 1。
+            "--embedded" => {
+                cfg.connect_addr = None;
+                i += 1;
+            }
+            "--spectate" => {
+                cfg.spectator = true;
+                i += 1;
+            }
+            "--demo" => {
+                cfg.demo = true;
+                i += 1;
+            }
+            // 值旗标：指针前进 2。
+            "--connect" | "--map" | "--slot" | "--seed" | "--echo-bots" | "--shot-dir" => {
+                let v = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or_else(|| format!("{flag} 缺参数值"))?;
+                match flag {
+                    "--connect" => cfg.connect_addr = Some(v),
+                    "--map" => cfg.map = PathBuf::from(v),
+                    "--slot" => {
+                        cfg.slot = v.parse::<u8>().map_err(|_| format!("--slot 需要 u8: {v}"))?;
+                        slot_set = true;
+                    }
+                    "--seed" => {
+                        cfg.seed = v.parse::<u64>().map_err(|_| format!("--seed 需要 u64: {v}"))?
+                    }
+                    "--shot-dir" => cfg.shot_dir = Some(PathBuf::from(v)),
+                    _ => {
+                        cfg.echo_bots =
+                            v.parse::<u8>().map_err(|_| format!("--echo-bots 需要 u8: {v}"))?
+                    }
+                }
+                i += 2;
+            }
+            other => return Err(format!("未知旗标或缺参数值: {other}")),
+        }
+    }
+    // 旁观缺省席位 8（避免与参赛席位 0/1 撞号）。
+    if cfg.spectator && !slot_set {
+        cfg.slot = 8;
+    }
+    Ok(cfg)
+}
+
+/// 客户端网络面：观察帧（最新帧覆盖）、终局、断线标记、指令通道。
+struct Net {
+    obs: Arc<Mutex<Option<Observation>>>,
+    end: Arc<Mutex<Option<EndState>>>,
+    closed: Arc<AtomicBool>,
+    cmd_tx: Sender<PlayerCommand>,
+}
+
+fn trace(msg: &str) {
+    println!("[client] {msg}");
+}
+
+fn main() -> ExitCode {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("client: {e}\n{}", usage());
+            return ExitCode::FAILURE;
+        }
+    };
+    let (map, rules) = match load_data(&cfg.map) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("client: 装载数据表失败: {e}\n（--map 期望 <root>/maps/<name>.toml，同数据根 factions/first.toml）");
+            return ExitCode::FAILURE;
+        }
+    };
+    trace(&format!(
+        "数据表: map {}x{} ruleset {} 条目; 角色 {}; 席位 {}",
+        map.w,
+        map.h,
+        rules.items.len(),
+        if cfg.spectator { "Spectator（只读）" } else { "Player" },
+        cfg.slot
+    ));
+
+    // 握手（TCP 模式与 echo_bot 同口径；内嵌模式仅作显示）。
+    let hs = Handshake {
+        engine_version: ENGINE_VERSION.to_string(),
+        ruleset_hash: rules.hash(),
+        map_hash: map.hash(),
+        coord_scale: COORD_SCALE as u32,
+        hp_scale: HP_SCALE as u32,
+        money_scale: MONEY_SCALE as u32,
+        tick_hz: rules.tick_hz,
+        slot: cfg.slot,
+        role: if cfg.spectator { Role::Spectator } else { Role::Player },
+    };
+
+    let net = match &cfg.connect_addr {
+        Some(addr) => match spawn_tcp(addr, &hs) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("client: 连接宿主失败: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => match spawn_embedded(&cfg, &map, &rules) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("client: 内嵌宿主启动失败: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
+    let conf = Conf {
+        window_title: format!("RA2-like RTS — thin client (seat {})", cfg.slot),
+        window_width: 1280,
+        window_height: 720,
+        high_dpi: true,
+        ..Default::default()
+    };
+    macroquad::Window::from_config(conf, run(cfg, map, rules, net, hs));
+    ExitCode::SUCCESS
+}
+
+/// TCP 连宿主（真实 socket；I/O 线程独占 [`Connection`]，指令走通道）。
+fn spawn_tcp(addr: &str, hs: &Handshake) -> Result<Net, String> {
+    let conn = connect(addr, hs).map_err(|e| e.to_string())?;
+    trace(&format!("TCP 已连接 {addr}（握手逐字段校验通过）"));
+    Ok(spawn_io(conn))
+}
+
+/// 内嵌宿主（`--embedded`）：本进程跑 `engine` 权威模拟 + 20 Hz 节拍线程；
+/// 人类席位走 [`connect_memory`]（与 TCP 同一套 [`Connection`] API），
+/// 对手席位为 echo Bot 占位（官方 Bot 在后续任务接管）。
+fn spawn_embedded(cfg: &Cfg, map: &MapData, rules: &Ruleset) -> Result<Net, String> {
+    let mut engine = Engine::new(EngineConfig::default(), cfg.seed, map.clone(), rules.clone())
+        .map_err(|e| format!("Engine::new: {e:?}"))?;
+    let my_session = if cfg.spectator {
+        Session::spectator(cfg.slot)
+    } else {
+        Session::human_player(cfg.slot)
+    };
+    let mut conn = connect_memory(&mut engine, my_session.clone()).map_err(|e| e.to_string())?;
+
+    // echo 对手席位（跳过本客户端席位号）。
+    let mut echo: Vec<(Session, bot_sdk::EchoBot)> = Vec::new();
+    for slot in (0u8..=7).filter(|s| *s != cfg.slot).take(cfg.echo_bots as usize) {
+        let s = Session::bot_player(slot);
+        engine.attach_session(s.clone());
+        echo.push((s.clone(), bot_sdk::EchoBot::new(slot)));
+    }
+
+    let obs_slot: Arc<Mutex<Option<Observation>>> = Arc::new(Mutex::new(None));
+    let end_slot: Arc<Mutex<Option<EndState>>> = Arc::new(Mutex::new(None));
+    let closed = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, cmd_rx) = mpsc::channel::<PlayerCommand>();
+    let (obs_tx, obs_rx) = (obs_slot.clone(), end_slot.clone());
+    let _ = &closed;
+    let tick_hz = rules.tick_hz.max(1) as u64;
+
+    trace(&format!(
+        "内嵌宿主: seed {} tick_hz {} 对手 echo 席位 {:?}",
+        cfg.seed,
+        rules.tick_hz,
+        echo.iter().map(|(s, _)| s.slot).collect::<Vec<_>>()
+    ));
+
+    thread::spawn(move || {
+        let tick_len = 1000 / tick_hz;
+        let start = Instant::now();
+        let mut t: u64 = 0;
+        // 开局首帧（tick 0 状态）。
+        push_frames(&engine, &my_session, &echo);
+        loop {
+            engine.inject_now(t * tick_len);
+            // UI 指令 → 连接 FIFO → 提交进引擎（会话校验同 TCP 宿主侧）。
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                let _ = conn.send(cmd);
+            }
+            let _ = conn.flush_to(&mut engine);
+            // echo 对手（观察 → 无害 Stop）。
+            for (s, bot) in echo.iter_mut() {
+                if let Some(obs) = s.obs_queue.pop() {
+                    if let Some(cmd) = bot.on_observation(&obs) {
+                        // 丢弃类不中止（与无头宿主同口径）。
+                        let _ = engine.submit(s, cmd);
+                    }
+                }
+            }
+            let ended = engine.end_state().is_some();
+            if !ended {
+                engine.step();
+                t += 1;
+                push_frames(&engine, &my_session, &echo);
+            }
+            // 本席位最新帧出队到最新（背压丢帧 = 只看最新）。
+            while let Ok(Some(obs)) = conn.recv_obs() {
+                *obs_tx.lock().expect("obs 锁") = Some(obs);
+            }
+            if let Some(end) = engine.end_state() {
+                *obs_rx.lock().expect("end 锁") = Some(end.clone());
+            }
+            if ended {
+                // 终局冻结（不重裁）：线程保活，画面停在终局横幅。
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            // 实时节拍（逻辑时钟 = tick * tick_len，引擎不读墙钟）。
+            let target = start + Duration::from_millis(t * tick_len);
+            let now = Instant::now();
+            if target > now {
+                thread::sleep(target - now);
+            }
+        }
+    });
+    Ok(Net { obs: obs_slot, end: end_slot, closed, cmd_tx })
+}
+
+/// 宿主侧推帧（每席位一队列；满则丢新帧，模拟永不阻塞）。
+fn push_frames(engine: &Engine, mine: &Session, echo: &[(Session, bot_sdk::EchoBot)]) {
+    for s in std::iter::once(mine).chain(echo.iter().map(|(s, _)| s)) {
+        let obs = engine.observation(s.slot, s.role.clone());
+        engine.push_observation(&s.obs_queue, obs);
+    }
+}
+
+/// I/O 线程包装（TCP 与内嵌共用出口结构：观察帧 + 指令通道）。
+fn spawn_io(mut conn: Connection) -> Net {
+    let obs_slot: Arc<Mutex<Option<Observation>>> = Arc::new(Mutex::new(None));
+    let end_slot: Arc<Mutex<Option<EndState>>> = Arc::new(Mutex::new(None));
+    let closed = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, cmd_rx) = mpsc::channel::<PlayerCommand>();
+    let (obs_tx, closed_t) = (obs_slot.clone(), closed.clone());
+    thread::spawn(move || loop {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if conn.send(cmd).is_err() {
+                closed_t.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+        match conn.recv_obs() {
+            Ok(Some(obs)) => *obs_tx.lock().expect("obs 锁") = Some(obs),
+            Ok(None) => {}
+            Err(_) => {
+                closed_t.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+    });
+    Net { obs: obs_slot, end: end_slot, closed, cmd_tx }
+}
+
+/// 游戏主循环（macroquad 帧循环）。
+async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
+    let mut ui = UiState::new(
+        cfg.slot,
+        cfg.spectator,
+        Camera { x: map.w as f32 / 2.0, y: map.h as f32 / 2.0, zoom: 24.0 },
+    );
+    let mut last_obs: Option<Observation> = None;
+    let mut framed_once = false;
+    let mut shot_banner_done = false;
+    let demo_start = Instant::now();
+    let mut demo_next: usize = 0;
+
+    loop {
+        // 1. 取最新观察帧（权威状态唯一来源）。
+        if let Some(o) = net.obs.lock().expect("obs 锁").take() {
+            // 终局帧：最后一条观察携带 EndState（TCP/内嵌同口径），客户端
+            // 不必只看到 CONNECTION CLOSED。
+            if let Some(wire) = &o.end_state {
+                *net.end.lock().expect("end 锁") = Some(end_from_wire(wire));
+            }
+            last_obs = Some(o);
+        }
+        let screen = (screen_width(), screen_height());
+        if let Some(obs) = &last_obs {
+            ui.sync(obs.tick, &obs.entities, &rules);
+            if !framed_once {
+                framed_once = true;
+                if !cfg.spectator {
+                    if let Some(e) = obs.entities.iter().find(|e| e.owner == cfg.slot) {
+                        let (cx, cy, w, h) = input::entity_cells(&rules, e);
+                        ui.camera.x = cx as f32 + w as f32 / 2.0;
+                        ui.camera.y = cy as f32 + h as f32 / 2.0;
+                    }
+                }
+                ui.camera.clamp_to_map(map.w, map.h, screen);
+                trace(&format!(
+                    "首帧观察: tick {} 实体 {} 经济 funds {} power {}/{}",
+                    obs.tick,
+                    obs.entities.len(),
+                    obs.economy.funds,
+                    obs.economy.power_supply,
+                    obs.economy.power_demand
+                ));
+            }
+        }
+
+        // 2. 输入 → 抽象事件（每帧无条件推 Ev::Move，含无按键悬停——放置预览逐帧
+        //    跟随指针；--demo 时输入全为合成、真实设备事件不进状态机）。
+        let mut evs = if cfg.demo { Vec::new() } else { collect_events() };
+        let mut fired: Vec<usize> = Vec::new();
+        while cfg.demo && demo_next < DEMO_TIMELINE.len() {
+            let el = demo_start.elapsed().as_millis() as u64;
+            let (at, _step) = DEMO_TIMELINE[demo_next];
+            if el < at {
+                break;
+            }
+            evs.extend(demo_fire(demo_next, &cfg, &map, &rules, &ui, last_obs.as_ref(), screen));
+            fired.push(demo_next);
+            demo_next += 1;
+        }
+        let view = View {
+            entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]),
+            map: &map,
+            rules: &rules,
+            screen,
+        };
+        for ev in evs {
+            for cmd in ui.on_event(ev, &view) {
+                trace(&format!(
+                    "→ 指令 seq {} tick {} {:?} ({})",
+                    cmd.seq,
+                    cmd.tick,
+                    cmd.kind,
+                    if cfg.spectator { "旁观不应出现！" } else { "ok" }
+                ));
+                if net.cmd_tx.send(cmd).is_err() {
+                    trace("指令通道已关闭（宿主收尾）");
+                }
+            }
+        }
+
+        // 3. 方向键平移（相机；旁观也允许）。
+        let speed = 0.45 * 24.0 / ui.camera.zoom.max(1.0);
+        let (dx, dy) = (
+            (is_key_down(KeyCode::Right) as i32 - is_key_down(KeyCode::Left) as i32) as f32,
+            (is_key_down(KeyCode::Down) as i32 - is_key_down(KeyCode::Up) as i32) as f32,
+        );
+        if dx != 0.0 || dy != 0.0 {
+            ui.camera.pan(dx * speed * 24.0 / 24.0, dy * speed);
+        }
+        ui.camera.clamp_to_map(map.w, map.h, screen);
+
+        // 4. 绘制（`--shot-dir` 时关键画面先渲到 RT 存 BMP，再照常上屏）。
+        let end_guard = net.end.lock().expect("end 锁");
+        let scene = Scene {
+            obs: last_obs.as_ref(),
+            map: &map,
+            rules: &rules,
+            ui: &ui,
+            end: end_guard.as_ref(),
+            closed: net.closed.load(Ordering::SeqCst),
+        };
+        if let Some(dir) = &cfg.shot_dir {
+            for s in &fired {
+                if let Some((_, name)) = SHOT_STEPS.iter().find(|(i, _)| i == s) {
+                    render_shot(dir, name, &scene);
+                }
+            }
+            if !shot_banner_done && scene.end.is_some() {
+                render_shot(dir, "shot_banner", &scene);
+                shot_banner_done = true;
+            }
+        }
+        render::draw(&scene);
+
+        if cfg.demo && demo_next >= DEMO_TIMELINE.len() {
+            let (last_at, _) = DEMO_TIMELINE[DEMO_TIMELINE.len() - 1];
+            // 终局横幅留 2.5s 可见窗口（截图 + 人读）。
+            if demo_start.elapsed().as_millis() as u64 > last_at + 2500 {
+                trace("demo 冒烟脚本走完，自动退出");
+                std::process::exit(0);
+            }
+        }
+        next_frame().await;
+    }
+}
+
+/// macroquad 事件 → 抽象 [`Ev`]。指针移动**每帧无条件**转发（含无按键悬停），
+/// 放置预览/框选锚点才能逐帧跟随指针。
+fn collect_events() -> Vec<Ev> {
+    let mut evs = Vec::new();
+    let (mx, my) = mouse_position();
+    evs.push(Ev::Move(mx, my));
+    for (btn, right) in [(MouseButton::Left, false), (MouseButton::Right, true)] {
+        if is_mouse_button_pressed(btn) {
+            evs.push(Ev::Down { x: mx, y: my, right });
+        }
+        if is_mouse_button_released(btn) {
+            evs.push(Ev::Up { x: mx, y: my, right });
+        }
+    }
+    let (_, wy) = mouse_wheel();
+    if wy != 0.0 {
+        evs.push(Ev::Wheel(wy));
+    }
+    if is_key_pressed(KeyCode::Escape) {
+        evs.push(Ev::Esc);
+    }
+    if is_key_pressed(KeyCode::F10) {
+        evs.push(Ev::ResignKey);
+    }
+    if is_key_pressed(KeyCode::B) {
+        evs.push(Ev::Key('b'));
+    }
+    if is_key_pressed(KeyCode::D) {
+        evs.push(Ev::Key('d'));
+    }
+    // 数字键（编队）：Ctrl+数字 = 设、数字 = 选。
+    let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
+    if let Some(ch) = get_char_pressed() {
+        if let Some(n) = ch.to_digit(10) {
+            if (1..=9).contains(&n) {
+                evs.push(if ctrl { Ev::CtrlNum(n as u8) } else { Ev::Num(n as u8) });
+            }
+        }
+    }
+    evs
+}
+
+// ---- `--demo` 冒烟自检脚本（合成输入走同一条 on_event 路径）----
+
+/// 关键画面截图点（demo 步骤号, 文件名）：`--shot-dir` 时渲染到 RT 存 BMP。
+const SHOT_STEPS: [(usize, &str); 5] = [
+    (2, "shot_drag"),
+    (5, "shot_menu"),
+    (8, "shot_redghost"),
+    (10, "shot_greenghost"),
+    (13, "shot_select_all"),
+];
+
+/// 关键画面渲染到离屏 RT → 存 BMP（`--shot-dir` 冒烟取证；同一套绘制调用）。
+fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene) {
+    let (w, h) = (screen_width() as u32, screen_height() as u32);
+    let rt = macroquad::texture::render_target(w, h);
+    let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, w as f32, h as f32));
+    cam.render_target = Some(rt.clone());
+    set_camera(&cam);
+    render::draw(scene);
+    set_default_camera();
+    let img = rt.texture.get_texture_data();
+    let path = dir.join(format!("{name}.bmp"));
+    match save_bmp(&path, &img) {
+        Ok(()) => trace(&format!("截图 {}", path.display())),
+        Err(e) => trace(&format!("截图失败 {}: {e}", path.display())),
+    }
+}
+
+/// 存 24bit BMP（行序直接用 GL 读回的自底向上行；小端、行 4 字节对齐）。
+fn save_bmp(path: &std::path::Path, img: &macroquad::texture::Image) -> std::io::Result<()> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let row_raw = w * 3;
+    let row_pad = (4 - row_raw % 4) % 4;
+    let row = row_raw + row_pad;
+    let data_size = row * h;
+    let mut out = Vec::with_capacity(54 + data_size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + data_size) as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as u32).to_le_bytes());
+    out.extend_from_slice(&(h as u32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(data_size as u32).to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for y in 0..h {
+        let px = &img.bytes[y * w * 4..(y + 1) * w * 4];
+        for x in 0..w {
+            out.push(px[x * 4 + 2]); // B
+            out.push(px[x * 4 + 1]); // G
+            out.push(px[x * 4]); // R
+        }
+        out.extend(std::iter::repeat(0u8).take(row_pad));
+    }
+    std::fs::write(path, out)
+}
+
+/// 时间线（毫秒, 步骤号）。每个画面状态留 ≥ 0.5s 可见窗口（截图用）。
+const DEMO_TIMELINE: [(u64, u32); 17] = [
+    (600, 0),
+    (1000, 1),
+    (1400, 2),
+    (2600, 3),
+    (3200, 4),
+    (3800, 5),
+    (4400, 6),
+    (5200, 7),
+    (5800, 8),
+    (6800, 9),
+    (7200, 10),
+    (8200, 11),
+    (8600, 12),
+    (8800, 13),
+    (9400, 14),
+    (9600, 15),
+    (10000, 16),
+];
+
+/// 产出第 `step` 步的合成事件（坐标按当前场景计算）。
+fn demo_fire(
+    step: usize,
+    cfg: &Cfg,
+    map: &MapData,
+    rules: &Ruleset,
+    ui: &UiState,
+    obs: Option<&Observation>,
+    screen: (f32, f32),
+) -> Vec<Ev> {
+    let me = |msg: &str| trace(&format!("demo[{step}] {msg}"));
+    // 己方首个实体（世界格中心 + 屏幕坐标）。
+    let own = obs.and_then(|o| o.entities.iter().find(|e| e.owner == cfg.slot));
+    let (sw, sh) = screen;
+    let center = (sw / 2.0, sh / 2.0);
+    let ent_screen = own
+        .map(|e| {
+            let (cx, cy, w, h) = input::entity_cells(rules, e);
+            ui.camera.world_to_screen(
+                screen,
+                cx as f32 + w as f32 / 2.0,
+                cy as f32 + h as f32 / 2.0,
+            )
+        })
+        .unwrap_or(center);
+    match step {
+        0 => {
+            me("指针移到己方单位");
+            vec![Ev::Move(ent_screen.0 - 120.0, ent_screen.1 - 120.0)]
+        }
+        1 => {
+            me("按下左键起框选");
+            vec![Ev::Down { x: ent_screen.0 - 120.0, y: ent_screen.1 - 120.0, right: false }]
+        }
+        2 => {
+            me("拖到框选矩形右下角（画面：框选矩形）");
+            vec![Ev::Move(ent_screen.0 + 140.0, ent_screen.1 + 140.0)]
+        }
+        3 => {
+            me("松开左键 → 框选成立");
+            vec![Ev::Up { x: ent_screen.0 + 140.0, y: ent_screen.1 + 140.0, right: false }]
+        }
+        4 => {
+            me("D = 部署选中 MCV");
+            vec![Ev::Key('d')]
+        }
+        5 => {
+            me("B = 打开建造菜单（画面：菜单 + HUD + 小地图）");
+            vec![Ev::Key('b')]
+        }
+        6 => {
+            me("指针悬停建造菜单建筑条目");
+            let rows = input::menu_rows(rules);
+            let row = rows
+                .iter()
+                .find(|(item, _)| {
+                    rules
+                        .items
+                        .get(item)
+                        .map(|d| d.category == engine::ruleset::ItemCategory::Building)
+                        .unwrap_or(false)
+                })
+                .map(|(_, r)| *r)
+                .unwrap_or((0.0, 0.0, 10.0, 10.0));
+            vec![Ev::Move(row.0 + 10.0, row.1 + 10.0)]
+        }
+        7 => {
+            me("点条目 → Build + 放置模式（菜单自动关）");
+            let (x, y) = ui.cursor;
+            vec![
+                Ev::Down { x, y, right: false },
+                Ev::Up { x, y, right: false },
+            ]
+        }
+        8 => {
+            me("指针移到己方单位格（被占 = 非法放置格，画面：红框）");
+            vec![Ev::Move(ent_screen.0, ent_screen.1)]
+        }
+        9 => {
+            me("左键非法格 → 拒绝、不发指令");
+            let (x, y) = ui.cursor;
+            vec![
+                Ev::Down { x, y, right: false },
+                Ev::Up { x, y, right: false },
+            ]
+        }
+        10 => {
+            me("移到合法空格（画面：绿框）");
+            let at = demo_legal_cell(map, rules, obs, cfg.slot, ui, screen);
+            let (px, py) = ui.camera.world_to_screen(screen, at.0 + 0.5, at.1 + 0.5);
+            vec![Ev::Move(px, py)]
+        }
+        11 => {
+            me("左键合法格 → Place 指令");
+            let (x, y) = ui.cursor;
+            vec![
+                Ev::Down { x, y, right: false },
+                Ev::Up { x, y, right: false },
+            ]
+        }
+        12 => {
+            me("Esc 退出放置模式 + 按下左键起大框选（全选己方）");
+            vec![
+                Ev::Esc,
+                Ev::Down { x: sw * 0.15, y: sh * 0.2, right: false },
+            ]
+        }
+        13 => {
+            me("拖到大框选右下角（画面：框选矩形）");
+            vec![Ev::Move(sw * 0.85, sh * 0.8)]
+        }
+        14 => {
+            me("松开左键 → 全选己方");
+            vec![Ev::Up { x: sw * 0.85, y: sh * 0.8, right: false }]
+        }
+        15 => {
+            me("右键空地 → Move 指令");
+            let (px, py) = ui.camera.world_to_screen(screen, map.w as f32 / 2.0, 2.5);
+            vec![Ev::Down { x: px, y: py, right: true }]
+        }
+        16 => {
+            me("F10 = 投降（画面：终局横幅）");
+            vec![Ev::ResignKey]
+        }
+        _ => {
+            me("结束");
+            Vec::new()
+        }
+    }
+}
+
+/// 找一个屏幕上可见、放置合法的空格（demo 放置用）。
+fn demo_legal_cell(
+    map: &MapData,
+    rules: &Ruleset,
+    obs: Option<&Observation>,
+    slot: PlayerId,
+    ui: &UiState,
+    screen: (f32, f32),
+) -> (f32, f32) {
+    let ents = obs.map(|o| o.entities.as_slice()).unwrap_or(&[]);
+    for dy in -10i32..10 {
+        for dx in -10i32..10 {
+            let base = ui.camera.screen_to_world(screen, screen.0 / 2.0, screen.1 / 2.0);
+            let (cx, cy) = (base.0.floor() as i32 + dx, base.1.floor() as i32 + dy);
+            let at = protocol::GridPos { x: cx, y: cy };
+            if input::placement_ok(map, rules, ents, 2, &at) {
+                let (px, py) = ui.camera.world_to_screen(screen, cx as f32 + 0.5, cy as f32 + 0.5);
+                if px > 40.0 && px < screen.0 - 240.0 && py > 40.0 && py < screen.1 - 60.0 {
+                    return (cx as f32, cy as f32);
+                }
+            }
+        }
+    }
+    let _ = slot;
+    (1.0, 1.0)
+}
