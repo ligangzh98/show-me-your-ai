@@ -100,6 +100,16 @@ fn mix(a: u32, b: u32, t: f32) -> Color {
     )
 }
 
+fn mix_color(ca: Color, cb: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color::new(
+        ca.r + (cb.r - ca.r) * t,
+        ca.g + (cb.g - ca.g) * t,
+        ca.b + (cb.b - ca.b) * t,
+        1.0,
+    )
+}
+
 /// 确定性哈希 → [0, 1)（纯渲染，不影响模拟）。
 fn hash01(x: i32, y: i32, seed: u32) -> f32 {
     let mut h = (x as u32)
@@ -146,12 +156,64 @@ fn white_texture() -> Texture2D {
     })
 }
 
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 连续地物覆盖率 `[矿, 水, 岩]`：对占用网格做世界坐标锚定的平滑卷积。
+/// 相比逐格圆斑，卷积的是**整片连通区域**，边界跟随矿田/湖岸形状。
+fn feature_coverage(gx: f32, gy: f32, map: &MapData, ore: &[u32]) -> [f32; 3] {
+    // 地物格占用场先做世界坐标锚定的平滑卷积，再融入连续地形网格。
+    // 不取逐格圆斑的 max/并集（会形成一串圆泡泡），而是平滑连通矿田/湖泊的整体 mask。
+    let (mut ore_sum, mut water_sum, mut rock_sum, mut weight_sum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let ix = gx.floor() as i32;
+    let iy = gy.floor() as i32;
+    for cy in (iy - 2)..=(iy + 2) {
+        for cx in (ix - 2)..=(ix + 2) {
+            let (dx, dy) = (gx - (cx as f32 + 0.5), gy - (cy as f32 + 0.5));
+            let d2 = dx * dx + dy * dy;
+            // 紧凑平滑核近似 Gaussian；邻格的权重相加形成连贯、不规则的岸线。
+            let q = (1.0 - d2 / 2.25).max(0.0);
+            let weight = q * q;
+            weight_sum += weight;
+            if cx < 0 || cy < 0 || cx >= map.w as i32 || cy >= map.h as i32 {
+                continue;
+            }
+            let idx = cy as usize * map.w as usize + cx as usize;
+            if ore.get(idx).copied().unwrap_or(0) > 0 {
+                ore_sum += weight;
+            } else if map.walk[idx] == 0 {
+                let border = cx.min(cy).min(map.w as i32 - 1 - cx).min(map.h as i32 - 1 - cy);
+                if border <= 3 {
+                    water_sum += weight;
+                } else {
+                    rock_sum += weight;
+                }
+            } else if map.build[idx] == 0 {
+                water_sum += weight;
+            }
+        }
+    }
+    let denom = weight_sum.max(1e-5);
+    // 世界坐标锚定的微扰，打破过于平滑/机械的生物群系边缘。
+    let edge = (value_noise(gx * 0.37, gy * 0.37, 811) - 0.5) * 0.12
+        + (value_noise(gx * 0.92, gy * 0.92, 823) - 0.5) * 0.10;
+    // 覆盖率过阈值就快速进入实体色（不是大范围透明晕染），同时阈值受世界噪声
+    // 扰动，边界不呈几何圆弧。
+    let ore_cover = smoothstep(0.20 + edge, 0.40 + edge, ore_sum / denom);
+    let water_cover = smoothstep(0.20 + edge, 0.40 + edge, water_sum / denom);
+    let rock_cover = smoothstep(0.20 + edge, 0.40 + edge, rock_sum / denom);
+
+    [ore_cover, water_cover, rock_cover]
+}
+
 /// 连续地形配色（**浮点坐标**采样；相邻顶点颜色连续，没有逐格跳变）。
-fn terrain_color(gx: f32, gy: f32) -> Color {
+fn terrain_color(gx: f32, gy: f32, map: &MapData, ore: &[u32]) -> Color {
     let n = value_noise(gx * 0.055, gy * 0.055, 7) * 0.55
         + value_noise(gx * 0.13, gy * 0.13, 19) * 0.25
         + value_noise(gx * 0.34, gy * 0.34, 23) * 0.20;
-    let c = if n < 0.36 {
+    let mut c = if n < 0.36 {
         mix(art::GRASS[1], art::GRASS[4], n / 0.36)
     } else if n < 0.46 {
         mix(art::GRASS[4], art::SAND[1], (n - 0.36) / 0.10)
@@ -162,12 +224,29 @@ fn terrain_color(gx: f32, gy: f32) -> Color {
     } else {
         mix(art::HILL[1], art::HILL[3], ((n - 0.68) / 0.32).min(1.0))
     };
-    // 明度起伏：一层低频（大色块）+ 一层高频（很轻的细节纹理，半格尺度，
-    // 由 GPU 插值 → 有颗粒感但不出现逐格硬边）。
     let tint = 0.95
         + value_noise(gx * 0.27, gy * 0.27, 43) * 0.07
         + value_noise(gx * 0.95, gy * 0.95, 61) * 0.05;
-    Color::new(c.r * tint, c.g * tint, c.b * tint, 1.0)
+    c = Color::new(c.r * tint, c.g * tint, c.b * tint, 1.0);
+
+    let [ore_cover, water_cover, rock_cover] = feature_coverage(gx, gy, map, ore);
+    if ore_cover > 0.0 {
+        mix_color(
+            c,
+            art::c(if value_noise(gx * 0.45, gy * 0.45, 903) > 0.5 {
+                art::ORE[2]
+            } else {
+                art::ORE[1]
+            }),
+            ore_cover,
+        )
+    } else if water_cover > 0.0 {
+        mix_color(c, art::c(art::WATER[1]), water_cover)
+    } else if rock_cover > 0.0 {
+        mix_color(c, art::c(art::ROCK[0]), rock_cover)
+    } else {
+        c
+    }
 }
 
 fn to_rgba(c: Color) -> [u8; 4] {
@@ -194,10 +273,61 @@ fn visible_ground_bounds(
     )
 }
 
-/// 地面：**连续地形网格**（顶点色渐变）。
+/// Marching-squares 等值线：矿田/水域/岩地的**不规则边界**，让区域清晰而不回到圆泡泡。
+fn draw_feature_contours(
+    vertices: &[Vertex],
+    covers: &[[f32; 3]],
+    nx: i32,
+    ny: i32,
+) {
+    let styles = [
+        (0usize, 0.5, Color::new(0.47, 0.32, 0.10, 0.62)), // ore: 深赭色细边
+        (1usize, 0.5, Color::new(0.10, 0.31, 0.39, 0.58)), // water: 深蓝细边
+        (2usize, 0.5, Color::new(0.20, 0.23, 0.21, 0.52)), // rock: 深灰细边
+    ];
+    for (layer, threshold, color) in styles {
+        for y in 0..ny - 1 {
+            for x in 0..nx - 1 {
+                let a = (y * nx + x) as usize;
+                let b = a + 1;
+                let c = ((y + 1) * nx + x) as usize;
+                let d = c + 1;
+                // 顺时针四边：a-b, b-d, d-c, c-a
+                let edges = [(a, b), (b, d), (d, c), (c, a)];
+                let mut hits = [(0.0f32, 0.0f32); 4];
+                let mut count = 0usize;
+                for (i0, i1) in edges {
+                    let v0 = covers[i0][layer];
+                    let v1 = covers[i1][layer];
+                    if (v0 < threshold && v1 >= threshold)
+                        || (v1 < threshold && v0 >= threshold)
+                    {
+                        let t = ((threshold - v0) / (v1 - v0)).clamp(0.0, 1.0);
+                        let p0 = vertices[i0].position;
+                        let p1 = vertices[i1].position;
+                        hits[count] = (
+                            p0.x + (p1.x - p0.x) * t,
+                            p0.y + (p1.y - p0.y) * t,
+                        );
+                        count += 1;
+                    }
+                }
+                if count == 2 {
+                    draw_line(hits[0].0, hits[0].1, hits[1].0, hits[1].1, 1.15, color);
+                } else if count == 4 {
+                    // 歧义 saddle case：固定枚举配对，保持跨帧确定。
+                    draw_line(hits[0].0, hits[0].1, hits[1].0, hits[1].1, 1.15, color);
+                    draw_line(hits[2].0, hits[2].1, hits[3].0, hits[3].1, 1.15, color);
+                }
+            }
+        }
+    }
+}
+
+/// 地面：**连续地形网格**（顶点色渐变，采样步长随缩放自适应）。
 ///
 /// 之前逐格填色即使不画网格线，相邻菱形的色差仍会形成「马赛克/锯齿」观感。
-/// 这里改成在可见区域铺一层**顶点着色三角网格**（半格步长）：颜色在顶点上按
+/// 这里改成在可见区域铺一层**顶点着色三角网格**：颜色在顶点上按
 /// 浮点坐标采样、由 GPU 插值——格子边界不再是颜色断点，地形是真正的连续渐变。
 /// 其上再叠水域/岩地/矿脉（这些本来就该是明确的格子特征）。
 fn draw_ground(scene: &Scene) {
@@ -206,27 +336,33 @@ fn draw_ground(scene: &Scene) {
     let iso = ui.camera.iso();
     let (cx0, cy0, cx1, cy1) =
         visible_ground_bounds(ui.camera.view_world_rect((sw, sh)), map);
-    let (mw, mh) = (map.w as i32, map.h as i32);
+    let mh = map.h as i32;
 
     // 地图外 = 近黑虚空（不是水）：视口贴边时不会和水域混淆成"湖"。
     draw_rectangle(0.0, 0.0, sw, sh, art::c(0x0a0d10));
 
     // ---- 连续地形网格（半格步长；顶点共享 → 无接缝） ----
     {
-        let step = 0.5f32;
+        // 近景最高 1/4 格采样；远景按屏幕可视面积降到 1/3、1/2 或 1 格，
+        // 保证单个 mesh 在 u16 顶点索引 + macroquad index buffer 容量内，且低缩放不漏地形。
+        let area = ((cx1 - cx0).max(1) * (cy1 - cy0).max(1)) as f32;
+        let subdivisions = ((40_000.0 / area).sqrt().floor() as i32).clamp(1, 4);
+        let step = 1.0 / subdivisions as f32;
         let (x0, y0) = (cx0 as f32, cy0 as f32);
         let nx = (((cx1 - cx0) as f32) / step).ceil() as i32 + 1;
         let ny = (((cy1 - cy0) as f32) / step).ceil() as i32 + 1;
-        if (nx as usize) * (ny as usize) < 65_000 {
+        if (nx as usize) * (ny as usize) <= 65_000 {
             let mut vertices: Vec<Vertex> = Vec::with_capacity((nx * ny) as usize);
+            let mut covers: Vec<[f32; 3]> = Vec::with_capacity((nx * ny) as usize);
             for j in 0..ny {
                 for i in 0..nx {
                     let (gx, gy) = (x0 + i as f32 * step, y0 + j as f32 * step);
                     let (px, py) = iso.project((sw, sh), gx, gy, 0.0);
+                    covers.push(feature_coverage(gx, gy, map, ore));
                     vertices.push(Vertex {
                         position: Vec3::new(px, py, 0.0),
                         uv: Vec2::ZERO,
-                        color: to_rgba(terrain_color(gx, gy)),
+                        color: to_rgba(terrain_color(gx, gy, map, ore)),
                         normal: Vec4::ZERO,
                     });
                 }
@@ -241,7 +377,8 @@ fn draw_ground(scene: &Scene) {
                     indices.extend_from_slice(&[a, b, d, a, d, c]);
                 }
             }
-            draw_mesh(&Mesh { vertices, indices, texture: Some(white_texture()) });
+            draw_mesh(&Mesh { vertices: vertices.clone(), indices, texture: Some(white_texture()) });
+            draw_feature_contours(&vertices, &covers, nx, ny);
         }
     }
 
@@ -255,58 +392,36 @@ fn draw_ground(scene: &Scene) {
             }
             let idx = (cy as u32 * map.w + cx as u32) as usize;
             let remain = ore.get(idx).copied().unwrap_or(0);
-            let border = cx.min(cy).min(mw - 1 - cx).min(mh - 1 - cy);
-            let n = value_noise(cx as f32 * 0.055, cy as f32 * 0.055, 7) * 0.75
-                + value_noise(cx as f32 * 0.13, cy as f32 * 0.13, 19) * 0.25;
-
-            // 地物（矿/水/岩）用**重叠圆斑**画，而不是菱形格子：
-            // 相邻格中心距 < 半径 → 圆斑连成一片、边界自然圆滑，没有格子棱角，
-            // 也不会出现整片"硬边格子"在拖动时被判读成涨缩。
-            let k = ui.camera.zoom / 64.0;
-            let blob = |color: Color, radius_cells: f32| {
-                let (cxp, cyp) = iso.project((sw, sh), cx as f32 + 0.5, cy as f32 + 0.5, 0.0);
-                draw_circle(cxp, cyp, radius_cells * 64.0 * k, color);
-                (cxp, cyp)
-            };
-
             if remain > 0 {
                 let init = map.ore.get(idx).copied().unwrap_or(remain).max(1);
                 let frac = (remain as f32 / init as f32).clamp(0.0, 1.0);
-                let k = if frac > 0.5 { 2 } else { 1 };
-                let (p0x, p0y) = blob(art::c(art::ORE[k]), 0.62);
-                let p0 = (p0x, p0y);
-                // 矿脉颗粒：**每格随机位置**的散点（不再用固定 4 点阵——规则点阵
-                // 在平移时会产生摩尔纹，看起来像矿田在「涨缩」）。
-                // 颗数按剩余比例递减（越采越秃，采空即消失）。
-                const DOTS: usize = 3;
-                for d in 0..DOTS {
-                    if ((d as f32) + 0.5) / DOTS as f32 > frac {
-                        continue;
-                    }
-                    let hx = hash01(cx, cy, 500 + d as u32);
-                    let hy = hash01(cy, cx, 600 + d as u32);
-                    let (dx, dy) = ((hx - 0.5) * 26.0, (hy - 0.5) * 15.0);
-                    draw_circle(p0.0 + dx, p0.1 + dy, 1.1, art::c(art::ORE[0]));
+                // 矿田颗粒是极小的地表纹理；区域底色/轮廓已融入连续地形网格。
+                let (gx, gy) = (cx as f32, cy as f32);
+                let p0 = iso.project((sw, sh), gx, gy, 0.0);
+                if frac > 0.0 && hash01(cx, cy, 500) < 0.45 * frac {
+                    let hx = hash01(cx, cy, 501);
+                    let hy = hash01(cy, cx, 502);
+                    draw_circle(
+                        p0.0 + (hx - 0.5) * 12.0,
+                        p0.1 + (hy - 0.5) * 7.0,
+                        0.8,
+                        art::c(art::ORE[0]),
+                    );
                 }
-            } else if map.walk[idx] == 0 {
-                if border <= 3 {
-                    blob(art::c(if n > 0.5 { art::WATER[1] } else { art::WATER[0] }), 0.78);
-                } else {
-                    blob(art::c(art::ROCK[0]), 0.78);
-                }
-            } else if map.build[idx] == 0 {
-                blob(art::c(art::WATER[1]), 0.78);
             } else {
                 let (gx, gy) = (cx as f32, cy as f32);
                 let (p0x, p0y) = iso.project((sw, sh), gx, gy, 0.0);
                 let p0 = ((p0x).round(), (p0y).round());
+                let n = value_noise(gx * 0.055, gy * 0.055, 7) * 0.75
+                    + value_noise(gx * 0.13, gy * 0.13, 19) * 0.25;
                 // 细颗粒纹理：每格 3 颗 1px 颗粒（世界锚定；由哈希决定位置/明暗），
                 // 给平滑色块加「沙砾/草皮」质感，但不会形成格子边。
                 for k in 0..3i32 {
                     let hx = hash01(cx, cy, 200 + k as u32);
                     let hy = hash01(cy, cx, 300 + k as u32);
                     let (sx, sy) = ((hx - 0.5) * 14.0, (hy - 0.5) * 8.0);
-                    let base = terrain_color(cx as f32 + hx * 0.8, cy as f32 + hy * 0.8);
+                    let base =
+                        terrain_color(cx as f32 + hx * 0.8, cy as f32 + hy * 0.8, map, ore);
                     let m = 0.90 + 0.18 * hash01(cx, cy, 400 + k as u32);
                     draw_rectangle(
                         (p0.0 + sx).round(),
