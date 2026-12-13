@@ -110,6 +110,9 @@ pub fn can_enqueue(
         return (false, "资金不足");
     }
     // 生产前置：建筑要建造厂；步兵要兵营；载具要车厂（含矿车）。
+    // **在建不算**（MCV → 建造厂施工过渡态）：引擎同口径拒绝，客户端必须提前
+    // 置灰并给出原因，否则点击「看起来可用」但引擎静默拒，手感像点击失灵。
+    let mut building_conyard = false; // 有建造厂但在施工中
     let has_producer = obs.entities.iter().any(|e| {
         if e.owner != slot {
             return false;
@@ -118,12 +121,23 @@ pub fn can_enqueue(
             Some(d) => d,
             None => return false,
         };
-        match def.category {
+        let kind_ok = match def.category {
             ItemCategory::Building => d.is_conyard,
             c => d.produces == Some(c),
+        };
+        if !kind_ok {
+            return false;
         }
+        if e.constructing.is_some() {
+            building_conyard = true;
+            return false;
+        }
+        true
     });
     if !has_producer {
+        if building_conyard {
+            return (false, "建造厂施工中");
+        }
         return (false, "缺少生产建筑");
     }
     // 建筑单槽：已有在建/待放置就不可再下单。
@@ -375,7 +389,24 @@ pub fn draw_selection_panel(
         12.0,
         c(TEXT_DIM),
     );
-    if selection.len() > 1 {
+    if let Some(cv) = e.constructing {
+        // 在建（MCV → 建造厂）：进度条 + 百分比（也解释了「刚展开时造不了」）
+        let frac = if cv.total == 0 {
+            0.0
+        } else {
+            (cv.progress as f32 / cv.total as f32).clamp(0.0, 1.0)
+        };
+        let pct = (frac * 100.0).round() as i64;
+        l10n::text(
+            font,
+            &format!("{} {}%", if lang.zh() { "施工中" } else { "BUILDING" }, pct),
+            px + 94.0,
+            py + 58.0,
+            12.0,
+            c(0xd8b23a),
+        );
+        bar(px + 94.0, py + 64.0, 186.0, 6.0, frac, c(0xd8b23a));
+    } else if selection.len() > 1 {
         l10n::text(
             font,
             &format!("+{} {}", selection.len() - 1, l10n::ui(lang, "more")),
@@ -676,4 +707,106 @@ pub fn icon_rects(rules: &Ruleset, active_tab: usize) -> Vec<(u32, (f32, f32, f3
         idx += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::ruleset::ItemDef;
+    use protocol::{ConstructionView, EconomySummary, EntityView};
+
+    fn def(
+        footprint: (u32, u32),
+        category: ItemCategory,
+        is_conyard: bool,
+        produces: Option<ItemCategory>,
+        cost: i64,
+    ) -> ItemDef {
+        ItemDef {
+            footprint,
+            hp: 1000,
+            cost,
+            power: 0,
+            can_deploy: false,
+            produces_conyard: false,
+            is_conyard,
+            category,
+            produces,
+            build_time: 100,
+            speed: 0,
+            weapon: None,
+            armor_permille: 1000,
+            is_refinery: false,
+            mine_ore: None,
+        }
+    }
+
+    const CONYARD: u32 = 1;
+    const BARRACKS: u32 = 2;
+    const POWER: u32 = 3;
+
+    fn rules() -> Ruleset {
+        let mut items = std::collections::BTreeMap::new();
+        items.insert(CONYARD, def((3, 2), ItemCategory::Building, true, None, 2000));
+        items.insert(
+            BARRACKS,
+            def((2, 2), ItemCategory::Building, false, Some(ItemCategory::Infantry), 500),
+        );
+        items.insert(POWER, def((2, 2), ItemCategory::Building, false, None, 600));
+        Ruleset { items, ..Ruleset::default() }
+    }
+
+    fn conyard(constructing: Option<ConstructionView>) -> EntityView {
+        EntityView {
+            id: 1,
+            owner: 0,
+            kind: CONYARD,
+            pos_x: 0,
+            pos_y: 0,
+            hp: 1000,
+            constructing,
+        }
+    }
+
+    fn obs(entities: Vec<EntityView>) -> Observation {
+        Observation {
+            tick: 0,
+            you: 0,
+            entities,
+            economy: EconomySummary { funds: 10_000, power_supply: 0, power_demand: 0 },
+            production: vec![],
+            pending_placement: vec![],
+            spectator_economy: None,
+            end_state: None,
+            delta: None,
+        }
+    }
+
+    /// 回归：MCV 刚部署（建造厂**在建** 100 tick ≈ 5s）时，建造图标必须置灰并
+    /// 给出「建造厂施工中」——否则点击看起来可用、引擎静默拒，手感像点击失灵。
+    #[test]
+    fn test_can_enqueue_blocks_while_conyard_under_construction() {
+        let r = rules();
+        let building = obs(vec![conyard(Some(ConstructionView { progress: 3, total: 100 }))]);
+        assert_eq!(
+            can_enqueue(Some(&building), &r, 0, BARRACKS),
+            (false, "建造厂施工中"),
+            "施工中的建造厂不能作为生产前置"
+        );
+        assert_eq!(
+            can_enqueue(Some(&building), &r, 0, POWER),
+            (false, "建造厂施工中")
+        );
+
+        let ready = obs(vec![conyard(None)]);
+        assert_eq!(can_enqueue(Some(&ready), &r, 0, BARRACKS), (true, ""));
+        assert_eq!(can_enqueue(Some(&ready), &r, 0, POWER), (true, ""));
+
+        // 无建造厂 → 仍是「缺少生产建筑」（与施工中区分开）
+        let none = obs(vec![]);
+        assert_eq!(
+            can_enqueue(Some(&none), &r, 0, BARRACKS),
+            (false, "缺少生产建筑")
+        );
+    }
 }

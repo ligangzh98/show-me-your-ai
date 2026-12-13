@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bot_sdk::connect_memory;
 use engine::{
-    take_overflow_event, CommandKind, DeployState, DropReason, EconomySummary, Engine,
+    take_overflow_event, CommandKind, ConstructionView, DeployState, DropReason, EconomySummary,
+    Engine,
     EngineConfig, Entity, EntityId, Fixed, GridPos, ItemCategory, ItemId, MapData, MapState,
     MoveIntegrator, NoOpRecord, ObsQueue, Observation, PlayerCommand, PlayerId, PlayerState,
     PowerState, QueueEntry, Role, RngState, Ruleset, Session, SubmitError, WorldState,
@@ -875,6 +876,14 @@ fn test_deploy_construction_progress_and_build_gate() {
         e.world().entities[&0].deploy,
         Some(DeployState::BuildingUnderConstruction { progress: 1, from_item: MCV })
     );
+    // 观察面（客户端据此禁产/画进度）：在建实体带 `constructing = 1/build_time`。
+    let obs = e.observation(0, Role::Player);
+    let cy = obs.entities.iter().find(|e| e.id == 0).expect("建造厂实体应可见");
+    assert_eq!(
+        cy.constructing,
+        Some(ConstructionView { progress: 1, total: build_time }),
+        "在建进度必须下发到观察面（否则客户端无法禁产，点击会被引擎静默拒）"
+    );
 
     // 在建期间 Build 语义失败拒绝（applied 留痕、不入队不扣资金）。
     let funds0 = e.world().players[&0].funds;
@@ -911,6 +920,11 @@ fn test_deploy_construction_progress_and_build_gate() {
         e.world().entities[&0].deploy,
         Some(DeployState::BuildingComplete { from_item: MCV }),
         "恰 build_time tick 后转「建造厂（完成）」"
+    );
+    let obs = e.observation(0, Role::Player);
+    assert!(
+        obs.entities.iter().all(|e| e.constructing.is_none()),
+        "完成后观察面不再带在建进度"
     );
     assert_eq!(
         e.power(),

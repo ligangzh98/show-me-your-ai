@@ -862,6 +862,7 @@ mod tests {
             pos_x: cx * COORD_SCALE,
             pos_y: cy * COORD_SCALE,
             hp: 100 * 256,
+            constructing: None,
         }
     }
 

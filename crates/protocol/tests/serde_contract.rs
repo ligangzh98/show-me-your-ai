@@ -6,7 +6,7 @@
 //! 边界口径（controller 裁定）：`2^53` 通过、`2^53 + 1` 报错。
 
 use protocol::types::{
-    CommandKind, EconomySummary, EndStateView, EntityView, Fixed, GridPos, Handshake, Observation,
+    CommandKind, ConstructionView, EconomySummary, EndStateView, EntityView, Fixed, GridPos, Handshake, Observation,
     OutcomeView, PlayerCommand, PlayerResultView, ProductionCategory, QueueItemView, ReasonView,
     Role, VerdictView,
 };
@@ -218,6 +218,7 @@ fn test_message_roundtrip_all_core_types() {
             pos_x: -1024,
             pos_y: 2048,
             hp: 100,
+            constructing: Some(ConstructionView { progress: 3, total: 100 }),
         }],
         economy: EconomySummary {
             funds: 5000,
@@ -276,6 +277,7 @@ fn test_protocol_ints_within_53_bits() {
         pos_x: 0,
         pos_y: 0,
         hp: 0,
+        constructing: None,
     };
     assert!(
         serde_json::to_string(&view(MAX_SAFE as u64)).is_ok(),

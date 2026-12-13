@@ -126,6 +126,18 @@ pub struct Handshake {
     pub role: Role,
 }
 
+/// **在建进度**（施工过渡态）：MCV 部署成建造厂期间 `progress < total`，
+/// 建成即从实体观察里消失（实体本身进入完成态）。
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Copy)]
+pub struct ConstructionView {
+    /// 已施工 tick（单调递增）。
+    #[serde(with = "crate::serde_int::strict_int")]
+    pub progress: u64,
+    /// 施工总 tick（= 条目 `build_time`）。
+    #[serde(with = "crate::serde_int::strict_int")]
+    pub total: u64,
+}
+
 /// 单实体观察（过滤管线输出的空壳字段，后续任务扩充）。
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 pub struct EntityView {
@@ -139,6 +151,11 @@ pub struct EntityView {
     pub pos_y: i64,
     #[serde(with = "crate::serde_int::strict_int")]
     pub hp: i64,
+    /// 在建进度：`Some` = **正在施工未被使用**（MCV → 建造厂过渡态）；
+    /// `None` = 完成态 / 普通单位。客户端据此禁产并显示施工进度条
+    /// （施工中的建造厂**不能**作为生产前置——引擎侧同口径拒绝）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constructing: Option<ConstructionView>,
 }
 
 /// 经济摘要（**经济类字段只填己方**，见 [`Observation`] 字段级信息分级）。

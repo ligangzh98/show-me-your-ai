@@ -193,9 +193,14 @@ impl OfficialBot {
             self.st = BuildStage::fresh();
             return;
         }
-        // 生产前置：该席位须有**已完成**建造厂（在建期间 Build 会被拒）。
-        // 弱 AI 不可见建造厂施工态，被拒不报错、按间隔重试即可。
-        let has_conyard = counts.get(CONYARD) > 0;
+        // 生产前置：该席位须有**已完成**建造厂。观察面现在带 `constructing`
+        // （MCV 刚部署的施工过渡态），必须排除——否则 Build 会被引擎静默拒、
+        // 白等一个 probe 间隔。
+        let has_conyard = counts.get(CONYARD) > 0
+            && obs
+                .entities
+                .iter()
+                .any(|e| e.owner == obs.you && e.kind == CONYARD && e.constructing.is_none());
         let funds = obs.economy.funds;
         match (self.st.sent_at, self.st.confirmed) {
             (None, _) => {

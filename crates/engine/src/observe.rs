@@ -41,7 +41,7 @@
 //!   [`Observation::production`]（仅己方）。
 
 use protocol::{
-    EconomySummary, EndStateView, EntityView, Observation, OutcomeView, PlayerId,
+    ConstructionView, EconomySummary, EndStateView, EntityView, Observation, OutcomeView, PlayerId,
     PlayerResultView, ProductionCategory, QueueItemView, ReasonView, Role, VerdictView,
 };
 
@@ -115,7 +115,10 @@ pub fn build_observation(
         Role::Player => Observation {
             tick: world.tick,
             you: viewer,
-            entities: visible(world, viewer, vision).into_iter().map(entity_view).collect(),
+            entities: visible(world, viewer, vision)
+                .into_iter()
+                .map(|e| entity_view(e, rules))
+                .collect(),
             economy: economy_of(viewer),
             production: own_production(world, viewer),
             pending_placement: own_pending_placement(world, viewer),
@@ -129,7 +132,7 @@ pub fn build_observation(
         Role::Spectator => Observation {
             tick: world.tick,
             you: viewer,
-            entities: world.entities.values().map(entity_view).collect(),
+            entities: world.entities.values().map(|e| entity_view(e, rules)).collect(),
             economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
             production: Vec::new(),
             pending_placement: Vec::new(),
@@ -239,8 +242,21 @@ impl Engine {
     }
 }
 
-/// 单实体观察（**战况字段**：id/归属/条目/位置/血量；经济类字段不在此、绝不外泄）。
-fn entity_view(e: &Entity) -> EntityView {
+/// 单实体观察（**战况字段**：id/归属/条目/位置/血量/在建进度；经济类字段不在此、
+/// 绝不外泄）。
+fn entity_view(e: &Entity, rules: &Ruleset) -> EntityView {
+    // 在建进度（MCV → 建造厂过渡态）：`progress / build_time`，让客户端能禁产/画进度。
+    let constructing = match e.deploy {
+        Some(crate::state::DeployState::BuildingUnderConstruction { progress, .. }) => {
+            let total = rules
+                .items
+                .get(&e.kind)
+                .map(|d| d.build_time)
+                .unwrap_or(u64::from(progress).max(1));
+            Some(ConstructionView { progress: u64::from(progress), total })
+        }
+        _ => None,
+    };
     EntityView {
         id: e.id,
         owner: e.owner,
@@ -248,5 +264,6 @@ fn entity_view(e: &Entity) -> EntityView {
         pos_x: e.pos_x.0,
         pos_y: e.pos_y.0,
         hp: e.hp,
+        constructing,
     }
 }
