@@ -80,13 +80,105 @@ fn alloc_entity_id(world: &mut WorldState) -> EntityId {
 }
 
 /// 出兵点（v1 占位集结点）：席位**最小 `EntityId` 实体**的锚点格；无实体 → (0, 0)。
-fn spawn_anchor(world: &WorldState, player: PlayerId) -> (i64, i64) {
+/// 生产建筑：该席位能产 `category` 的实体（`produces == Some(category)`）。
+/// 取 **`EntityId` 最小**的一栋（确定性；同类别多栋时固定选第一栋）。
+fn producer_of(world: &WorldState, rules: &Ruleset, player: PlayerId, category: ItemCategory) -> Option<EntityId> {
     world
         .entities
         .values()
-        .find(|e| e.owner == player)
-        .map(|e| (e.pos_x.0.div_euclid(COORD_SCALE), e.pos_y.0.div_euclid(COORD_SCALE)))
-        .unwrap_or((0, 0))
+        .filter(|e| e.owner == player)
+        .filter(|e| {
+            rules
+                .items
+                .get(&e.kind)
+                .map(|d| d.produces == Some(category))
+                .unwrap_or(false)
+        })
+        .map(|e| e.id)
+        .min()
+}
+
+/// 该格是否可放一个 `fw×fh` 的占地（不越界、可走、不与任何实体占地相交）。
+fn cell_free(world: &WorldState, rules: &Ruleset, x: i64, y: i64, fw: i64, fh: i64) -> bool {
+    let (w, h) = (i64::from(world.map.w), i64::from(world.map.h));
+    // 宽高为 0 = 测试夹具的无界地图（与「空 cells = 全可走」同口径）
+    if w > 0 && h > 0 && (x < 0 || y < 0 || x + fw > w || y + fh > h) {
+        return false;
+    }
+    // 可走层（空 cells = 无界全可走，测试夹具口径）
+    if !world.map.cells.is_empty() {
+        for dy in 0..fh {
+            for dx in 0..fw {
+                let idx = (y + dy) as usize * world.map.w as usize + (x + dx) as usize;
+                if world.map.cells.get(idx).copied().unwrap_or(0) == 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    // 与既有实体占地相交？
+    for e in world.entities.values() {
+        let (efw, efh) = rules
+            .items
+            .get(&e.kind)
+            .map(|d| (i64::from(d.footprint.0), i64::from(d.footprint.1)))
+            .unwrap_or((1, 1));
+        let (ex, ey) = (e.pos_x.0.div_euclid(COORD_SCALE), e.pos_y.0.div_euclid(COORD_SCALE));
+        if x < ex + efw && ex < x + fw && y < ey + efh && ey < y + fh {
+            return false;
+        }
+    }
+    true
+}
+
+/// 出兵点：生产建筑旁的**第一个空位**（确定性环扫）。
+///
+/// v1 语义（修正「所有单位叠在建造厂身上」的旧占位）：
+/// - 步兵 → 兵营旁；载具/矿车 → 战车工厂旁（`produces` 匹配的最小 `EntityId`）；
+/// - 找不到对应生产建筑 → 退回该席位最小 `EntityId` 实体旁（防御性兜底）；
+/// - 环扫半径 1..=`SPAWN_RADIUS`，`dx/dy` 字典序，先命中先用；
+/// - 全占满 → 退回生产建筑锚点格（叠放；不报错，保持旧兜底语义）。
+const SPAWN_RADIUS: i64 = 6;
+
+fn spawn_cell(
+    world: &WorldState,
+    rules: &Ruleset,
+    player: PlayerId,
+    category: ItemCategory,
+    fw: i64,
+    fh: i64,
+) -> (i64, i64) {
+    let anchor = producer_of(world, rules, player, category)
+        .or_else(|| world.entities.values().filter(|e| e.owner == player).map(|e| e.id).min())
+        .and_then(|id| world.entities.get(&id))
+        .map(|e| {
+            (
+                e.pos_x.0.div_euclid(COORD_SCALE),
+                e.pos_y.0.div_euclid(COORD_SCALE),
+                rules
+                    .items
+                    .get(&e.kind)
+                    .map(|d| (i64::from(d.footprint.0), i64::from(d.footprint.1)))
+                    .unwrap_or((1, 1)),
+            )
+        });
+    let Some((px, py, (pfw, pfh))) = anchor else { return (0, 0) };
+
+    for r in 1..=SPAWN_RADIUS {
+        for dy in -r..(pfh + r) {
+            for dx in -r..(pfw + r) {
+                let on_border = dx == -r || dy == -r || dx == pfw + r - 1 || dy == pfh + r - 1;
+                if !on_border {
+                    continue;
+                }
+                let (cx, cy) = (px + dx, py + dy);
+                if cell_free(world, rules, cx, cy, fw, fh) {
+                    return (cx, cy);
+                }
+            }
+        }
+    }
+    (px, py)
 }
 
 /// 创建实体（出兵/放置共用；`deploy`/`miner` 初值建不变量）。
@@ -246,7 +338,14 @@ fn complete_entry(world: &mut WorldState, rules: &Ruleset, player: PlayerId, ent
         // 完成未放置：不是建造手段（无 DeployState 语义、不入实体表）、不否决 rout。
         world.pending_placement.push((player, entry.item));
     } else {
-        let (gx, gy) = spawn_anchor(world, player);
+        let (gx, gy) = spawn_cell(
+            world,
+            rules,
+            player,
+            def.category,
+            i64::from(def.footprint.0),
+            i64::from(def.footprint.1),
+        );
         create_entity(world, player, entry.item, def, gx, gy);
     }
 }

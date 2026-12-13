@@ -484,12 +484,18 @@ fn test_unit_completion_spawns_entity_with_miner_invariant() {
         );
     }
 
-    // 出兵点 = 席位最小 EntityId 实体（兵营 id 1）锚点格；id 分配水位只前进
-    // （防 id 复用 ABA）。
-    assert_eq!(inf_e.pos_x, Fixed(2 * COORD_SCALE), "出兵点 = 席位最小 EntityId 实体锚点格");
-    assert_eq!(inf_e.pos_y, Fixed(3 * COORD_SCALE));
-    assert_eq!(miner_e.pos_x, Fixed(2 * COORD_SCALE));
-    assert_eq!(miner_e.pos_y, Fixed(3 * COORD_SCALE));
+    // 出兵点 = 对应生产建筑**旁的第一个空位**（确定性环扫；不再叠在建造厂身上）。
+    // 生产建筑锚点 = (2,3)（席位最小 id），步兵/矿车各自落在其相邻空位且互不重叠。
+    let cell = |e: &engine::state::Entity| {
+        (e.pos_x.0.div_euclid(COORD_SCALE), e.pos_y.0.div_euclid(COORD_SCALE))
+    };
+    let (ix, iy) = cell(inf_e);
+    assert!(
+        (ix - 2).abs() <= 6 && (iy - 3).abs() <= 6,
+        "步兵应出现在生产建筑附近（实际 {ix},{iy}）"
+    );
+    let (mx, my) = cell(miner_e);
+    assert_ne!((ix, iy), (mx, my), "两次出兵不得占同一格");
     assert_eq!(w.next_entity_id, 5, "两次出兵取 3/4，水位前进到 5");
 }
 
@@ -709,4 +715,63 @@ fn test_cancel_production_refunds_and_frees_slot() {
         apply_cancel_production(&mut w, &r, 0, ItemCategory::Building),
         Err(CmdError::QueueEmpty { player: 0 })
     );
+}
+
+
+/// 出兵点：单位应出现在**对应生产建筑旁**的空位，而不是叠在建造厂身上。
+#[test]
+fn test_units_spawn_next_to_their_producer_not_on_conyard() {
+    use engine::economy::production::{apply_enqueue, tick_production};
+
+    let r = rules();
+    // 建造厂(4,0 3×2) + 兵营(0,0 2×2) + 车厂(8,0 3×2)；资金充足。
+    let mut w = world(
+        10_000,
+        vec![
+            conyard_ent(1, 0, CONYARD, 4, 0),
+            ent(2, 0, BARRACKS, 0, 0),
+            ent(3, 0, WAR_FACTORY, 8, 0),
+        ],
+    );
+    let barracks_cell = (0i64, 0i64);
+    let conyard_cell = (4i64, 0i64);
+
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("步兵入队");
+    // 进度推满（全速 1000‰/tick，cost 200 → 200 tick），触发完成出兵。
+    for _ in 0..260 {
+        tick_production(&mut w, &r, &full_power());
+        if w.entities.len() > 3 {
+            break;
+        }
+    }
+    let inf = w
+        .entities
+        .values()
+        .find(|e| e.kind == INFANTRY)
+        .expect("步兵已出厂");
+    let (ix, iy) = (inf.pos_x.0.div_euclid(COORD_SCALE), inf.pos_y.0.div_euclid(COORD_SCALE));
+    let dx = (ix - barracks_cell.0).abs() + (iy - barracks_cell.1).abs();
+    assert!(dx <= 6, "步兵应出现在兵营附近（实际 {ix},{iy}）");
+    assert!(
+        (ix, iy) != conyard_cell && !(ix >= 4 && ix < 7 && iy >= 0 && iy < 2),
+        "步兵不得叠在建造厂上"
+    );
+
+    // 第二个步兵应换一个格子（不叠在一起）。
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("第二个步兵入队");
+    for _ in 0..260 {
+        tick_production(&mut w, &r, &full_power());
+        if w.entities.values().filter(|e| e.kind == INFANTRY).count() > 1 {
+            break;
+        }
+    }
+    let mut cells: Vec<(i64, i64)> = w
+        .entities
+        .values()
+        .filter(|e| e.kind == INFANTRY)
+        .map(|e| (e.pos_x.0.div_euclid(COORD_SCALE), e.pos_y.0.div_euclid(COORD_SCALE)))
+        .collect();
+    cells.sort();
+    cells.dedup();
+    assert_eq!(cells.len(), 2, "两个步兵占不同格（不重叠）");
 }
