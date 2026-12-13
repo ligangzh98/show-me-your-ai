@@ -179,6 +179,21 @@ fn to_rgba(c: Color) -> [u8; 4] {
     ]
 }
 
+/// 当前视野裁切后的地面格范围 `(x0, y0, x1, y1)`，右/下界为排他。
+/// 分别计算 x/y 轴范围，不能混用：等轴视野常是非正方形。
+fn visible_ground_bounds(
+    view: (f32, f32, f32, f32),
+    map: &MapData,
+) -> (i32, i32, i32, i32) {
+    let (vx0, vy0, vx1, vy1) = view;
+    (
+        (vx0.floor() as i32 - 2).max(0),
+        (vy0.floor() as i32 - 2).max(0),
+        (vx1.ceil() as i32 + 2).min(map.w as i32),
+        (vy1.ceil() as i32 + 2).min(map.h as i32),
+    )
+}
+
 /// 地面：**连续地形网格**（顶点色渐变）。
 ///
 /// 之前逐格填色即使不画网格线，相邻菱形的色差仍会形成「马赛克/锯齿」观感。
@@ -189,11 +204,8 @@ fn draw_ground(scene: &Scene) {
     let Scene { map, ui, ore, .. } = scene;
     let (sw, sh) = (screen_width(), screen_height());
     let iso = ui.camera.iso();
-    let (vx0, vy0, vx1, vy1) = ui.camera.view_world_rect((sw, sh));
-    let cx0 = (vx0.floor() as i32 - 2).max(0);
-    let cy0 = (vy0.floor() as i32 - 2).max(0);
-    let cx1 = (vx1.ceil() as i32 + 2).min(map.w as i32);
-    let cy1 = (vy1.ceil() as i32 + 2).min(map.h as i32);
+    let (cx0, cy0, cx1, cy1) =
+        visible_ground_bounds(ui.camera.view_world_rect((sw, sh)), map);
     let (mw, mh) = (map.w as i32, map.h as i32);
 
     // 地图外 = 近黑虚空（不是水）：视口贴边时不会和水域混淆成"湖"。
@@ -234,7 +246,9 @@ fn draw_ground(scene: &Scene) {
     }
 
     // ---- 格子特征：水域 / 岩地 / 矿脉（以及地表点缀） ----
-    for cy in cx0..cx1 {
+    // 注意 y 轴必须使用 `cy0..cy1`。之前误写成 `cx0..cx1`，导致视野横向移动时
+    // 地物层按 x 范围裁切 y：矿区/水域会忽隐忽现，肉眼看起来就像不断涨缩。
+    for cy in cy0..cy1 {
         for cx in cx0..cx1 {
             if cy >= mh {
                 continue;
@@ -720,6 +734,31 @@ fn draw_banner(scene: &Scene) {
         20.0,
         GRAY,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_ground_bounds;
+    use engine::MapData;
+
+    #[test]
+    fn visible_ground_bounds_keeps_x_and_y_ranges_independent() {
+        let map = MapData {
+            w: 96,
+            h: 96,
+            walk: vec![1; 96 * 96],
+            build: vec![1; 96 * 96],
+            ore: vec![0; 96 * 96],
+            ore_regen_per_tick: 0,
+            initial: Vec::new(),
+        };
+        // 故意用不同 x/y 范围；旧循环错误地用 x 范围迭代 y，
+        // 会漏掉 y=37..59 这片矿/湖地物。
+        assert_eq!(
+            visible_ground_bounds((10.2, 35.4, 28.1, 58.2), &map),
+            (8, 33, 31, 61)
+        );
+    }
 }
 
 
