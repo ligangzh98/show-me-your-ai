@@ -264,12 +264,23 @@ fn draw_ground(scene: &Scene) {
                 let frac = (remain as f32 / init as f32).clamp(0.0, 1.0);
                 let k = if frac > 0.5 { 2 } else { 1 };
                 let p0 = diamond(art::c(art::ORE[k]));
-                // 矿脉颗粒：按剩余比例留几颗（越采越秃，采空即消失）
-                let dots = [(-9.0, 0.0), (3.0, -5.0), (8.0, 4.0), (-3.0, 6.0)];
-                for (i, (dx, dy)) in dots.iter().enumerate() {
-                    if ((i as f32) + 0.5) / 4.0 <= frac {
-                        draw_circle(p0.0 + dx, p0.1 + dy, 1.2, art::c(art::ORE[0]));
+                // 矿脉颗粒：**每格随机位置**的散点（不再用固定 4 点阵——规则点阵
+                // 在平移时会产生摩尔纹，看起来像矿田在「涨缩」）。
+                // 颗数按剩余比例递减（越采越秃，采空即消失）。
+                const DOTS: usize = 3;
+                for d in 0..DOTS {
+                    if ((d as f32) + 0.5) / DOTS as f32 > frac {
+                        continue;
                     }
+                    let hx = hash01(cx, cy, 500 + d as u32);
+                    let hy = hash01(cy, cx, 600 + d as u32);
+                    let (dx, dy) = ((hx - 0.5) * 26.0, (hy - 0.5) * 15.0);
+                    draw_circle(
+                        (p0.0 + dx).round(),
+                        (p0.1 + dy).round(),
+                        1.1,
+                        art::c(art::ORE[0]),
+                    );
                 }
             } else if map.walk[idx] == 0 {
                 if border <= 3 {
