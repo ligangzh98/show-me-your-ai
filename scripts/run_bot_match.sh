@@ -34,6 +34,8 @@ PY
 fi
 SEED="${SEED:-7}"
 TICKS="${TICKS:-24000}"
+# SPEED=<倍率>：按实时节拍观战（如 SPEED=6 = 6 倍速）；不设则 --fast 不限速跑完。
+SPEED="${SPEED:-}"
 MAP="data/maps/duel_64.toml"
 LOG="$OUT_DIR/botmatch.ndjson"
 META="$OUT_DIR/botmatch.handshake.json"
@@ -111,7 +113,7 @@ cargo build --release -q -p official
 echo "[run_bot_match] host 127.0.0.1:$PORT seed=$SEED ticks=$TICKS"
 "$ROOT/target/release/tcp_host" \
   --listen "127.0.0.1:$PORT" --seats 2 --seed "$SEED" --ticks "$TICKS" \
-  --log "$LOG" --map "$MAP" --fast >"$HOST_LOG" 2>&1 &
+  --log "$LOG" --map "$MAP" $(if [ -n "${SPEED:-}" ]; then echo "--speed $SPEED"; else echo "--fast"; fi) >"$HOST_LOG" 2>&1 &
 HOST_PID=$!
 
 OFF_PID=""
