@@ -1,0 +1,403 @@
+//! 开局菜单（启动器）：选地图 / 对手 / 种子 / 初始速度 → 拉起宿主与 AI → 连上开局。
+//!
+//! # 语义契约
+//!
+//! - 菜单**不含任何模拟逻辑**：它只拼一条启动命令行（`tcp_host` + 对手 Bot），
+//!   开局后一切仍由宿主里的权威引擎决定。
+//! - 所有可配置项都会落进子进程参数（终端里能原样复现同一局），菜单不发明规则。
+//! - 退出菜单（Esc / 关闭窗口）= 不启动任何子进程。
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use macroquad::prelude::*;
+
+use crate::art;
+use crate::l10n::{self, Lang};
+
+const PANEL: u32 = 0x14181c;
+const PANEL_DARK: u32 = 0x0c0e10;
+const EDGE: u32 = 0x46505c;
+const TEXT: u32 = 0xc8d2dc;
+const DIM: u32 = 0x8a97a6;
+const ACCENT: u32 = 0xd8b23a;
+const GREEN: u32 = 0x5ac86e;
+
+/// 对手类型（与 `scripts/` 里的启动命令一一对应）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Opponent {
+    /// 官方 AI（`bots/official`，默认）。
+    OfficialAi,
+    /// 第三方 Python 示例（`bots/examples/python_miner`，跨语言演示）。
+    PythonDemo,
+}
+
+impl Opponent {
+    fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Opponent::OfficialAi, true) => "官方 AI",
+            (Opponent::OfficialAi, false) => "OFFICIAL AI",
+            (Opponent::PythonDemo, true) => "Python 示例",
+            (Opponent::PythonDemo, false) => "PYTHON DEMO",
+        }
+    }
+
+    fn cycle(self) -> Self {
+        match self {
+            Opponent::OfficialAi => Opponent::PythonDemo,
+            Opponent::PythonDemo => Opponent::OfficialAi,
+        }
+    }
+}
+
+/// 菜单产出的开局参数（全部会变成子进程命令行参数）。
+pub struct Launch {
+    pub map: PathBuf,
+    pub seed: u64,
+    pub speed_permille: u64,
+    pub opponent: Opponent,
+    pub port: u16,
+    pub log_path: PathBuf,
+}
+
+fn hit(r: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
+    x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3
+}
+
+fn panel(x: f32, y: f32, w: f32, h: f32, fill: u32) {
+    draw_rectangle(x, y, w, h, art::c(fill));
+    draw_rectangle_lines(x, y, w, h, 1.0, art::c(EDGE));
+}
+
+/// 画一个按钮并返回「本帧是否被点击」。
+#[allow(clippy::too_many_arguments)]
+fn button(
+    font: Option<&Font>,
+    r: (f32, f32, f32, f32),
+    text: &str,
+    active: bool,
+    size: f32,
+    mx: f32,
+    my: f32,
+    pressed: bool,
+) -> bool {
+    let hover = hit(r, mx, my);
+    let fill = if active {
+        0x33403a
+    } else if hover {
+        0x222a31
+    } else {
+        0x1b2126
+    };
+    draw_rectangle(r.0, r.1, r.2, r.3, art::c(fill));
+    draw_rectangle_lines(
+        r.0,
+        r.1,
+        r.2,
+        r.3,
+        if active { 2.0 } else { 1.0 },
+        art::c(if active {
+            GREEN
+        } else if hover {
+            ACCENT
+        } else {
+            EDGE
+        }),
+    );
+    let dim = l10n::measure(font, text, size);
+    l10n::text(
+        font,
+        text,
+        r.0 + (r.2 - dim.width) / 2.0,
+        r.1 + r.3 / 2.0 + size * 0.34,
+        size,
+        art::c(if active { 0x8ae09a } else { TEXT }),
+    );
+    hover && pressed
+}
+
+fn scan_maps() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("data/maps") {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("toml") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    if out.is_empty() {
+        out.push(PathBuf::from("data/maps/duel_64.toml"));
+    }
+    out
+}
+
+fn pick_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(9116)
+}
+
+fn random_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    // 与进程号混一下，避免同一纳秒内的两次点击同种子。
+    nanos ^ ((std::process::id() as u64) << 32)
+}
+
+fn speed_label(permille: u64) -> String {
+    if permille % 1000 == 0 {
+        format!("{}×", permille / 1000)
+    } else {
+        format!("{:.1}×", permille as f64 / 1000.0)
+    }
+}
+
+/// 开局日志路径：`out/matches/<unix 秒>-seed<seed>.ndjson`。
+fn log_path_for(seed: u64) -> PathBuf {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    PathBuf::from(format!("out/matches/{secs}-seed{seed}.ndjson"))
+}
+
+/// 默认开局参数（`--quick` 跳过菜单时用）：第一张地图 / 官方 AI / 随机种子 / 1×。
+pub fn default_launch() -> Launch {
+    let map = scan_maps().into_iter().next().unwrap_or_else(|| PathBuf::from("data/maps/duel_64.toml"));
+    let seed = random_seed();
+    Launch {
+        map,
+        seed,
+        speed_permille: 1000,
+        opponent: Opponent::OfficialAi,
+        port: pick_port(),
+        log_path: log_path_for(seed),
+    }
+}
+
+/// 跑菜单直到用户点「开始游戏」（返回开局参数）或退出（返回 `None`）。
+/// `error` = 上一次启动失败的提示（返回菜单继续改配置）。
+pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Option<Launch> {
+    let zh = lang.zh();
+    let maps = scan_maps();
+    let mut map_idx: usize = 0;
+    let mut opponent = Opponent::OfficialAi;
+    let mut seed = random_seed();
+    let mut speed_idx: usize = 1; // 1×
+    let port = pick_port();
+
+    let status = error;
+    loop {
+        // 菜单用系统光标（游戏内才隐藏并自绘）。
+        show_mouse(true);
+        let (mx, my) = mouse_position();
+        let pressed = is_mouse_button_pressed(MouseButton::Left);
+        let (sw, sh) = (screen_width(), screen_height());
+
+        clear_background(art::c(0x0b0d10));
+        // 背景细网格（RA2 菜单的像素底纹感）
+        let mut gx = 0.0;
+        while gx < sw {
+            draw_line(gx, 0.0, gx, sh, 1.0, art::c(0x10141a));
+            gx += 32.0;
+        }
+        let mut gy = 0.0;
+        while gy < sh {
+            draw_line(0.0, gy, sw, gy, 1.0, art::c(0x0e1218));
+            gy += 32.0;
+        }
+
+        // 标题
+        let title = if zh { "红色警戒风格 · 单机 RTS" } else { "RA2-LIKE · SINGLE PLAYER RTS" };
+        let tw = l10n::measure(font, title, 30.0);
+        l10n::text(font, title, (sw - tw.width) / 2.0, 62.0, 30.0, art::c(ACCENT));
+        let sub = if zh {
+            "确定性引擎 · 外挂 AI · 等轴渲染 —— 选好配置，一键开局"
+        } else {
+            "deterministic engine · external AI · isometric renderer"
+        };
+        let swd = l10n::measure(font, sub, 15.0);
+        l10n::text(font, sub, (sw - swd.width) / 2.0, 88.0, 15.0, art::c(DIM));
+
+        // 面板
+        let (px, py, pw, ph) = (290.0, 116.0, 700.0, 470.0);
+        panel(px, py, pw, ph, PANEL);
+        let lx = px + 28.0;
+        let cx = px + 176.0;
+        let rowh = 54.0;
+        let mut ry = py + 26.0;
+
+        // ① 地图
+        l10n::text(font, if zh { "地图" } else { "MAP" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        let map_name = maps[map_idx]
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("?")
+            .to_string();
+        if button(font, (cx, ry + 2.0, 34.0, 30.0), "◀", false, 15.0, mx, my, pressed) {
+            map_idx = (map_idx + maps.len() - 1) % maps.len();
+        }
+        let box_r = (cx + 42.0, ry + 2.0, 300.0, 30.0);
+        panel(box_r.0, box_r.1, box_r.2, box_r.3, PANEL_DARK);
+        let mw = l10n::measure(font, &map_name, 15.0);
+        l10n::text(font, &map_name, box_r.0 + (box_r.2 - mw.width) / 2.0, box_r.1 + 21.0, 15.0, art::c(TEXT));
+        if button(font, (cx + 350.0, ry + 2.0, 34.0, 30.0), "▶", false, 15.0, mx, my, pressed) {
+            map_idx = (map_idx + 1) % maps.len();
+        }
+        ry += rowh;
+
+        // ② 对手
+        l10n::text(font, if zh { "对手" } else { "OPPONENT" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        if button(font, (cx, ry + 2.0, 250.0, 30.0), opponent.label(zh), true, 15.0, mx, my, pressed) {
+            opponent = opponent.cycle();
+        }
+        let hint = if zh { "点一下切换" } else { "click to switch" };
+        l10n::text(font, hint, cx + 262.0, ry + 23.0, 12.5, art::c(DIM));
+        ry += rowh;
+
+        // ③ 种子
+        l10n::text(font, if zh { "种子" } else { "SEED" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        if button(font, (cx, ry + 2.0, 52.0, 30.0), "-100", false, 13.0, mx, my, pressed) {
+            seed = seed.saturating_sub(100);
+        }
+        if button(font, (cx + 58.0, ry + 2.0, 40.0, 30.0), "-1", false, 13.0, mx, my, pressed) {
+            seed = seed.saturating_sub(1);
+        }
+        let seed_r = (cx + 104.0, ry + 2.0, 150.0, 30.0);
+        panel(seed_r.0, seed_r.1, seed_r.2, seed_r.3, PANEL_DARK);
+        let seed_txt = format!("{seed}");
+        let sw2 = l10n::measure(font, &seed_txt, 15.0);
+        l10n::text(
+            font,
+            &seed_txt,
+            seed_r.0 + (seed_r.2 - sw2.width) / 2.0,
+            seed_r.1 + 21.0,
+            15.0,
+            art::c(TEXT),
+        );
+        if button(font, (cx + 260.0, ry + 2.0, 40.0, 30.0), "+1", false, 13.0, mx, my, pressed) {
+            seed = seed.saturating_add(1);
+        }
+        if button(font, (cx + 306.0, ry + 2.0, 52.0, 30.0), "+100", false, 13.0, mx, my, pressed) {
+            seed = seed.saturating_add(100);
+        }
+        if button(font, (cx + 364.0, ry + 2.0, 60.0, 30.0), if zh { "随机" } else { "RAND" }, false, 13.0, mx, my, pressed) {
+            seed = random_seed();
+        }
+        ry += rowh;
+
+        // ④ 初始速度
+        l10n::text(font, if zh { "初始速度" } else { "SPEED" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        for (i, permille) in crate::ui::SPEED_STEPS.iter().enumerate() {
+            let bx = cx + i as f32 * 74.0;
+            if button(
+                font,
+                (bx, ry + 2.0, 68.0, 30.0),
+                &speed_label(*permille),
+                i == speed_idx,
+                14.0,
+                mx,
+                my,
+                pressed,
+            ) {
+                speed_idx = i;
+            }
+        }
+        l10n::text(
+            font,
+            if zh { "开局后可随时按 F2 改" } else { "F2 in game" },
+            cx + 382.0,
+            ry + 23.0,
+            12.5,
+            art::c(DIM),
+        );
+        ry += rowh;
+
+        // ⑤ 端口 / 日志（自动，免冲突）
+        l10n::text(font, if zh { "端口" } else { "PORT" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        l10n::text(
+            font,
+            &format!("127.0.0.1:{port}（{}）", if zh { "自动" } else { "auto" }),
+            cx,
+            ry + 24.0,
+            15.0,
+            art::c(TEXT),
+        );
+        ry += 34.0;
+        l10n::text(font, if zh { "日志" } else { "LOG" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        l10n::text(
+            font,
+            "out/matches/<时间>-seed<种子>.ndjson",
+            cx,
+            ry + 24.0,
+            13.0,
+            art::c(DIM),
+        );
+
+        // 状态 / 错误
+        let (msg, col) = match &status {
+            Some(e) => (format!("启动失败：{e}"), art::c(0xe06a6a)),
+            None => (
+                if zh {
+                    "默认规则：兵营/车厂出单位 · 先生产后放置 · 施工中的建造厂不能下单".to_string()
+                } else {
+                    "default rules: barracks/war factory spawn units · build then place".to_string()
+                },
+                art::c(DIM),
+            ),
+        };
+        l10n::text(font, &msg, px + 28.0, py + ph - 84.0, 13.0, col);
+
+        // 开始 / 退出
+        let start_r = (px + 120.0, py + 388.0, 280.0, 54.0);
+        let quit_r = (px + 420.0, py + 388.0, 160.0, 54.0);
+        let start = button(
+            font,
+            start_r,
+            if zh { "开始游戏" } else { "START" },
+            true,
+            22.0,
+            mx,
+            my,
+            pressed,
+        ) || is_key_pressed(KeyCode::Enter);
+        if button(font, quit_r, if zh { "退出" } else { "QUIT" }, false, 18.0, mx, my, pressed)
+            || is_key_pressed(KeyCode::Escape)
+        {
+            std::process::exit(0);
+        }
+
+        let hint = if zh {
+            "Enter = 开始 · Esc = 退出 · 左键框选/点地 · 右键取消 · F2 设置"
+        } else {
+            "Enter = start · Esc = quit · drag = select · right click = cancel · F2 settings"
+        };
+        let hw = l10n::measure(font, hint, 13.0);
+        l10n::text(font, hint, (sw - hw.width) / 2.0, sh - 28.0, 13.0, art::c(DIM));
+
+        if start {
+            // 先把「启动中」画出来，再阻塞去拉子进程（≈1–2s）。
+            draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, 0.62));
+            let t = if zh { "正在启动宿主与 AI…" } else { "starting host & AI…" };
+            let tw = l10n::measure(font, t, 22.0);
+            l10n::text(font, t, (sw - tw.width) / 2.0, sh / 2.0, 22.0, art::c(TEXT));
+            next_frame().await;
+            return Some(Launch {
+                map: maps[map_idx].clone(),
+                seed,
+                speed_permille: crate::ui::SPEED_STEPS[speed_idx],
+                opponent,
+                port,
+                log_path: log_path_for(seed),
+            });
+        }
+
+        next_frame().await;
+    }
+}

@@ -34,7 +34,23 @@
 cargo build --release --workspace
 ```
 
-### 1.1 单机对战官方 AI（推荐）
+### 1.1 一条命令（推荐）
+
+```bash
+scripts/play.sh
+```
+
+打开**启动器菜单**：选地图 / 对手（官方 AI 或 Python 第三方示例）/ 种子 / 初始速度 →
+点「开始游戏」。启动器会用子进程拉起 `tcp_host` 与对手 Bot（端口自动挑选、日志落
+`out/matches/`），自己作为席位 1 连入，无需记参数。
+
+```bash
+scripts/play.sh --quick   # 跳过菜单：第一张地图 / 官方 AI / 随机种子 / 1×
+```
+
+> 首次运行（或改过代码后）`play.sh` 会自动做一次增量 `cargo build --release --workspace`。
+
+### 1.2 手动分步（启动器做的事，等价命令）
 
 ```bash
 # ① 宿主：权威引擎 + 20 Hz 实时节拍（--speed 2 = 2 倍速起步）
@@ -48,16 +64,14 @@ target/release/official --addr 127.0.0.1:9116 --slot 0 --map data/maps/duel_64.t
 target/release/client --connect 127.0.0.1:9116 --slot 1 --map data/maps/duel_64.toml
 ```
 
-### 1.2 内嵌宿主（自己试玩，对手是 echo 占位 Bot）
+### 1.3 内嵌宿主 / 无头双 Bot（调试与回归）
 
 ```bash
+# 内嵌宿主（自己试玩，对手是 echo 占位 Bot）
 target/release/client --embedded --map data/maps/duel_64.toml
-```
 
-### 1.3 一键双 Bot 无头对局
-
-```bash
-scripts/run_bot_match.sh      # host + 官方 AI + Python 第三方示例，产物在 out/botmatch
+# 一键双 Bot 无头对局（host + 官方 AI + Python 示例），产物在 out/botmatch
+scripts/run_bot_match.sh
 ```
 
 ### 1.4 键位

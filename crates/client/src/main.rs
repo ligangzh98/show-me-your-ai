@@ -19,11 +19,12 @@ mod art;
 mod audio;
 mod input;
 mod l10n;
+mod menu;
 mod render;
 mod ui;
 
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -76,6 +77,14 @@ fn end_from_wire(wire: &EndStateView) -> EndState {
 struct Cfg {
     /// TCP 宿主地址（`None` = `--embedded` 内嵌宿主）。
     connect_addr: Option<String>,
+    /// 显式 `--embedded`（内嵌宿主）。
+    embedded: bool,
+    /// 启动器菜单模式（无参数时的默认行为）。
+    menu: bool,
+    /// `--quick`：跳过菜单，用默认配置直接开局（第一张地图 / 官方 AI / 随机种子 / 1×）。
+    quick: bool,
+    /// 初始游戏速度（千分比）：启动器把它同时传给宿主 `--speed` 与 UI 显示。
+    initial_speed_permille: u64,
     /// 地图 TOML（同数据根 `factions/first.toml` 装规则表）。
     map: PathBuf,
     /// 席位。
@@ -93,9 +102,10 @@ struct Cfg {
 }
 
 fn usage() -> &'static str {
-    "用法: client [--connect <host:port> | --embedded] [--map <map.toml>] [--slot <u8>]\n\
+    "用法: client                       # 无参数 = 启动器菜单（选地图/对手/种子/速度，一键开局）\n\
+     \tclient [--connect <host:port> | --embedded] [--map <map.toml>] [--slot <u8>]\n\
      \t[--spectate] [--seed <u64>] [--echo-bots <n>] [--demo] [--shot-dir <dir>]\n\
-     \t默认 --embedded（无宿主调试）；--connect 走 TCP 连宿主。\n\
+     \t--connect 走 TCP 连宿主；--embedded 内嵌宿主（调试用）；--quick 跳过菜单直接开局。\n\
      \t键位: 左键拖拽=框选 左键点地=移动/攻击 右键=取消选中 B=建造菜单 D=部署 Esc=取消 F10=投降\n\
      \t\tCtrl+1..9=设编队 1..9=选编队 方向键=平移 滚轮=缩放 小地图点击=跳转"
 }
@@ -104,6 +114,10 @@ fn parse_args() -> Result<Cfg, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = Cfg {
         connect_addr: None,
+        embedded: false,
+        menu: false,
+        quick: false,
+        initial_speed_permille: 1000,
         map: PathBuf::from("data/maps/duel_64.toml"),
         slot: 0,
         spectator: false,
@@ -120,6 +134,7 @@ fn parse_args() -> Result<Cfg, String> {
             // 布尔旗标：不吃参数值，指针前进 1。
             "--embedded" => {
                 cfg.connect_addr = None;
+                cfg.embedded = true;
                 i += 1;
             }
             "--spectate" => {
@@ -128,6 +143,10 @@ fn parse_args() -> Result<Cfg, String> {
             }
             "--demo" => {
                 cfg.demo = true;
+                i += 1;
+            }
+            "--quick" => {
+                cfg.quick = true;
                 i += 1;
             }
             // 值旗标：指针前进 2。
@@ -161,6 +180,8 @@ fn parse_args() -> Result<Cfg, String> {
     if cfg.spectator && !slot_set {
         cfg.slot = 8;
     }
+    // 无参数（既没 --connect 也没 --embedded/--demo）= 启动器菜单。
+    cfg.menu = cfg.connect_addr.is_none() && !cfg.embedded && !cfg.demo;
     Ok(cfg)
 }
 
@@ -170,6 +191,8 @@ struct Net {
     end: Arc<Mutex<Option<EndState>>>,
     closed: Arc<AtomicBool>,
     cmd_tx: Sender<PlayerCommand>,
+    /// 启动器拉起的子进程（宿主 / 对手 Bot）：留着句柄，失败时能杀掉。
+    children: Vec<Child>,
 }
 
 fn trace(msg: &str) {
@@ -184,11 +207,58 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let conf = Conf {
+        window_title: if cfg.menu {
+            "RA2-like RTS — 启动器".to_string()
+        } else {
+            format!("RA2-like RTS — thin client (seat {})", cfg.slot)
+        },
+        window_width: 1280,
+        window_height: 720,
+        high_dpi: true,
+        ..Default::default()
+    };
+    macroquad::Window::from_config(conf, app(cfg));
+    ExitCode::SUCCESS
+}
+
+/// 窗口根任务：菜单模式（默认）先配好开局，再进游戏循环；显式模式直接开局。
+async fn app(cfg: Cfg) {
+    let cjk_font = l10n::load_cjk_font().await;
+    let lang = l10n::Lang::pick(cjk_font.is_some());
+
+    if cfg.menu {
+        // 启动器：菜单 → 拉宿主/对手 → 连接 → 进游戏。启动失败回到菜单（带错误提示）。
+        let mut err: Option<String> = None;
+        // `--quick`：先试一次默认配置（失败则回菜单让用户改）。
+        let mut pending: Option<menu::Launch> = cfg.quick.then(menu::default_launch);
+        loop {
+            let launch = match pending.take() {
+                Some(l) => l,
+                None => match menu::run(cjk_font.as_ref(), lang, err.take()).await {
+                    Some(l) => l,
+                    None => return,
+                },
+            };
+            match prepare_game(launch) {
+                Ok((cfg, map, rules, net)) => {
+                    run(cfg, map, rules, net, cjk_font, lang).await;
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("client: {e}");
+                    err = Some(e);
+                }
+            }
+        }
+    }
+
+    // 显式模式（--connect / --embedded / --demo）：行为与以前一致。
     let (map, rules) = match load_data(&cfg.map) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("client: 装载数据表失败: {e}\n（--map 期望 <root>/maps/<name>.toml，同数据根 factions/first.toml）");
-            return ExitCode::FAILURE;
+            return;
         }
     };
     trace(&format!(
@@ -218,27 +288,193 @@ fn main() -> ExitCode {
             Ok(n) => n,
             Err(e) => {
                 eprintln!("client: 连接宿主失败: {e}");
-                return ExitCode::FAILURE;
+                return;
             }
         },
         None => match spawn_embedded(&cfg, &map, &rules) {
             Ok(n) => n,
             Err(e) => {
                 eprintln!("client: 内嵌宿主启动失败: {e}");
-                return ExitCode::FAILURE;
+                return;
             }
         },
     };
 
-    let conf = Conf {
-        window_title: format!("RA2-like RTS — thin client (seat {})", cfg.slot),
-        window_width: 1280,
-        window_height: 720,
-        high_dpi: true,
-        ..Default::default()
+    run(cfg, map, rules, net, cjk_font, lang).await;
+}
+
+/// 同目录（或 `target/release`）里找可执行文件：`cargo run` 与直接跑二进制都成立。
+fn resolve_bin(name: &str) -> Option<std::path::PathBuf> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    if let Some(dir) = exe_dir {
+        let p = dir.join(name);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    for cand in [format!("target/release/{name}"), format!("target/debug/{name}")] {
+        let p = std::path::PathBuf::from(&cand);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn kill_children(children: &mut [Child]) {
+    for c in children.iter_mut() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// 启动器开局：拉 `tcp_host` + 对手 Bot（子进程），再作为**席位 1** 连上去。
+///
+/// 失败时把子进程全部杀掉并把错误文本交回菜单（用户改配置重试），绝不半开一局。
+fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), String> {
+    let (map, rules) = load_data(&launch.map)
+        .map_err(|e| format!("装载数据表失败: {e}（--map 需要 <root>/maps/<name>.toml）"))?;
+    let addr = format!("127.0.0.1:{}", launch.port);
+    let map_arg = launch
+        .map
+        .to_str()
+        .ok_or_else(|| "地图路径非 UTF-8".to_string())?
+        .to_string();
+    let log_arg = launch
+        .log_path
+        .to_str()
+        .ok_or_else(|| "日志路径非 UTF-8".to_string())?
+        .to_string();
+    if let Some(dir) = launch.log_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
+    }
+
+    let host_bin = resolve_bin("tcp_host").ok_or_else(|| {
+        "找不到 tcp_host：请先 `cargo build --release --workspace`（或用 scripts/play.sh）".to_string()
+    })?;
+    let mut children: Vec<Child> = Vec::new();
+    let host = Command::new(&host_bin)
+        .arg("--listen")
+        .arg(&addr)
+        .arg("--seats")
+        .arg("2")
+        .arg("--seed")
+        .arg(launch.seed.to_string())
+        .arg("--ticks")
+        .arg("24000")
+        .arg("--log")
+        .arg(&log_arg)
+        .arg("--map")
+        .arg(&map_arg)
+        .arg("--speed")
+        .arg(format!("{:.2}", launch.speed_permille as f64 / 1000.0))
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("启动 tcp_host 失败: {e}"))?;
+    children.push(host);
+
+    match launch.opponent {
+        menu::Opponent::OfficialAi => {
+            let bin = resolve_bin("official").ok_or_else(|| {
+                "找不到 official：请先 `cargo build --release --workspace`".to_string()
+            })?;
+            let child = Command::new(bin)
+                .arg("--addr")
+                .arg(&addr)
+                .arg("--slot")
+                .arg("0")
+                .arg("--map")
+                .arg(&map_arg)
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| format!("启动 official 失败: {e}"))?;
+            children.push(child);
+        }
+        menu::Opponent::PythonDemo => {
+            // Python 示例 Bot 需要宿主落盘的握手元数据（宿主启动即写）。
+            let meta = launch.log_path.with_extension("handshake.json");
+            let meta_arg = meta
+                .to_str()
+                .ok_or_else(|| "meta 路径非 UTF-8".to_string())?
+                .to_string();
+            for _ in 0..60 {
+                if meta.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let child = Command::new("python3")
+                .arg("bots/examples/python_miner/main.py")
+                .arg("--addr")
+                .arg(&addr)
+                .arg("--slot")
+                .arg("0")
+                .arg("--meta")
+                .arg(&meta_arg)
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| format!("启动 python3 失败: {e}"))?;
+            children.push(child);
+        }
+    }
+
+    // 作为席位 1 连接（同一条公开握手；重试直到宿主监听就绪）。
+    let hs = Handshake {
+        engine_version: ENGINE_VERSION.to_string(),
+        ruleset_hash: rules.hash(),
+        map_hash: map.hash(),
+        coord_scale: COORD_SCALE as u32,
+        hp_scale: HP_SCALE as u32,
+        money_scale: MONEY_SCALE as u32,
+        tick_hz: rules.tick_hz,
+        slot: 1,
+        role: Role::Player,
     };
-    macroquad::Window::from_config(conf, run(cfg, map, rules, net, hs));
-    ExitCode::SUCCESS
+    let mut last = String::new();
+    let mut conn = None;
+    for _ in 0..150 {
+        if let Some(st) = children.iter_mut().find_map(|c| match c.try_wait() {
+            Ok(Some(s)) => Some(s),
+            _ => None,
+        }) {
+            kill_children(&mut children);
+            return Err(format!("子进程提前退出（{st}）"));
+        }
+        match connect(&addr, &hs) {
+            Ok(c) => {
+                conn = Some(c);
+                break;
+            }
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let Some(conn) = conn else {
+        kill_children(&mut children);
+        return Err(format!("连接宿主失败: {last}"));
+    };
+    trace(&format!("开局: TCP 已连接 {addr}（席位 1，{map_arg}）"));
+
+    let mut net = spawn_io(conn);
+    net.children = children;
+    let cfg = Cfg {
+        connect_addr: Some(addr),
+        embedded: false,
+        menu: false,
+        quick: false,
+        initial_speed_permille: launch.speed_permille,
+        map: launch.map,
+        slot: 1,
+        spectator: false,
+        seed: launch.seed,
+        echo_bots: 0,
+        demo: false,
+        shot_dir: None,
+    };
+    Ok((cfg, map, rules, net))
 }
 
 /// TCP 连宿主（真实 socket；I/O 线程独占 [`Connection`]，指令走通道）。
@@ -342,7 +578,7 @@ fn spawn_embedded(cfg: &Cfg, map: &MapData, rules: &Ruleset) -> Result<Net, Stri
             }
         }
     });
-    Ok(Net { obs: obs_slot, end: end_slot, closed, cmd_tx })
+    Ok(Net { obs: obs_slot, end: end_slot, closed, cmd_tx, children: Vec::new() })
 }
 
 /// 宿主侧推帧（每席位一队列；满则丢新帧，模拟永不阻塞）。
@@ -376,11 +612,18 @@ fn spawn_io(mut conn: Connection) -> Net {
             }
         }
     });
-    Net { obs: obs_slot, end: end_slot, closed, cmd_tx }
+    Net { obs: obs_slot, end: end_slot, closed, cmd_tx, children: Vec::new() }
 }
 
 /// 游戏主循环（macroquad 帧循环）。
-async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
+async fn run(
+    cfg: Cfg,
+    map: MapData,
+    rules: Ruleset,
+    net: Net,
+    cjk_font: Option<Font>,
+    lang: l10n::Lang,
+) {
     let mut ui = UiState::new(
         cfg.slot,
         cfg.spectator,
@@ -388,8 +631,8 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
     );
     let mut facings = Facings::default();
     let sfx = audio::Audio::load().await;
-    let cjk_font = l10n::load_cjk_font().await;
-    let lang = l10n::Lang::pick(cjk_font.is_some());
+    // 启动器选过的初始速度：只影响 UI 显示（真正节拍由宿主 `--speed` 决定）。
+    ui.speed_permille = cfg.initial_speed_permille;
     trace(&format!(
         "语言: {}（CJK 字体 {}）",
         if lang.zh() { "中文" } else { "English" },

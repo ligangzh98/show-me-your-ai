@@ -24,7 +24,15 @@ macroquad **等轴 2:1** 程序化渲染 + 输入映射 + RA 风格 UI chrome。
 ## 运行
 
 ```bash
-# 内嵌宿主（默认；无 TCP 宿主调试用——本进程跑 engine 权威模拟 + 20 Hz 节拍线程，
+# 启动器（**无参数 = 默认行为**）：菜单里选地图/对手/种子/初始速度 →「开始游戏」。
+# 启动器用子进程拉起 tcp_host + 对手 Bot（端口自动、日志落 out/matches/），
+# 自己作为席位 1 连入。scripts/play.sh 等价（会先增量构建）。
+target/release/client
+
+# 跳过菜单：默认配置直接开局（第一张地图 / 官方 AI / 随机种子 / 1×）
+target/release/client --quick
+
+# 内嵌宿主（调试用——本进程跑 engine 权威模拟 + 20 Hz 节拍线程，
 # 对手为 echo Bot 占位；人类席位走 bot_sdk::connect_memory）
 cargo run -p client -- --embedded --map data/maps/duel_64.toml
 
@@ -40,8 +48,10 @@ cargo run -p client -- --connect 127.0.0.1:9000 --spectate --map data/maps/duel_
 
 | 旗标 | 说明 |
 |------|------|
-| `--connect <host:port>` | TCP 连宿主（缺省 = `--embedded` 内嵌宿主） |
-| `--embedded` | 内嵌宿主（显式写法，同缺省） |
+| （无参数） | **启动器菜单**（推荐；一键拉起宿主 + AI 并开局） |
+| `--quick` | 跳过菜单，默认配置直接开局 |
+| `--connect <host:port>` | TCP 连宿主（配合菜单以外的自动化/手动流程） |
+| `--embedded` | 内嵌宿主（调试用；不拉子进程） |
 | `--map <map.toml>` | 地图 TOML（缺省 `data/maps/duel_64.toml`；同数据根 `factions/first.toml` 装规则表） |
 | `--slot <u8>` | 席位（缺省 0；`--spectate` 缺省 8，避免与参赛席位撞号） |
 | `--spectate` | 旁观（只读）；TCP `--connect --spectate` 可用——宿主接受旁观席位，**席位号须 ≥ 参赛席位数**（独立编号，缺省 8） |
