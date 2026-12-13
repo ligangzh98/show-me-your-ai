@@ -460,26 +460,36 @@ fn draw_arrow(x: f32, y: f32, fill: Color) {
     draw_line(x, y, x, y + 17.0, 1.0, Color::new(1.0, 1.0, 1.0, 0.28));
 }
 
-/// 攻击光标：靶心（外圈 + 四向刻线 + **中心红心**）。
-fn draw_attack_cursor(x: f32, y: f32) {
+/// 圆形靶心光标（外圈 + 四向刻线 + 中心圆点 + 高光）。
+/// `ring` = 主色：**红** = 可攻击、**绿** = 可移动（同一套形状，色分语义）。
+fn draw_reticle(x: f32, y: f32, ring: Color) {
     let dark = Color::new(0.03, 0.04, 0.05, 0.95);
-    let red = Color::new(0.94, 0.22, 0.22, 0.98);
     draw_circle_lines(x, y, 12.0, 3.2, dark);
-    draw_circle_lines(x, y, 12.0, 1.7, red);
+    draw_circle_lines(x, y, 12.0, 1.7, ring);
     for (dx, dy) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
         let (ax, ay) = (x + dx * 9.0, y + dy * 9.0);
         let (bx, by) = (x + dx * 18.0, y + dy * 18.0);
         draw_line(ax, ay, bx, by, 2.8, dark);
-        draw_line(ax, ay, bx, by, 1.4, red);
+        draw_line(ax, ay, bx, by, 1.4, ring);
     }
-    // 中心红心（带深色描边 + 一点高光）
+    // 中心点（带深色描边 + 一点高光）
     draw_circle(x, y, 4.8, dark);
-    draw_circle(x, y, 3.5, red);
-    draw_circle(x - 1.1, y - 1.3, 1.15, Color::new(1.0, 0.62, 0.62, 0.95));
+    draw_circle(x, y, 3.5, ring);
+    draw_circle(
+        x - 1.1,
+        y - 1.3,
+        1.15,
+        Color::new(
+            (1.0 + ring.r) * 0.5,
+            (1.0 + ring.g) * 0.5,
+            (1.0 + ring.b) * 0.5,
+            0.95,
+        ),
+    );
 }
 
 /// RA 风格**自绘光标**（系统光标已由 `show_mouse(false)` 隐藏）：
-/// 空/选择 = 白箭头；有选择点地 = **绿色指针**（移动）；悬停敌方 = **红心靶心**
+/// 空/选择 = 白箭头；有选择点地 = **绿色靶心**（移动）；悬停敌方 = **红色靶心**
 /// （攻击）；放置模式 = 黄色箭头（放置）。
 pub fn draw_custom_cursor(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::input::UiState) {
     let (mx, my) = mouse_position();
@@ -492,7 +502,7 @@ pub fn draw_custom_cursor(obs: Option<&Observation>, rules: &Ruleset, ui: &crate
     let attack = enemy && !ui.spectator && !placing && !ui.selection.is_empty() && !ui_hover;
     let move_ready = !ui.spectator && !placing && !ui.selection.is_empty() && !ui_hover;
     if attack {
-        draw_attack_cursor(mx, my);
+        draw_reticle(mx, my, Color::new(0.94, 0.22, 0.22, 0.98));
     } else if ui_hover {
         draw_arrow(mx, my, Color::new(0.86, 0.9, 0.95, 0.95));
     } else if placing {
@@ -500,8 +510,8 @@ pub fn draw_custom_cursor(obs: Option<&Observation>, rules: &Ruleset, ui: &crate
         draw_arrow(mx, my, Color::new(0.95, 0.84, 0.24, 0.98));
         draw_rectangle_lines(mx + 14.0, my + 22.0, 10.0, 10.0, 1.6, Color::new(0.95, 0.84, 0.24, 0.9));
     } else if move_ready {
-        // 移动：绿指针（与 RA2 的绿色移动光标同语义）
-        draw_arrow(mx, my, Color::new(0.24, 0.86, 0.4, 0.98));
+        // 移动：绿色靶心（与攻击靶心同形状，绿 = 可移动 / 红 = 可攻击）
+        draw_reticle(mx, my, Color::new(0.26, 0.88, 0.42, 0.98));
     } else {
         draw_arrow(mx, my, Color::new(0.86, 0.9, 0.95, 0.95));
     }
