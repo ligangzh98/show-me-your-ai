@@ -29,7 +29,8 @@ scale 换算**全部取自握手字段**（[`main.py`](main.py) 手写编解码�
 在仓库根目录（先 `cargo build --release` 一次亦可，下面用 `cargo run` 现场编译）：
 
 ```sh
-# ① 起宿主（等待 2 个 Bot 连接；--map 用真地图，--fast 快跑不限速）
+# ① 起宿主（等待 2 个 Bot 连接；--map 用真地图，--fast 快跑不限速。
+#    启动即打印握手元数据落盘路径 + 两条可直接复制的连接命令）
 cargo run --release -p engine --bin tcp_host -- \
     --listen 127.0.0.1:9000 --seats 2 --seed 7 --ticks 24000 \
     --log /tmp/botmatch.ndjson --map data/maps/duel_64.toml --fast
@@ -38,18 +39,24 @@ cargo run --release -p engine --bin tcp_host -- \
 cargo run --release -p official -- \
     --addr 127.0.0.1:9000 --slot 0 --map data/maps/duel_64.toml
 
-# ③ 另开终端：本 Python 示例占席位 1
-python3 bots/examples/python_miner/main.py --addr 127.0.0.1:9000 --slot 1
+# ③ 另开终端：本 Python 示例占席位 1。--meta = 宿主落盘的握手元数据真源
+#    （缺省会直接报错退出；路径以宿主启动打印为准，这里对应 --log 同名 .json）
+python3 bots/examples/python_miner/main.py --addr 127.0.0.1:9000 --slot 1 \
+    --meta /tmp/botmatch.handshake.json
 ```
 
-宿主启动时会打印握手口径与这两条连接命令，直接复制即可。对局结束宿主打印
-`end_state`（胜/负/平 + `reason`），指令日志落 `--log`（可回放）。
+宿主启动时会打印握手元数据路径与这两条连接命令，直接复制即可。对局结束宿主
+打印 `end_state`（胜/负/平 + `reason`），指令日志落 `--log`（可回放）。
 真人观战/客户端接入等更多玩法见 `crates/client/README.md`。
 
-> 握手口径：宿主**先发**一行握手（权威元数据），本示例校验席位/角色后按同
-> 字段回一行（可加 `--ruleset-hash`/`--map-hash` 严格核对）。示例省略本地
-> 元数据真源（哈希需装载数据表自算）——真实第三方应自行装载同一份数据表
-> 计算哈希逐字段核对，`bot_sdk::connect`（Rust）即此口径。
+> 握手口径：**对端先发一行，宿主回一行**——本示例先发握手（`slot` = `--slot`
+> 声明、`role` 恒为 `Player`），宿主逐字段校验元数据九字段（`engine_version` /
+> `ruleset_hash` / `map_hash` / `coord_scale` / `hp_scale` / `money_scale` /
+> `tick_hz` / `slot` / `role`）与席位区间，任一不符即拒连；通过后宿主回一行
+> 己方握手，本示例再逐字段核对（`verify_handshake`）。`--meta` 是**强制**的
+> 本地元数据真源（宿主启动时落盘的 `*.handshake.json`，含真哈希与换算表）：
+> 示例不自行装载数据表；真实第三方也可自行装载同一份数据表算出同口径哈希后
+> 逐字段核对，`bot_sdk::connect`（Rust）即此口径。
 
 ## 自检（不连网）
 
