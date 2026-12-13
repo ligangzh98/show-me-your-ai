@@ -1,0 +1,289 @@
+//! UI chrome（RA 风格）：右侧竖栏（雷达 / 三页签 / 图标网格 / 电力 / 资金）、
+//! 左下选中面板、底部消息条。
+//!
+//! # 语义契约（零模拟逻辑）
+//!
+//! - 所有数值来自 [`protocol::Observation`]：`economy`（己方）/`spectator_economy`
+//!   （旁观全场）/`production`（权威队列进度）/`entities`（图标可用性、选中）。
+//! - **图标 = 同一份几何缩略渲染**（[`crate::art`]），与场上建筑同源；
+//!   没有第二套图标资产。
+//! - 页签切换只改客户端 `active_tab`（渲染状态），不发指令。
+
+use macroquad::prelude::*;
+
+use engine::ruleset::{ItemCategory, Ruleset};
+use engine::MapData;
+use protocol::{Observation, PlayerId, ProductionCategory};
+
+use crate::art;
+
+pub const SIDEBAR_W: f32 = 236.0;
+pub const RADAR: f32 = 168.0;
+const CELL: f32 = 68.0;
+const GAP: f32 = 4.0;
+
+fn c(hex: u32) -> Color {
+    art::c(hex)
+}
+
+const PANEL: u32 = 0x14181c;
+const PANEL_DARK: u32 = 0x0c0e10;
+const EDGE_LIGHT: u32 = 0x46505c;
+const EDGE_DARK: u32 = 0x101214;
+const TEXT: u32 = 0xc8d2dc;
+const TEXT_DIM: u32 = 0x8a97a6;
+const ACCENT: u32 = 0xd8b23a;
+
+/// 面板（凸起/凹陷两种）。
+pub fn panel(x: f32, y: f32, w: f32, h: f32, fill: u32, inset: bool) {
+    draw_rectangle(x, y, w, h, c(fill));
+    if inset {
+        draw_line(x, y, x + w, y, 1.0, c(EDGE_DARK));
+        draw_line(x, y, x, y + h, 1.0, c(EDGE_DARK));
+        draw_line(x, y + h, x + w, y + h, 1.0, c(EDGE_LIGHT));
+        draw_line(x + w, y, x + w, y + h, 1.0, c(EDGE_LIGHT));
+    } else {
+        draw_line(x, y, x + w, y, 1.0, c(EDGE_LIGHT));
+        draw_line(x, y, x, y + h, 1.0, c(EDGE_LIGHT));
+        draw_line(x, y + h, x + w, y + h, 1.0, c(EDGE_DARK));
+        draw_line(x + w, y, x + w, y + h, 1.0, c(EDGE_DARK));
+    }
+}
+
+fn bar(x: f32, y: f32, w: f32, h: f32, frac: f32, col: Color) {
+    draw_rectangle(x, y, w, h, c(0x161a1e));
+    draw_rectangle_lines(x, y, w, h, 1.0, c(EDGE_DARK));
+    let fw = ((w - 2.0) * frac.clamp(0.0, 1.0)).max(0.0);
+    if fw > 0.0 {
+        draw_rectangle(x + 1.0, y + 1.0, fw, h - 2.0, col);
+    }
+}
+
+/// 图标：用同一份几何在 `size` 见方内缩略渲染。
+fn draw_icon(kind: u32, rules: &Ruleset, seat: PlayerId, x: f32, y: f32, size: f32) {
+    let def = rules.items.get(&kind);
+    let mesh = if def.map(|d| d.category != ItemCategory::Building).unwrap_or(false) {
+        if def.map(|d| d.mine_ore.is_some()).unwrap_or(false) {
+            art::harvester(0)
+        } else if def.map(|d| d.category == ItemCategory::Infantry).unwrap_or(false) {
+            art::infantry(0)
+        } else {
+            art::tank(0)
+        }
+    } else {
+        art::building_for(kind, rules)
+    };
+    let cam = art::IsoCam {
+        cx: 1.5,
+        cy: 1.5,
+        zoom: size * 0.235,
+        off: (x + size / 2.0 - screen_width() / 2.0, y + size * 0.36 - screen_height() / 2.0),
+    };
+    art::draw_mesh(&cam, (screen_width(), screen_height()), &mesh, (0.0, 0.0), seat, 1.0, None, 0.0);
+}
+
+fn category_of(def: &engine::ruleset::ItemDef) -> usize {
+    match def.category {
+        ItemCategory::Building => 0,
+        ItemCategory::Infantry => 1,
+        ItemCategory::Vehicle => 2,
+    }
+}
+
+fn progress_for(
+    obs: Option<&Observation>,
+    category: usize,
+) -> Option<(u32, u64, u64)> {
+    let obs = obs?;
+    let want = match category {
+        0 => ProductionCategory::Building,
+        1 => ProductionCategory::Infantry,
+        _ => ProductionCategory::Vehicle,
+    };
+    obs.production
+        .iter()
+        .find(|q| q.category == want)
+        .map(|q| (q.item, q.progress, q.total))
+}
+
+/// 画右侧竖栏。`active_tab` 由输入层维护。
+pub fn draw_sidebar(
+    obs: Option<&Observation>,
+    rules: &Ruleset,
+    map: &MapData,
+    cam: &crate::input::Camera,
+    viewer: PlayerId,
+    spectator: bool,
+    active_tab: usize,
+) {
+    let sw = screen_width();
+    let sh = screen_height();
+    let x = sw - SIDEBAR_W;
+    panel(x, 0.0, SIDEBAR_W, sh, PANEL, false);
+
+    // 雷达
+    let rx = x + (SIDEBAR_W - RADAR) / 2.0;
+    let ry = 12.0;
+    panel(rx - 4.0, ry - 4.0, RADAR + 8.0, RADAR + 8.0, PANEL_DARK, true);
+    draw_rectangle(rx, ry, RADAR, RADAR, c(0x121a14));
+    // 地形底（按地图格采样；协议不下发地图，客户端本地画）
+    let kx = RADAR / map.w as f32;
+    let ky = RADAR / map.h as f32;
+    for gy in 0..map.h {
+        for gx in 0..map.w {
+            let idx = (gy * map.w + gx) as usize;
+            let col = if map.ore[idx] > 0 {
+                c(art::ORE[1])
+            } else if map.walk[idx] == 0 {
+                c(art::ROCK[1])
+            } else if map.build[idx] == 0 {
+                c(art::WATER[1])
+            } else {
+                c(art::GRASS[3])
+            };
+            draw_rectangle(rx + gx as f32 * kx, ry + gy as f32 * ky, kx + 0.6, ky + 0.6, col);
+        }
+    }
+    // 视口框（相机四角反投影取包围盒）
+    let (vx0, vy0, vx1, vy1) = cam.view_world_rect((screen_width(), screen_height()));
+    draw_rectangle_lines(
+        rx + vx0.clamp(0.0, map.w as f32) * kx,
+        ry + vy0.clamp(0.0, map.h as f32) * ky,
+        ((vx1 - vx0).max(0.0) * kx).min(RADAR),
+        ((vy1 - vy0).max(0.0) * ky).min(RADAR),
+        1.0,
+        Color::new(0.9, 0.93, 0.96, 0.85),
+    );
+    if let Some(obs) = obs {
+        // 实体点（协议无聚合数据：客户端自己画）
+        let max_x = obs.entities.iter().map(|e| e.pos_x).max().unwrap_or(1).max(1) as f32;
+        let max_y = obs.entities.iter().map(|e| e.pos_y).max().unwrap_or(1).max(1) as f32;
+        let range = max_x.max(max_y) / protocol::COORD_SCALE as f32 + 8.0;
+        let k = RADAR / range;
+        for e in &obs.entities {
+            let gx = e.pos_x as f32 / protocol::COORD_SCALE as f32;
+            let gy = e.pos_y as f32 / protocol::COORD_SCALE as f32;
+            let col = art::c(art::FACTION[e.owner as usize % 4][2]);
+            draw_rectangle(rx + gx * k - 2.0, ry + gy * k - 2.0, 4.0, 4.0, col);
+        }
+    }
+    draw_rectangle_lines(rx, ry, RADAR, RADAR, 1.0, c(0x5a6470));
+
+    // 页签
+    let ty = ry + RADAR + 12.0;
+    let tw = (SIDEBAR_W - 16.0) / 3.0;
+    for (i, label) in ["BUILD", "DEF", "UNIT"].iter().enumerate() {
+        let tx = x + 8.0 + i as f32 * tw;
+        let active = i == active_tab;
+        panel(tx, ty, tw - 2.0, 24.0, if active { 0x2a323c } else { PANEL }, !active);
+        draw_text(label, tx + 8.0, ty + 17.0, 15.0, c(if active { TEXT } else { TEXT_DIM }));
+        if active {
+            draw_line(tx + 2.0, ty + 23.0, tx + tw - 4.0, ty + 23.0, 2.0, c(ACCENT));
+        }
+    }
+
+    // 图标网格（3 列）
+    let gx0 = x + 10.0;
+    let gy0 = ty + 32.0;
+    let mut idx = 0usize;
+    let mut produced: Vec<(u32, u64, u64)> = Vec::new();
+    for cat in 0..3 {
+        if let Some(p) = progress_for(obs, cat) {
+            produced.push(p);
+        }
+    }
+    for (kind, def) in rules.items.iter() {
+        if category_of(def) != active_tab {
+            continue;
+        }
+        let col = (idx % 3) as f32;
+        let row = (idx / 3) as f32;
+        if row >= 4.0 {
+            break;
+        }
+        let cx = gx0 + col * (CELL + GAP);
+        let cy = gy0 + row * (CELL + GAP);
+        panel(cx, cy, CELL, CELL, 0x1c2126, true);
+        draw_icon(*kind, rules, viewer, cx, cy, CELL);
+        draw_rectangle(cx + 1.0, cy + CELL - 17.0, CELL - 2.0, 16.0, c(0x14181c));
+        draw_text(&format!("{}", def.cost), cx + 4.0, cy + CELL - 4.0, 12.0, c(ACCENT));
+        if let Some((_item, prog, total)) = produced.iter().find(|(i, _, _)| *i == *kind) {
+            let frac = if *total == 0 { 0.0 } else { *prog as f32 / *total as f32 };
+            bar(cx + 4.0, cy + CELL - 22.0, CELL - 28.0, 4.0, frac, c(0x5ac86e));
+        }
+        idx += 1;
+    }
+
+    // 电力 + 资金
+    let py = gy0 + 4.0 * (CELL + GAP) + 4.0;
+    let eco = obs.map(|o| {
+        if spectator {
+            o.spectator_economy
+                .as_ref()
+                .and_then(|rows| rows.first().map(|(_, e)| (e.funds, e.power_supply, e.power_demand)))
+                .unwrap_or((0, 0, 0))
+        } else {
+            (o.economy.funds, o.economy.power_supply, o.economy.power_demand)
+        }
+    });
+    let (funds, supply, demand) = eco.unwrap_or((0, 0, 0));
+    draw_text("POWER", x + 12.0, py + 12.0, 13.0, c(TEXT_DIM));
+    let frac = if demand <= 0 { 1.0 } else { (supply as f32 / demand as f32).clamp(0.0, 1.0) };
+    let pcol = if supply >= demand { c(0x78c878) } else { c(0xd86a6a) };
+    bar(x + 12.0, py + 18.0, SIDEBAR_W - 24.0, 10.0, frac, pcol);
+    draw_text(
+        &format!("{supply} / {demand}"),
+        x + 12.0,
+        py + 42.0,
+        12.0,
+        c(TEXT_DIM),
+    );
+    draw_text("CREDITS", x + 12.0, py + 62.0, 13.0, c(TEXT_DIM));
+    draw_text(&format!("{funds}"), x + 12.0, py + 84.0, 22.0, c(ACCENT));
+}
+
+/// 左下选中面板（单选时显示头像 + 名称 + 血条）。
+pub fn draw_selection_panel(obs: Option<&Observation>, rules: &Ruleset, selection: &[u64]) {
+    if selection.is_empty() {
+        return;
+    }
+    let sh = screen_height();
+    let (px, py) = (12.0, sh - 158.0);
+    panel(px, py, 292.0, 96.0, PANEL, false);
+    let Some(obs) = obs else { return };
+    let Some(e) = obs.entities.iter().find(|e| e.id == selection[0]) else {
+        return;
+    };
+    let Some(def) = rules.items.get(&e.kind) else { return };
+    panel(px + 8.0, py + 8.0, 76.0, 76.0, PANEL_DARK, true);
+    draw_icon(e.kind, rules, e.owner, px + 10.0, py + 10.0, 72.0);
+    let is_unit = def.category != ItemCategory::Building;
+    draw_text(
+        if is_unit { "UNIT" } else { "STRUCTURE" },
+        px + 94.0,
+        py + 22.0,
+        15.0,
+        c(TEXT),
+    );
+    let frac = (e.hp as f32 / def.hp.max(1) as f32).clamp(0.0, 1.0);
+    bar(px + 94.0, py + 32.0, 186.0, 10.0, frac, c(0x5ac86e));
+    draw_text(
+        &format!("HP {} / {}", e.hp, def.hp.max(1)),
+        px + 94.0,
+        py + 56.0,
+        12.0,
+        c(TEXT_DIM),
+    );
+    if selection.len() > 1 {
+        draw_text(&format!("+{} MORE", selection.len() - 1), px + 94.0, py + 74.0, 12.0, c(TEXT_DIM));
+    }
+}
+
+/// 底部消息条（EVA 文本；旁观/玩家通用）。
+pub fn draw_message_bar(text: &str) {
+    let sw = screen_width();
+    let sh = screen_height();
+    let w = sw - SIDEBAR_W - 24.0;
+    panel(12.0, sh - 42.0, w, 30.0, 0x0e1114, true);
+    draw_text(if text.is_empty() { "READY" } else { text }, 20.0, sh - 21.0, 15.0, c(0xa8d8b0));
+}

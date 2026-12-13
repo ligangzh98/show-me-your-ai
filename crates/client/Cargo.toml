@@ -10,4 +10,4 @@ edition = "2021"
 bot_sdk = { path = "../bot_sdk" }
 engine = { path = "../engine" }
 protocol = { path = "../protocol" }
-macroquad = "0.4"
+macroquad = { version = "0.4", features = ["audio"] }

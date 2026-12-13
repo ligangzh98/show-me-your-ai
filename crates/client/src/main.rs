@@ -15,8 +15,11 @@
 //! - `--demo`：冒烟自检脚本（合成输入走**同一条** `input::on_event` 路径，
 //!   逐步打印 trace、关键画面停留后自动退出），仅供实现者自检，不进玩法。
 
+mod art;
+mod audio;
 mod input;
 mod render;
+mod ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -36,7 +39,7 @@ use protocol::{
     VerdictView, COORD_SCALE, HP_SCALE, MONEY_SCALE,
 };
 
-use input::{Camera, Ev, UiState, View};
+use input::{Camera, Ev, Facings, UiState, View};
 use render::Scene;
 
 /// 终局帧线格式 → 引擎 `EndState`（渲染层只读展示；客户端零模拟逻辑）。
@@ -370,8 +373,17 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
     let mut ui = UiState::new(
         cfg.slot,
         cfg.spectator,
-        Camera { x: map.w as f32 / 2.0, y: map.h as f32 / 2.0, zoom: 24.0 },
+        Camera { x: map.w as f32 / 2.0, y: map.h as f32 / 2.0, zoom: 48.0 },
     );
+    let mut facings = Facings::default();
+    let sfx = audio::Audio::load().await;
+    let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut prev: std::collections::BTreeMap<u64, (u8, i64, bool)> = std::collections::BTreeMap::new();
+    let mut last_damage_sfx = Instant::now() - std::time::Duration::from_secs(10);
+    let mut low_power_announced = false;
+    let mut last_incoming_sfx = Instant::now() - std::time::Duration::from_secs(10);
+    let mut last_nofunds_sfx = Instant::now() - std::time::Duration::from_secs(20);
+    let mut announced_end = false;
     let mut last_obs: Option<Observation> = None;
     let mut framed_once = false;
     let mut shot_banner_done = false;
@@ -401,6 +413,20 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
                     }
                 }
                 ui.camera.clamp_to_map(map.w, map.h, screen);
+
+        // 页签点击（渲染状态；在借用 scene 之前处理）
+        if is_mouse_button_pressed(MouseButton::Left) {
+            let (mx, my) = mouse_position();
+            let x0 = screen_width() - ui::SIDEBAR_W;
+            let ty = 12.0 + ui::RADAR + 12.0;
+            if mx >= x0 && my >= ty && my <= ty + 24.0 {
+                let tw = (ui::SIDEBAR_W - 16.0) / 3.0;
+                let idx = ((mx - (x0 + 8.0)) / tw).floor();
+                if (0.0..3.0).contains(&idx) {
+                    ui.active_tab = idx as usize;
+                }
+            }
+        }
                 trace(&format!(
                     "首帧观察: tick {} 实体 {} 经济 funds {} power {}/{}",
                     obs.tick,
@@ -441,9 +467,112 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
                     cmd.kind,
                     if cfg.spectator { "旁观不应出现！" } else { "ok" }
                 ));
+                if let Some(a) = sfx.as_ref() {
+                    a.play(&a.click);
+                }
                 if net.cmd_tx.send(cmd).is_err() {
                     trace("指令通道已关闭（宿主收尾）");
                 }
+            }
+        }
+
+        // 2.4 EVA 播报：新建筑/新单位出现即播；终局播胜负
+        if let (Some(a), Some(obs)) = (sfx.as_ref(), last_obs.as_ref()) {
+            for e in &obs.entities {
+                if !seen.insert(e.id) {
+                    continue;
+                }
+                if e.owner != ui.slot {
+                    if matches!(
+                        rules.items.get(&e.kind).map(|d| d.category),
+                        Some(engine::ruleset::ItemCategory::Infantry)
+                            | Some(engine::ruleset::ItemCategory::Vehicle)
+                    ) && last_incoming_sfx.elapsed().as_secs_f32() > 5.0
+                    {
+                        last_incoming_sfx = Instant::now();
+                        a.play(&a.enemy_incoming);
+                    }
+                    continue;
+                }
+                let Some(def) = rules.items.get(&e.kind) else { continue };
+                if def.is_conyard {
+                    a.play(&a.conyard_ready);
+                } else if def.category == engine::ruleset::ItemCategory::Building {
+                    a.play(&a.building_complete);
+                } else {
+                    a.play(&a.unit_ready);
+                }
+            }
+            if !announced_end {
+                if let Some(end) = net.end.lock().expect("end").as_ref() {
+                    use engine::{Outcome, Verdict};
+                    match end.detail.get(&ui.slot).map(|r| r.verdict) {
+                        Some(Verdict::Win) => a.play(&a.victory),
+                        Some(Verdict::Lose) => a.play(&a.defeat),
+                        _ => {
+                            if matches!(end.outcome, Outcome::Winner(_)) && ui.spectator {
+                                a.play(&a.victory);
+                            }
+                        }
+                    }
+                    announced_end = true;
+                }
+            }
+        }
+
+        // 2.45 战斗/经济音效：受击、死亡、断电
+        if let (Some(a), Some(obs)) = (sfx.as_ref(), last_obs.as_ref()) {
+            let mut cur: std::collections::BTreeMap<u64, (u8, i64, bool)> = Default::default();
+            for e in &obs.entities {
+                let is_cy = rules
+                    .items
+                    .get(&e.kind)
+                    .map(|d| d.is_conyard)
+                    .unwrap_or(false);
+                cur.insert(e.id, (e.owner, e.hp, is_cy));
+            }
+            for (id, (owner, hp, _is_cy)) in cur.iter() {
+                if let Some((p_owner, p_hp, _)) = prev.get(id) {
+                    if *owner == ui.slot && hp < p_hp
+                        && last_damage_sfx.elapsed().as_secs_f32() > 1.2
+                    {
+                        a.play(&a.base_attacked);
+                        last_damage_sfx = Instant::now();
+                    }
+                    let _ = p_owner;
+                }
+            }
+            // 消失的实体 → 爆炸；敌方建造厂消失 → 专门播报
+            for (id, (owner, _, is_cy)) in prev.iter() {
+                if !cur.contains_key(id) {
+                    a.play(&a.boom);
+                    if *owner != ui.slot && *is_cy {
+                        a.play(&a.enemy_conyard_down);
+                    }
+                }
+            }
+            // 资金见底提示（限流 8s）
+            if !ui.spectator && obs.economy.funds < 600 && last_nofunds_sfx.elapsed().as_secs_f32() > 8.0 {
+                last_nofunds_sfx = Instant::now();
+                a.play(&a.no_funds);
+            }
+            // 断电（供需翻转）只播一次
+            let (sup, dem) = (obs.economy.power_supply, obs.economy.power_demand);
+            if !ui.spectator {
+                if dem > sup && !low_power_announced {
+                    a.play(&a.low_power);
+                    low_power_announced = true;
+                } else if dem <= sup {
+                    low_power_announced = false;
+                }
+            }
+            prev = cur;
+        }
+
+        // 2.5 朝向跟踪（渲染用：从相邻帧位移推导 8 方向）
+        if let Some(obs) = last_obs.as_ref() {
+            for e in &obs.entities {
+                facings.observe(e.id, e.pos_x, e.pos_y);
             }
         }
 
@@ -454,7 +583,7 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
             (is_key_down(KeyCode::Down) as i32 - is_key_down(KeyCode::Up) as i32) as f32,
         );
         if dx != 0.0 || dy != 0.0 {
-            ui.camera.pan(dx * speed * 24.0 / 24.0, dy * speed);
+            ui.camera.pan_screen(-dx * speed * 24.0, -dy * speed * 24.0);
         }
         ui.camera.clamp_to_map(map.w, map.h, screen);
 
@@ -465,6 +594,7 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
             map: &map,
             rules: &rules,
             ui: &ui,
+            facings: &facings,
             end: end_guard.as_ref(),
             closed: net.closed.load(Ordering::SeqCst),
         };
@@ -480,6 +610,17 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
             }
         }
         render::draw(&scene);
+        ui::draw_sidebar(
+            scene.obs,
+            scene.rules,
+            scene.map,
+            &scene.ui.camera,
+            ui.slot,
+            ui.spectator,
+            ui.active_tab,
+        );
+        ui::draw_selection_panel(scene.obs, scene.rules, &ui.selection);
+        ui::draw_message_bar(&ui.status);
 
         if cfg.demo && demo_next >= DEMO_TIMELINE.len() {
             let (last_at, _) = DEMO_TIMELINE[DEMO_TIMELINE.len() - 1];
@@ -554,6 +695,17 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene) {
     cam.render_target = Some(rt.clone());
     set_camera(&cam);
     render::draw(scene);
+    ui::draw_sidebar(
+        scene.obs,
+        scene.rules,
+        scene.map,
+        &scene.ui.camera,
+        scene.ui.slot,
+        scene.ui.spectator,
+        scene.ui.active_tab,
+    );
+    ui::draw_selection_panel(scene.obs, scene.rules, &scene.ui.selection);
+    ui::draw_message_bar(&scene.ui.status);
     set_default_camera();
     let img = rt.texture.get_texture_data();
     let path = dir.join(format!("{name}.bmp"));

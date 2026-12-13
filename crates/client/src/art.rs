@@ -1,0 +1,669 @@
+//! 程序化等轴美术（Rust 版）：几何 → 面 → 屏幕。
+//!
+//! 与 `tools/art/*.py` 同源同参数（调色板 / 2:1 等轴 / 三阶光照 / 1px 描边），
+//! 差别只是这里直接吐 [`Face`] 交给 macroquad 画。**没有二进制美术资产**：
+//! 几何在编译期内建、阵营色运行时换，仓库里不存 PNG。
+//!
+//! # 语义契约
+//!
+//! - **纯渲染**：不读 [`engine::WorldState`]、不改协议状态；输入只有
+//!   `Observation` 的实体（位置/血量/kind）+ 本地规则表（footprint/高度）。
+//! - **深度排序**：实体按 `gx + gy + 占地` 升序（远 → 近），实体内部面按
+//!   `x + y` 均值排序（画家算法）——等轴视角「近压远」全靠这一步。
+//! - **确定性尺寸**：所有几何参数是常量（格子单位），同一 kind 每帧结果一致，
+//!   不会有随机抖动。
+
+use macroquad::prelude::*;
+
+use protocol::{PlayerId, COORD_SCALE};
+
+// ---- 常量 ---------------------------------------------------------------
+
+/// 半格宽（像素基准）：1 格 = 64×32。
+pub const HW: f32 = 32.0;
+/// 半格高。
+pub const HH: f32 = 16.0;
+/// 1 格高度 = 多少像素（单位/建筑共用，略夸张便于辨识）。
+pub const Z_SCALE: f32 = 64.0;
+/// 描边色。
+pub const OUTLINE: Color = Color::new(0.078, 0.09, 0.102, 1.0);
+/// 固定光向（左上偏上），与 Python 侧一致。
+const LIGHT: [f32; 3] = [-0.50, -0.50, 0.71];
+
+// ---- 调色板（与 tools/art/palette.py 对应）-------------------------------
+
+pub fn c(hex: u32) -> Color {
+    let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
+    let b = (hex & 0xFF) as f32 / 255.0;
+    Color::new(r, g, b, 1.0)
+}
+
+pub const GRASS: [u32; 6] = [0x1a1c1a, 0x23271f, 0x2f3527, 0x3d4530, 0x4c5637, 0x5c6840];
+pub const DIRT: [u32; 4] = [0x4a3b2a, 0x5c4a33, 0x6f5a3e, 0x836c4a];
+pub const ROCK: [u32; 2] = [0x2b2f33, 0x3a4046];
+pub const ORE: [u32; 3] = [0x8a6a1e, 0xb08a25, 0xd4ae3a];
+pub const WATER: [u32; 3] = [0x1d3a4a, 0x2a5a70, 0x3d7d96];
+pub const WALL: [u32; 4] = [0x3b3a2e, 0x51503f, 0x686752, 0x82816a];
+pub const ROOF: [u32; 4] = [0x2c2d26, 0x40412f, 0x565742, 0x6d6e56];
+pub const METAL: [u32; 4] = [0x2a2e33, 0x414751, 0x5b6470, 0x78838f];
+pub const CONCRETE: [u32; 4] = [0x3a3a36, 0x52524c, 0x6b6b63, 0x87877d];
+pub const UI_ACCENT: u32 = 0xd8b23a;
+
+/// 阵营 ramp（暗/中/亮）。
+pub const FACTION: [[u32; 3]; 4] = [
+    [0x1b3f6b, 0x2f6fae, 0x5aa0d8],
+    [0x6b1b1b, 0xae2f2f, 0xd85a5a],
+    [0x1b5a2a, 0x2f9a45, 0x5ad86a],
+    [0x6b5a1b, 0xae9a2f, 0xd8c85a],
+];
+
+/// 材质：三阶色由调色板 + 光照档位选出。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mat {
+    Wall,
+    Roof,
+    Metal,
+    Concrete,
+    Dark,
+    Bright,
+    Faction,
+    Hazard,
+    Black,
+}
+
+impl Mat {
+    fn color(self, seat: PlayerId, level: usize) -> Color {
+        let l = level.min(2);
+        match self {
+            Mat::Wall => c(WALL[[0, 2, 3][l]]),
+            Mat::Roof => c(ROOF[[0, 2, 3][l]]),
+            Mat::Metal => c(METAL[[0, 2, 3][l]]),
+            Mat::Concrete => c(CONCRETE[[0, 2, 3][l]]),
+            Mat::Dark => c(if l == 2 { METAL[1] } else { METAL[0] }),
+            Mat::Bright => c(if l == 0 {
+                METAL[1]
+            } else if l == 1 {
+                METAL[3]
+            } else {
+                0x9aa4b0
+            }),
+            Mat::Faction => c(FACTION[(seat as usize) % 4][l]),
+            Mat::Hazard => c(UI_ACCENT),
+            Mat::Black => c(if l == 2 { METAL[1] } else { METAL[0] }),
+        }
+    }
+}
+
+// ---- 几何 ---------------------------------------------------------------
+
+/// 一个待绘制的凸面（顶点为格坐标，z 为格高度）。
+#[derive(Clone, Debug)]
+pub struct Face {
+    pub verts: Vec<[f32; 3]>,
+    pub normal: [f32; 3],
+    pub mat: Mat,
+}
+
+/// 凸多边形棱柱集合（建筑/单位都由它拼）。
+#[derive(Clone, Default, Debug)]
+pub struct Mesh {
+    pub faces: Vec<Face>,
+}
+
+type Poly = Vec<(f32, f32)>;
+
+impl Mesh {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn face(&mut self, verts: Vec<[f32; 3]>, normal: [f32; 3], mat: Mat) {
+        self.faces.push(Face { verts, normal, mat });
+    }
+
+    /// 轴对齐盒体。
+    pub fn add_box(&mut self, mn: [f32; 3], mx: [f32; 3], mat: Mat) {
+        let poly = vec![(mn[0], mn[1]), (mx[0], mn[1]), (mx[0], mx[1]), (mn[0], mx[1])];
+        self.add_prism(&poly, mn[2], mx[2], mat);
+    }
+
+    /// 凸多边形棱柱（CCW 轮廓）。
+    pub fn add_prism(&mut self, poly: &[(f32, f32)], z0: f32, z1: f32, mat: Mat) {
+        let n = poly.len();
+        self.face(
+            poly.iter().map(|(x, y)| [*x, *y, z1]).collect(),
+            [0.0, 0.0, 1.0],
+            mat,
+        );
+        self.face(
+            poly.iter().map(|(x, y)| [*x, *y, z0]).collect(),
+            [0.0, 0.0, -1.0],
+            mat,
+        );
+        for i in 0..n {
+            let (x0, y0) = poly[i];
+            let (x1, y1) = poly[(i + 1) % n];
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+            let normal = [dy / len, -dx / len, 0.0];
+            self.face(
+                vec![
+                    [x0, y0, z0],
+                    [x1, y1, z0],
+                    [x1, y1, z1],
+                    [x0, y0, z1],
+                ],
+                normal,
+                mat,
+            );
+        }
+    }
+}
+
+fn centroid(poly: &[(f32, f32)]) -> (f32, f32) {
+    let n = poly.len() as f32;
+    (
+        poly.iter().map(|p| p.0).sum::<f32>() / n,
+        poly.iter().map(|p| p.1).sum::<f32>() / n,
+    )
+}
+
+fn shrink(poly: &[(f32, f32)], inset: f32) -> Poly {
+    let (cx, cy) = centroid(poly);
+    poly.iter()
+        .map(|(x, y)| {
+            let (dx, dy) = (cx - x, cy - y);
+            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+            (x + dx / len * inset, y + dy / len * inset)
+        })
+        .collect()
+}
+
+fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Poly {
+    vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+}
+
+fn ngon(cx: f32, cy: f32, r: f32, n: usize) -> Poly {
+    (0..n)
+        .map(|i| {
+            let a = std::f32::consts::TAU * i as f32 / n as f32;
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
+}
+
+/// 底座 + 墙 + 45° 倒角 + 顶面。
+fn beveled(m: &mut Mesh, poly: &[(f32, f32)], z0: f32, z1: f32, mat: Mat, inset: f32) {
+    let inner = shrink(poly, inset);
+    let zb = z1 - inset;
+    m.add_prism(poly, z0, zb, mat);
+    let n = poly.len();
+    for i in 0..n {
+        let (x0, y0) = poly[i];
+        let (x1, y1) = poly[(i + 1) % n];
+        let (ix0, iy0) = inner[i];
+        let (ix1, iy1) = inner[(i + 1) % n];
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let normal = [dy / len * 0.72, -dx / len * 0.72, 0.70];
+        m.face(
+            vec![
+                [x0, y0, zb],
+                [x1, y1, zb],
+                [ix1, iy1, z1],
+                [ix0, iy0, z1],
+            ],
+            normal,
+            mat,
+        );
+    }
+    m.face(inner.iter().map(|(x, y)| [*x, *y, z1]).collect(), [0.0, 0.0, 1.0], mat);
+}
+
+fn plinth(m: &mut Mesh, poly: &[(f32, f32)], h: f32, margin: f32) {
+    let (cx, cy) = centroid(poly);
+    let big: Poly = poly
+        .iter()
+        .map(|(x, y)| {
+            let (dx, dy) = (x - cx, y - cy);
+            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+            (x + dx / len * margin, y + dy / len * margin)
+        })
+        .collect();
+    m.add_prism(&big, 0.0, h, Mat::Concrete);
+}
+
+fn roof_slab(m: &mut Mesh, poly: &[(f32, f32)], z: f32, h: f32, inset: f32) -> Poly {
+    let inner = shrink(poly, inset);
+    m.add_prism(&inner, z, z + h, Mat::Roof);
+    inner
+}
+
+fn railing(m: &mut Mesh, x0: f32, y0: f32, x1: f32, y1: f32, z: f32) {
+    for (ax, ay, bx, by) in [(x0, y1, x1, y1), (x1, y0, x1, y1)] {
+        let seg = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+        let n = ((seg / 0.22) as i32).max(2);
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let x = ax + (bx - ax) * t;
+            let y = ay + (by - ay) * t;
+            m.add_box([x - 0.012, y - 0.012, z], [x + 0.012, y + 0.012, z + 0.10], Mat::Metal);
+        }
+        m.add_box(
+            [ax.min(bx), ay.min(by) - 0.014, z + 0.09],
+            [ax.max(bx) + 0.014, ay.max(by) + 0.014, z + 0.115],
+            Mat::Metal,
+        );
+    }
+}
+
+fn dish(m: &mut Mesh, x: f32, y: f32, z: f32) {
+    m.add_box([x - 0.02, y - 0.02, z], [x + 0.02, y + 0.02, z + 0.20], Mat::Dark);
+    m.add_prism(&ngon(x, y, 0.11, 8), z + 0.20, z + 0.24, Mat::Metal);
+    m.add_prism(&ngon(x, y, 0.075, 8), z + 0.24, z + 0.28, Mat::Bright);
+}
+
+fn vent(m: &mut Mesh, x: f32, y: f32, z: f32, w: f32) {
+    m.add_box([x, y, z], [x + w, y + w, z + 0.06], Mat::Metal);
+    m.add_box([x + 0.03, y + 0.03, z + 0.06], [x + w - 0.03, y + w - 0.03, z + 0.09], Mat::Black);
+}
+
+fn window_row(m: &mut Mesh, x0: f32, x1: f32, y: f32, z: f32, n: usize, w: f32) {
+    let gap = (x1 - x0) / n as f32;
+    for i in 0..n {
+        let wx = x0 + i as f32 * gap + gap * 0.20;
+        m.add_box([wx, y, z - 0.075], [wx + w + 0.035, y + 0.02, z + 0.075], Mat::Dark);
+        m.add_box([wx + 0.018, y + 0.02, z - 0.055], [wx + w + 0.017, y + 0.035, z + 0.055], Mat::Bright);
+    }
+}
+
+fn door_frame(m: &mut Mesh, x0: f32, x1: f32, y: f32, z0: f32, z1: f32) {
+    m.add_box([x0 - 0.04, y, z0], [x0, y + 0.04, z1 + 0.05], Mat::Metal);
+    m.add_box([x1, y, z0], [x1 + 0.04, y + 0.04, z1 + 0.05], Mat::Metal);
+    m.add_box([x0 - 0.04, y, z1], [x1 + 0.04, y + 0.04, z1 + 0.05], Mat::Metal);
+}
+
+fn hazard(m: &mut Mesh, x0: f32, y0: f32, x1: f32, y1: f32, z0: f32, z1: f32, steps: usize) {
+    let dx = (x1 - x0) / steps as f32;
+    for i in 0..steps {
+        let mat = if i % 2 == 0 { Mat::Hazard } else { Mat::Black };
+        m.add_box([x0 + i as f32 * dx, y0, z0], [x0 + (i + 1) as f32 * dx, y1, z1], mat);
+    }
+}
+
+fn trim_band(m: &mut Mesh, poly: &[(f32, f32)], z: f32, h: f32, inset: f32) {
+    m.add_prism(&shrink(poly, inset), z, z + h, Mat::Faction);
+}
+
+// ---- 建筑（与 tools/art/scene.py 同参数）-------------------------------
+
+pub fn conyard() -> Mesh {
+    let mut m = Mesh::new();
+    let base = rect(0.25, 0.25, 2.75, 2.75);
+    plinth(&mut m, &base, 0.055, 0.08);
+    beveled(&mut m, &base, 0.055, 0.60, Mat::Wall, 0.07);
+    trim_band(&mut m, &base, 0.555, 0.045, 0.015);
+    let slab = roof_slab(&mut m, &base, 0.60, 0.05, 0.06);
+    let (rx0, ry0) = slab[3];
+    let (rx1, ry1) = slab[2];
+    railing(&mut m, rx0, ry0, rx1, ry1, 0.65);
+    let l2 = rect(0.75, 0.75, 2.25, 2.25);
+    beveled(&mut m, &l2, 0.65, 0.95, Mat::Wall, 0.045);
+    trim_band(&mut m, &l2, 0.905, 0.035, 0.015);
+    m.add_prism(&rect(1.05, 1.05, 1.95, 1.70), 0.95, 0.99, Mat::Roof);
+    m.add_box([1.2, 1.2, 0.99], [1.8, 1.6, 1.0], Mat::Black);
+    // 吊车
+    m.add_box([0.55, 1.15, 0.95], [0.70, 1.30, 1.58], Mat::Metal);
+    m.add_box([0.55, 1.18, 1.52], [2.35, 1.28, 1.60], Mat::Metal);
+    m.add_box([1.88, 1.16, 1.40], [2.08, 1.30, 1.52], Mat::Dark);
+    m.add_box([1.96, 1.21, 1.22], [2.00, 1.25, 1.40], Mat::Dark);
+    // 天线 / 卫星锅 / 旗
+    m.add_box([2.45, 2.45, 0.65], [2.52, 2.52, 1.55], Mat::Dark);
+    m.add_box([2.45, 2.45, 1.40], [2.95, 2.52, 1.55], Mat::Faction);
+    dish(&mut m, 1.35, 1.55, 0.99);
+    // 门/窗/编号
+    m.add_box([0.95, 2.74, 0.055], [1.75, 2.79, 0.40], Mat::Dark);
+    door_frame(&mut m, 0.95, 1.75, 2.74, 0.055, 0.42);
+    hazard(&mut m, 0.95, 2.79, 1.75, 2.84, 0.42, 0.50, 8);
+    window_row(&mut m, 0.40, 0.90, 2.79, 0.34, 2, 0.14);
+    window_row(&mut m, 1.85, 2.50, 2.79, 0.34, 2, 0.16);
+    m
+}
+
+pub fn power_plant() -> Mesh {
+    let mut m = Mesh::new();
+    let base = rect(0.2, 0.2, 1.8, 1.8);
+    plinth(&mut m, &base, 0.055, 0.08);
+    beveled(&mut m, &base, 0.055, 0.42, Mat::Wall, 0.07);
+    trim_band(&mut m, &base, 0.375, 0.045, 0.015);
+    let slab = roof_slab(&mut m, &base, 0.42, 0.045, 0.06);
+    railing(&mut m, slab[3].0, slab[3].1, slab[2].0, slab[2].1, 0.465);
+    vent(&mut m, 0.45, 1.15, 0.465, 0.24);
+    vent(&mut m, 1.05, 1.15, 0.465, 0.24);
+    for cy in [0.60, 1.28] {
+        m.add_prism(&ngon(0.62, cy, 0.20, 8), 0.42, 0.50, Mat::Dark);
+        m.add_prism(&ngon(0.62, cy, 0.145, 8), 0.50, 1.12, Mat::Metal);
+        m.add_prism(&ngon(0.62, cy, 0.155, 8), 1.09, 1.16, Mat::Hazard);
+        m.add_prism(&ngon(0.62, cy, 0.10, 8), 1.16, 1.19, Mat::Black);
+    }
+    m.add_box([1.22, 1.18, 0.42], [1.70, 1.68, 0.64], Mat::Dark);
+    for i in 0..4 {
+        m.add_box(
+            [1.25 + i as f32 * 0.11, 1.18, 0.64],
+            [1.31 + i as f32 * 0.11, 1.68, 0.70],
+            Mat::Metal,
+        );
+    }
+    window_row(&mut m, 0.30, 1.00, 1.79, 0.28, 2, 0.20);
+    hazard(&mut m, 1.30, 1.79, 1.74, 1.84, 0.10, 0.18, 4);
+    m
+}
+
+pub fn refinery() -> Mesh {
+    let mut m = Mesh::new();
+    let base = rect(0.2, 0.2, 2.8, 1.8);
+    plinth(&mut m, &base, 0.055, 0.08);
+    beveled(&mut m, &base, 0.055, 0.48, Mat::Wall, 0.07);
+    trim_band(&mut m, &base, 0.435, 0.045, 0.015);
+    let slab = roof_slab(&mut m, &base, 0.48, 0.05, 0.06);
+    railing(&mut m, slab[3].0, slab[3].1, slab[2].0, slab[2].1, 0.525);
+    for cx in [0.85, 1.72] {
+        m.add_prism(&ngon(cx, 1.0, 0.32, 10), 0.48, 0.54, Mat::Dark);
+        m.add_prism(&ngon(cx, 1.0, 0.27, 10), 0.54, 1.12, Mat::Metal);
+        for z in [0.70, 0.88, 1.06] {
+            m.add_prism(&ngon(cx, 1.0, 0.285, 10), z, z + 0.03, Mat::Bright);
+        }
+        m.add_prism(&ngon(cx, 1.0, 0.24, 10), 1.12, 1.17, Mat::Faction);
+    }
+    m.add_box([2.10, 0.32, 0.48], [2.62, 0.82, 0.76], Mat::Metal);
+    vent(&mut m, 2.20, 0.42, 0.76, 0.18);
+    m.add_box([2.02, 1.32, 0.055], [2.62, 1.70, 0.32], Mat::Dark);
+    door_frame(&mut m, 2.02, 2.62, 1.70, 0.055, 0.32);
+    hazard(&mut m, 2.02, 1.70, 2.62, 1.76, 0.32, 0.40, 6);
+    window_row(&mut m, 0.35, 1.50, 1.79, 0.26, 3, 0.20);
+    m
+}
+
+pub fn barracks() -> Mesh {
+    let mut m = Mesh::new();
+    let base = rect(0.2, 0.2, 1.8, 1.75);
+    plinth(&mut m, &base, 0.055, 0.08);
+    beveled(&mut m, &base, 0.055, 0.50, Mat::Wall, 0.07);
+    trim_band(&mut m, &base, 0.455, 0.045, 0.015);
+    roof_slab(&mut m, &base, 0.50, 0.045, 0.06);
+    vent(&mut m, 0.42, 0.85, 0.54, 0.20);
+    vent(&mut m, 0.95, 0.85, 0.54, 0.20);
+    dish(&mut m, 1.45, 0.75, 0.54);
+    window_row(&mut m, 0.42, 1.30, 1.74, 0.28, 3, 0.16);
+    m.add_box([0.70, 1.70, 0.055], [1.32, 1.75, 0.38], Mat::Metal);
+    for i in 0..5 {
+        m.add_box(
+            [0.72, 1.75, 0.07 + i as f32 * 0.058],
+            [1.30, 1.78, 0.10 + i as f32 * 0.058],
+            Mat::Dark,
+        );
+    }
+    door_frame(&mut m, 0.70, 1.32, 1.70, 0.055, 0.38);
+    hazard(&mut m, 0.66, 1.78, 1.36, 1.83, 0.42, 0.48, 6);
+    m.add_box([1.58, 0.32, 0.50], [1.64, 0.38, 1.05], Mat::Dark);
+    m.add_box([1.63, 0.33, 0.95], [1.98, 0.38, 1.07], Mat::Faction);
+    m
+}
+
+pub fn war_factory() -> Mesh {
+    let mut m = Mesh::new();
+    let base = rect(0.25, 0.25, 2.75, 2.75);
+    plinth(&mut m, &base, 0.055, 0.08);
+    beveled(&mut m, &base, 0.055, 0.76, Mat::Wall, 0.08);
+    trim_band(&mut m, &base, 0.715, 0.045, 0.015);
+    roof_slab(&mut m, &base, 0.76, 0.04, 0.09);
+    for i in 0..3 {
+        m.add_box(
+            [0.60 + i as f32 * 0.62, 1.15, 0.80],
+            [1.05 + i as f32 * 0.62, 1.50, 0.87],
+            Mat::Black,
+        );
+    }
+    vent(&mut m, 1.85, 0.55, 0.80, 0.28);
+    vent(&mut m, 2.20, 0.55, 0.80, 0.28);
+    m.add_box([0.45, 1.95, 0.80], [2.55, 2.03, 0.86], Mat::Metal);
+    railing(&mut m, 0.40, 2.45, 2.60, 2.45, 0.80);
+    dish(&mut m, 0.65, 0.55, 0.80);
+    // 大门
+    m.add_box([0.62, 2.70, 0.055], [2.38, 2.77, 0.54], Mat::Metal);
+    for i in 0..8 {
+        let z = 0.07 + i as f32 * 0.058;
+        let mat = if i % 2 == 0 { Mat::Metal } else { Mat::Dark };
+        m.add_box([0.66, 2.77, z], [2.34, 2.81, z + 0.036], mat);
+    }
+    door_frame(&mut m, 0.62, 2.38, 2.70, 0.055, 0.54);
+    hazard(&mut m, 0.62, 2.81, 2.38, 2.86, 0.58, 0.66, 10);
+    m.add_box([1.35, 2.79, 0.68], [1.65, 2.83, 0.74], Mat::Hazard);
+    m.add_box([2.70, 1.15, 0.055], [2.76, 1.55, 0.34], Mat::Dark);
+    door_frame(&mut m, 2.70, 2.76, 1.15, 0.055, 0.34);
+    m.add_prism(&ngon(2.45, 2.45, 0.10, 8), 0.76, 1.02, Mat::Metal);
+    m.add_prism(&ngon(2.45, 2.45, 0.11, 8), 1.00, 1.04, Mat::Hazard);
+    window_row(&mut m, 0.45, 2.55, 2.71, 0.30, 5, 0.18);
+    m
+}
+
+// ---- 单位 ---------------------------------------------------------------
+
+const TANK_HULL: [(f32, f32); 8] = [
+    (0.05, -0.26),
+    (0.76, -0.26),
+    (0.93, -0.15),
+    (0.93, 0.15),
+    (0.76, 0.26),
+    (0.05, 0.26),
+    (0.02, 0.15),
+    (0.02, -0.15),
+];
+const TURRET: [(f32, f32); 6] = [
+    (0.31, -0.15),
+    (0.56, -0.17),
+    (0.63, -0.08),
+    (0.63, 0.08),
+    (0.56, 0.17),
+    (0.31, 0.15),
+];
+
+/// 8 方向下标 → 旋转角（度）。`frame` 为行进相位。
+pub fn tank(frame: u8) -> Mesh {
+    let mut m = Mesh::new();
+    for sy in [-0.32f32, 0.20] {
+        m.add_box([0.02, sy, 0.0], [0.95, sy + 0.12, 0.15], Mat::Dark);
+        m.add_box([0.03, sy, 0.13], [0.94, sy + 0.12, 0.17], Mat::Bright);
+        for i in 0..6 {
+            if (i + frame as usize) % 2 == 0 {
+                let bx = 0.05 + i as f32 * 0.15 + 0.02 * (frame % 4) as f32;
+                m.add_box([bx, sy - 0.005, 0.02], [bx + 0.07, sy + 0.125, 0.14], Mat::Metal);
+            }
+        }
+    }
+    m.add_prism(&TANK_HULL, 0.14, 0.30, Mat::Faction);
+    m.add_prism(&[(0.78, -0.10), (0.92, 0.0), (0.78, 0.10)], 0.14, 0.26, Mat::Faction);
+    m.add_prism(&TURRET, 0.30, 0.47, Mat::Faction);
+    m.add_box([0.40, -0.06, 0.47], [0.50, 0.06, 0.52], Mat::Dark);
+    m.add_box([0.60, -0.04, 0.35], [0.72, 0.04, 0.42], Mat::Metal);
+    m.add_box([0.70, -0.028, 0.37], [1.32, 0.028, 0.41], Mat::Bright);
+    m.add_box([1.26, -0.05, 0.355], [1.34, 0.05, 0.425], Mat::Metal);
+    m.add_box([0.33, 0.11, 0.47], [0.36, 0.14, 0.86], Mat::Dark);
+    m
+}
+
+pub fn harvester(frame: u8) -> Mesh {
+    let mut m = Mesh::new();
+    for sy in [-0.32f32, 0.20] {
+        m.add_box([0.02, sy, 0.0], [0.95, sy + 0.12, 0.15], Mat::Dark);
+        m.add_box([0.03, sy, 0.13], [0.94, sy + 0.12, 0.17], Mat::Bright);
+        for i in 0..6 {
+            if (i + frame as usize) % 2 == 0 {
+                let bx = 0.05 + i as f32 * 0.15 + 0.02 * (frame % 4) as f32;
+                m.add_box([bx, sy - 0.005, 0.02], [bx + 0.07, sy + 0.125, 0.14], Mat::Metal);
+            }
+        }
+    }
+    m.add_prism(&rect(0.05, -0.25, 0.34, 0.25), 0.14, 0.44, Mat::Faction);
+    m.add_box([0.10, -0.16, 0.44], [0.28, 0.02, 0.50], Mat::Dark);
+    m.add_prism(&rect(0.34, -0.26, 0.95, 0.26), 0.14, 0.46, Mat::Metal);
+    m.add_prism(&rect(0.38, -0.22, 0.92, 0.22), 0.46, 0.64, Mat::Hazard);
+    m
+}
+
+/// 步兵：小方块人（头盔 + 躯干 + 枪）。`frame` 为行走相位。
+pub fn infantry(frame: u8) -> Mesh {
+    let mut m = Mesh::new();
+    let bob = if frame % 2 == 0 { 0.0 } else { 0.01 };
+    m.add_prism(&ngon(0.5, 0.5, 0.11, 6), 0.0, 0.16, Mat::Dark);
+    m.add_prism(&rect(0.42, 0.42, 0.58, 0.58), 0.14 + bob, 0.34 + bob, Mat::Faction);
+    m.add_box([0.44, 0.44, 0.34 + bob], [0.56, 0.56, 0.42 + bob], Mat::Metal);
+    m.add_box([0.56, 0.48, 0.30 + bob], [0.78, 0.52, 0.34 + bob], Mat::Dark);
+    m
+}
+
+/// 按 kind 取建筑几何（未知 kind → 小方块，避免 panic）。
+pub fn building_for(kind: u32, rules: &engine::ruleset::Ruleset) -> Mesh {
+    let name_hint = rules.items.get(&kind);
+    let is_conyard = name_hint.map(|d| d.is_conyard).unwrap_or(false);
+    let is_refinery = name_hint.map(|d| d.is_refinery).unwrap_or(false);
+    let produces = name_hint.and_then(|d| d.produces);
+    if is_conyard {
+        conyard()
+    } else if is_refinery {
+        refinery()
+    } else if produces == Some(engine::ruleset::ItemCategory::Infantry) {
+        barracks()
+    } else if produces == Some(engine::ruleset::ItemCategory::Vehicle) {
+        war_factory()
+    } else if name_hint.map(|d| d.power > 0).unwrap_or(false) {
+        power_plant()
+    } else {
+        let mut m = Mesh::new();
+        m.add_box([0.1, 0.1, 0.0], [0.9, 0.9, 0.5], Mat::Wall);
+        m
+    }
+}
+
+// ---- 绘制 ---------------------------------------------------------------
+
+/// 等轴相机（格中心 + 缩放）。
+#[derive(Clone, Copy, Debug)]
+pub struct IsoCam {
+    pub cx: f32,
+    pub cy: f32,
+    /// 像素 / 格（1 格宽 = zoom 像素）。
+    pub zoom: f32,
+    /// 额外屏幕偏移（图标渲染定位于面板格内）。
+    pub off: (f32, f32),
+}
+
+impl IsoCam {
+    /// 格坐标 → 屏幕像素（z 为格高度，向上为负 y）。
+    pub fn project(&self, screen: (f32, f32), gx: f32, gy: f32, z: f32) -> (f32, f32) {
+        let k = self.zoom / 64.0;
+        let dx = (gx - gy) - (self.cx - self.cy);
+        let dy = (gx + gy) - (self.cx + self.cy);
+        (
+            screen.0 / 2.0 + self.off.0 + dx * HW * k,
+            screen.1 / 2.0 + self.off.1 + dy * HH * k - z * Z_SCALE * k,
+        )
+    }
+
+    /// 屏幕像素 → 格坐标（浮点，z=0 平面）。
+    pub fn unproject(&self, screen: (f32, f32), px: f32, py: f32) -> (f32, f32) {
+        let k = self.zoom / 64.0;
+        let u = (px - screen.0 / 2.0 - self.off.0) / (HW * k) + (self.cx - self.cy);
+        let v = (py - screen.1 / 2.0 - self.off.1) / (HH * k) + (self.cx + self.cy);
+        ((u + v) / 2.0, (v - u) / 2.0)
+    }
+
+    /// 平移（屏幕像素位移 → 格位移，沿等轴）。
+    pub fn pan_px(&mut self, dx: f32, dy: f32) {
+        let k = self.zoom / 64.0;
+        let u = dx / (HW * k);
+        let v = dy / (HH * k);
+        self.cx += (u + v) / 2.0;
+        self.cy += (v - u) / 2.0;
+    }
+}
+
+/// 面向相机排序用的深度键（越大越近）。
+pub fn depth_key(gx: f32, gy: f32, fw: f32, fh: f32) -> f32 {
+    gx + gy + fw + fh
+}
+
+fn level(normal: [f32; 3]) -> usize {
+    let lam = normal[0] * LIGHT[0] + normal[1] * LIGHT[1] + normal[2] * LIGHT[2];
+    if lam > 0.42 {
+        2
+    } else if lam > 0.02 {
+        1
+    } else {
+        0
+    }
+}
+
+/// 画一个网格（自动面排序 + 描边）。`clip_z` 用于「在建」高度遮罩。
+pub fn draw_mesh(
+    cam: &IsoCam,
+    screen: (f32, f32),
+    mesh: &Mesh,
+    origin: (f32, f32),
+    seat: PlayerId,
+    tint: f32,
+    clip_z: Option<f32>,
+    yaw: f32,
+) {
+    let mut order: Vec<usize> = (0..mesh.faces.len()).collect();
+    order.sort_by(|&a, &b| {
+        let da = mesh.faces[a].verts.iter().map(|v| v[0] + v[1]).sum::<f32>();
+        let db = mesh.faces[b].verts.iter().map(|v| v[0] + v[1]).sum::<f32>();
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for idx in order {
+        let f = &mesh.faces[idx];
+        if let Some(z) = clip_z {
+            if f.verts.iter().any(|v| v[2] > z + 1e-4) {
+                continue;
+            }
+        }
+        let mut col = f.mat.color(seat, level(f.normal));
+        col.r *= tint;
+        col.g *= tint;
+        col.b *= tint;
+        let (sn, cs) = yaw.sin_cos();
+        let pts: Vec<(f32, f32)> = f
+            .verts
+            .iter()
+            .map(|v| {
+                // 绕单位中心 (0.5,0.5) 旋转
+                let (dx, dy) = (v[0] - 0.5, v[1] - 0.5);
+                let rx = dx * cs - dy * sn + 0.5;
+                let ry = dx * sn + dy * cs + 0.5;
+                cam.project(screen, origin.0 + rx, origin.1 + ry, v[2])
+            })
+            .collect();
+        // 凸多边形 → 三角扇
+        for i in 1..pts.len().saturating_sub(1) {
+            draw_triangle(
+                Vec2::new(pts[0].0, pts[0].1),
+                Vec2::new(pts[i].0, pts[i].1),
+                Vec2::new(pts[i + 1].0, pts[i + 1].1),
+                col,
+            );
+        }
+        // 1px 描边（首尾闭合）
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            draw_line(a.0, a.1, b.0, b.1, 1.0, OUTLINE);
+        }
+    }
+}
+
+/// 格坐标（Q10 定点）→ 浮点格。
+pub fn fixed_to_grid(v: i64) -> f32 {
+    v as f32 / COORD_SCALE as f32
+}

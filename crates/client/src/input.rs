@@ -48,29 +48,50 @@ pub struct Camera {
 }
 
 impl Camera {
-    /// 屏幕像素 → 世界格（浮点）。
+    /// 等轴投影：格 → 屏幕（1 格宽 = `zoom` 像素，高为其半）。
+    pub fn iso(&self) -> crate::art::IsoCam {
+        crate::art::IsoCam { cx: self.x, cy: self.y, zoom: self.zoom, off: (0.0, 0.0) }
+    }
+
+    /// 屏幕像素 → 世界格（浮点）。等轴：反解 2:1 投影。
     pub fn screen_to_world(&self, screen: (f32, f32), px: f32, py: f32) -> (f32, f32) {
-        let (sw, sh) = screen;
-        (self.x + (px - sw / 2.0) / self.zoom, self.y + (py - sh / 2.0) / self.zoom)
+        self.iso().unproject(screen, px, py)
     }
 
     /// 世界格（浮点）→ 屏幕像素。
     pub fn world_to_screen(&self, screen: (f32, f32), wx: f32, wy: f32) -> (f32, f32) {
-        let (sw, sh) = screen;
-        ((wx - self.x) * self.zoom + sw / 2.0, (wy - self.y) * self.zoom + sh / 2.0)
+        self.iso().project(screen, wx, wy, 0.0)
     }
 
-    /// 当前视口的世界格矩形（x0, y0, x1, y1），小地图视口框消费。
+    /// 当前视口的世界格包围盒（x0, y0, x1, y1）：四角反投影取极值。
     pub fn view_world_rect(&self, screen: (f32, f32)) -> (f32, f32, f32, f32) {
-        let (x0, y0) = self.screen_to_world(screen, 0.0, 0.0);
-        let (x1, y1) = self.screen_to_world(screen, screen.0, screen.1);
+        let mut x0 = f32::MAX;
+        let mut y0 = f32::MAX;
+        let mut x1 = f32::MIN;
+        let mut y1 = f32::MIN;
+        for (px, py) in [
+            (0.0, 0.0),
+            (screen.0, 0.0),
+            (0.0, screen.1),
+            (screen.0, screen.1),
+            (screen.0 / 2.0, 0.0),
+            (screen.0 / 2.0, screen.1),
+        ] {
+            let (wx, wy) = self.screen_to_world(screen, px, py);
+            x0 = x0.min(wx);
+            y0 = y0.min(wy);
+            x1 = x1.max(wx);
+            y1 = y1.max(wy);
+        }
         (x0, y0, x1, y1)
     }
 
-    /// 平移（格）。
-    pub fn pan(&mut self, dx: f32, dy: f32) {
-        self.x += dx;
-        self.y += dy;
+    /// 屏幕像素平移（方向键用：沿屏幕轴移动，视觉上不歪）。
+    pub fn pan_screen(&mut self, dx_px: f32, dy_px: f32) {
+        let mut iso = self.iso();
+        iso.pan_px(dx_px, dy_px);
+        self.x = iso.cx;
+        self.y = iso.cy;
     }
 
     /// 缩放（以屏幕中心为锚，倍率 > 1 = 放大）。
@@ -78,15 +99,51 @@ impl Camera {
         self.zoom = (self.zoom * factor).clamp(6.0, 96.0);
     }
 
-    /// 相机中心钳进地图范围（留半屏余量，防漂出世界）。
+    /// 相机中心钳进地图范围（等轴下按地图包围盒放宽 —— 菱形四角会伸出）。
     pub fn clamp_to_map(&mut self, map_w: u32, map_h: u32, screen: (f32, f32)) {
-        let half_x = screen.0 / 2.0 / self.zoom;
-        let half_y = screen.1 / 2.0 / self.zoom;
         let w = map_w as f32;
         let h = map_h as f32;
-        // 地图比视口小就居中，否则钳到 [半屏, 地图-半屏]。
-        self.x = if w > half_x * 2.0 { self.x.clamp(half_x, w - half_x) } else { w / 2.0 };
-        self.y = if h > half_y * 2.0 { self.y.clamp(half_y, h - half_y) } else { h / 2.0 };
+        let (x0, y0, x1, y1) = self.view_world_rect(screen);
+        let margin_x = (x1 - x0) / 2.0;
+        let margin_y = (y1 - y0) / 2.0;
+        self.x = self.x.clamp(-margin_x * 0.5, w + margin_x * 0.5);
+        self.y = self.y.clamp(-margin_y * 0.5, h + margin_y * 0.5);
+    }
+}
+
+/// 单位朝向（渲染用）：从相邻两帧位置差推导 8 方向下标；静止保持上次朝向。
+#[derive(Debug, Default, Clone)]
+pub struct Facings {
+    last: std::collections::BTreeMap<EntityId, (i64, i64)>,
+    dir: std::collections::BTreeMap<EntityId, u8>,
+}
+
+impl Facings {
+    /// 返回该实体的 8 方向下标（0=e, 1=se, 2=s, 3=sw, 4=w, 5=nw, 6=n, 7=ne）。
+    pub fn update(&mut self, id: EntityId, x: i64, y: i64) -> u8 {
+        let prev = self.last.insert(id, (x, y));
+        if let Some((px, py)) = prev {
+            let (dx, dy) = (x - px, y - py);
+            if dx != 0 || dy != 0 {
+                // 屏幕等轴：+x 向右下、+y 向左下 → 用 atan2 落到 8 档
+                let ang = (dy as f32).atan2(dx as f32); // 世界角
+                let idx = ((-ang / (std::f32::consts::PI / 4.0)).round() as i32).rem_euclid(8) as u8;
+                // 世界 +y 在屏幕上向左下：映射到 idx（0=e,1=se…）后整体偏转 90°
+                let mapped = (idx + 6) % 8;
+                self.dir.insert(id, mapped);
+            }
+        }
+        *self.dir.get(&id).unwrap_or(&0)
+    }
+
+    /// 只读当前朝向（不更新位置）。
+    pub fn peek(&self, id: EntityId) -> u8 {
+        *self.dir.get(&id).unwrap_or(&0)
+    }
+
+    /// 每帧喂一遍位置（实体可能静止 → 保持上次朝向）。
+    pub fn observe(&mut self, id: EntityId, x: i64, y: i64) -> u8 {
+        self.update(id, x, y)
     }
 }
 
@@ -262,6 +319,8 @@ pub struct QueueEntry {
 
 /// 输入状态机 + 指令产出（`seq` 从 1 起严格递增）。
 pub struct UiState {
+    /// 右侧竖栏当前页签（0 建筑 / 1 步兵·防御 / 2 载具）。
+    pub active_tab: usize,
     /// 席位。
     pub slot: PlayerId,
     /// 旁观（只读，永不发指令）。
@@ -294,6 +353,7 @@ impl UiState {
     /// 新状态：`seq` 从 1 起。
     pub fn new(slot: PlayerId, spectator: bool, camera: Camera) -> UiState {
         UiState {
+            active_tab: 0,
             slot,
             spectator,
             camera,
@@ -836,10 +896,12 @@ mod tests {
             "预览格跟随指针（屏幕中心 = 相机格）"
         );
         let _ = u.on_event(Ev::Move(700.0, 360.0), &v);
+        // 等轴：屏幕 +60px 在 zoom=16 时 = +3.75 格沿 (+x,-y) 对角线
+        // → floor 后 (5, -2)。这条断言锁的是「等轴反投影」而非线性换算。
         assert_eq!(
             screen_to_grid(&u.camera, v.screen, u.cursor.0, u.cursor.1),
-            GridPos { x: 5, y: 2 },
-            "预览格逐帧跟随（draw_ghost 同一换算）"
+            GridPos { x: 5, y: -2 },
+            "预览格逐帧跟随（等轴反投影，同一换算）"
         );
     }
 
