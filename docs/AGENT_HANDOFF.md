@@ -2,11 +2,12 @@
 
 > 供后续 agent **原样接续**。先读本文，再读设计文档；**在用户明确批准设计之前，不要写产品代码 / 脚手架 / 装依赖**（spike 除外且须标明可丢弃）。
 
-- **交接写入日期**：2026-12-12  
-- **上一会话工作流**：superpowers `brainstorming`（设计对话 + 两轮外部 review 修订）  
+- **交接写入日期**：2026-12-12（2026-12-13 更新：实现完成并合并）  
+- **上一会话工作流**：superpowers `brainstorming` → `writing-plans` → `subagent-driven-development`（22 任务 + 终审 + 两波修复）  
 - **设计文档**：[`docs/superpowers/specs/2026-12-12-ra2-like-rts-design.md`](superpowers/specs/2026-12-12-ra2-like-rts-design.md)  
-- **设计状态**：**已批准**（2026-12-12 用户明确「设计通过」）；实现计划已产出，见 `docs/superpowers/plans/2026-12-12-ra2-like-rts-implementation.md`  
-- **仓库状态**：几乎空仓；仅有空目录 `backend/`、`frontend/` + 上述 docs。无 git 历史可用信息（此前检测非稳定 git 状态）。  
+- **设计状态**：**已批准**（2026-12-12）；实现计划 `docs/superpowers/plans/2026-12-12-ra2-like-rts-implementation.md`  
+- **实现状态**：**M0–M3 第一版已实现并合并入 `main`**（merge commit `023218a`，45 commits，`cargo test --workspace` = 184 passed / 0 failed / 0 warning）。终审结论「With fixes」→ 两波修复后复审 All addressed。  
+- **仓库状态**：Rust workspace（`crates/{protocol,engine,bot_sdk,client}` + `bots/{official,examples/python_miner}` + `data/` + `.github/workflows/ci.yml`）。空目录 `backend/`、`frontend/` 仍未使用（可删）。  
 - **用户沟通语言**：**中文**。
 
 ---
@@ -109,20 +110,24 @@ data/maps/*
 
 ## 6. 接盘后立刻该做的事（清单）
 
-- [ ] 通读设计文档全文（约 300 行）。  
-- [ ] 向用户确认：**设计是否批准**？若还有改口，先改设计再计划。  
-- [ ] 批准后：跑 `writing-plans`，按 M0→M3 拆任务（M4 Web 后置）。  
-- [ ] 计划里优先锁死：定点格式、tick Hz、协议 schema、确定性寻路单测、击溃状态机（含部署过渡态）、指令日志格式。  
+第一版已交付（M0–M3 合并入 `main`），当前交接面向**下一步迭代**：
+
+- [ ] 通读设计文档 + 本交接 §2（已拍板决策）——不要重开已定的东西。  
+- [ ] 剩余**只有用户能做的验收**：真人用客户端打一局（部署→采矿→造兵营/车厂→出兵→编队交战）；双 Bot 局开上帝旁观。  
+- [ ] 之后若要继续：M4（Web/WASM 壳、斜视客户端、第二阵营、真雾战）或补已知债务。  
 - [ ] 法律：不要用红警 2 商业资产/正式商标作为发布内容（设计已写）。
 
 ---
 
-## 7. 已知债务 / 易踩坑（设计已记载，计划勿漏）
+## 7. 已知债务 / 易踩坑
 
-- Bot 资源隔离（第一版：崩溃不连坐引擎即可）。  
-- 真雾战表现可后补，**过滤管线必须第一天存在**。  
+- **第一版残余债务（终审裁定交付，未返工）**：`bots/examples/rust_echo/README.md` 一处事实过期；`map.rs` 模块注释称「不新增哈希覆盖字段」（`ore_regen_per_tick` 已入哈希）；`LOG_FORMAT` 未随世界域 v8→v9 升且 `replay` 不比 `engine_version`（实际风险为零：旧日志必被 map_hash/矿量门禁拒）；TCP 宿主 accept 超时路径未 join 已启动席位线程（bin 退出无影响，库调用者会泄漏）。
+- Bot 资源隔离（第一版：崩溃/断开不连坐引擎即可，已由 EOF/RST/写失败检测 + kick 实现；CPU/内存配额未做）。  
+- 真雾战表现可后补，**过滤管线第一天就存在**（`observe.rs::visible` 单一入口，已是事实）。
 - 「第二阵营只加数据」= 已有能力组合；新能力仍要加代码。  
-- 寻路/伤害舍入/击溃优先级若再被「留给 builder 随便做」会毁掉确定性与终局——约束已在设计里，**计划与实现不得降级**。
+- 官方弱 AI 存在资金竞态与「被毁后不重建」的局限（弱水平可接受）。
+- 性能：每 tick 每个有目标实体重算 A* + 每 tick 全量哈希，百单位级以下够用，更大规模是后续优化点。
+- 寻路/伤害舍入/击溃优先级若再被「留给 builder 随便做」会毁掉确定性与终局——约束已实现且有测试锁住，**改动必须同步改测试**。
 
 ---
 
@@ -133,22 +138,26 @@ data/maps/*
 | `docs/AGENT_HANDOFF.md` | 本交接（会话上下文） |
 | `docs/superpowers/specs/2026-12-12-ra2-like-rts-design.md` | **设计真源（已批准）** |
 | `docs/测试规约.md` | **测试真源**（TDD 用例清单，M0→M3 分层） |
-| `docs/superpowers/plans/2026-12-12-ra2-like-rts-implementation.md` | **实现计划**（22 个任务，TDD） |
-| `backend/` / `frontend/` | 空占位，可忽略或日后替换 |
-| 用户本机 skills | `~/.claude/plugins/.../superpowers/.../writing-plans` 等 |
-
-可选：Cursor agent 历史 transcript 目录（若存在）在  
-`~/.cursor/projects/Users-lynn-Desktop-Projects-ligangzh98-show-me-your-ai/agent-transcripts/`  
-**以本文 + 设计文档为准**，transcript 仅作补充。
+| `docs/superpowers/plans/2026-12-12-ra2-like-rts-implementation.md` | **实现计划**（22 个任务，已全部完成） |
+| `crates/protocol` | 消息/整数 JSON 契约/定点算术/握手 |
+| `crates/engine` | 权威模拟（tick/经济/生产/战斗/终局裁决/观察/日志/宿主） |
+| `crates/bot_sdk` | Bot 连接层（TCP + 内存） |
+| `bots/official`、`bots/examples/python_miner` | 官方 AI、第三方示例 |
+| `crates/client` | macroquad 顶视薄客户端 |
+| `data/{maps,factions}` | 地图与规则表 |
+| `scripts/run_bot_match.sh` | 一键无头双 Bot 对局 |
+| `.github/workflows/ci.yml` | CI（全量测试 + M0/M1/M2 回归） |
+| `backend/` / `frontend/` | 空占位，可删 |
 
 ---
 
 ## 9. 给接盘 agent 的开场白建议
 
-> 设计在 `docs/superpowers/specs/2026-12-12-ra2-like-rts-design.md`，交接在 `docs/AGENT_HANDOFF.md`。请确认设计是否批准；批准后按 superpowers writing-plans 写实现计划，批准前不写产品代码。
+> 第一版（M0–M3）已实现并合并入 main，184 测试全绿。设计在 `docs/superpowers/specs/2026-12-12-ra2-like-rts-design.md`，交接在本文件。先确认用户是要做验收（真人一局 / 双 Bot 旁观）还是要开下一阶段（M4 或补债务）。
 
 ---
 
-## 10. 未决（仅此一项流程门闩）
+## 10. 流程门闩状态
 
-**已解决（2026-12-12）**：用户批准设计。当前唯一门闩 = **实现计划的执行方式待用户确认**（subagent-driven vs native）。确认后按计划逐任务开工（计划内的 TDD 测试代码随任务一起写，不算「提前写产品代码」）。
+**已解除**：设计已批准（2026-12-12）、实现计划已执行完毕、分支已合并（`023218a`）、工作树已清理。
+下一步由用户决定：人工验收 → 或开 M4 / 债务清理（届时重新走 brainstorming → writing-plans）。
