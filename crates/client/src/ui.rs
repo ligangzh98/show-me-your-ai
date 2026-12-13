@@ -110,6 +110,7 @@ pub fn draw_sidebar(
     viewer: PlayerId,
     spectator: bool,
     active_tab: usize,
+    pending: &[u32],
     lang: Lang,
     font: Option<&Font>,
 ) {
@@ -198,6 +199,10 @@ pub fn draw_sidebar(
         let cy = gy0 + row * (CELL + GAP);
         panel(cx, cy, CELL, CELL, 0x1c2126, true);
         draw_icon(*kind, rules, viewer, cx, cy, CELL);
+        let ready = pending.contains(kind);
+        if ready {
+            draw_rectangle_lines(cx + 1.0, cy + 1.0, CELL - 2.0, CELL - 2.0, 2.0, c(0x5ac86e));
+        }
         // 名字（左）+ 造价（右）
         let name = l10n::item_short(lang, def);
         let cost = format!("{}", def.cost);
@@ -205,7 +210,13 @@ pub fn draw_sidebar(
         let cm = l10n::measure(font, &cost, 11.0);
         draw_rectangle(cx + 1.0, cy + CELL - 30.0, CELL - 2.0, 29.0, c(0x14181c));
         l10n::text(font, name, cx + 3.0, cy + CELL - 18.0, 11.0, c(TEXT));
-        l10n::text(font, &cost, cx + CELL - cm.width - 3.0, cy + CELL - 18.0, 11.0, c(ACCENT));
+        if ready {
+            let label = if lang.zh() { "可放置" } else { "READY" };
+            let lm = l10n::measure(font, label, 11.0);
+            l10n::text(font, label, cx + CELL - lm.width - 3.0, cy + CELL - 18.0, 11.0, c(0x5ac86e));
+        } else {
+            l10n::text(font, &cost, cx + CELL - cm.width - 3.0, cy + CELL - 18.0, 11.0, c(ACCENT));
+        }
         let _ = nm;
         if let Some((_item, prog, total)) = produced.iter().find(|(i, _, _)| *i == *kind) {
             let frac = if *total == 0 { 0.0 } else { *prog as f32 / *total as f32 };

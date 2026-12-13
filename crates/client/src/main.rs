@@ -414,7 +414,7 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
         }
         let screen = (screen_width(), screen_height());
         if let Some(obs) = &last_obs {
-            ui.sync(obs.tick, &obs.entities, &rules);
+            ui.sync(obs.tick, &obs.entities, &obs.pending_placement, &rules);
             if !framed_once {
                 framed_once = true;
                 if !cfg.spectator {
@@ -501,6 +501,18 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
             rules: &rules,
             screen,
         };
+        // demo 合成：真实流程要等生产完工（pending），这里在放置相关步骤保持预览，
+        // 仅为「预览/非法拒绝/合法放置」画面与截图；不影响正式流程。
+        if cfg.demo && (8..=12).contains(&demo_next) && !fired.contains(&7) && ui.placing.is_none() {
+            if let Some((item, _)) = rules
+                .items
+                .iter()
+                .find(|(_, d)| d.category == engine::ruleset::ItemCategory::Building)
+            {
+                ui.placing = Some(*item);
+            }
+        }
+
         for ev in evs {
             // 侧栏那次点击已被消费 → 不再落到世界（避免"点图标顺手给单位下移动令"）。
             if sidebar_consumed && matches!(ev, Ev::Down { .. } | Ev::Up { .. }) {
@@ -690,6 +702,7 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
             ui.slot,
             ui.spectator,
             ui.active_tab,
+            &last_obs.as_ref().map(|o| o.pending_placement.clone()).unwrap_or_default(),
             lang,
             cjk_font.as_ref(),
         );
@@ -778,6 +791,7 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene, lang: l10n::Lan
         scene.ui.slot,
         scene.ui.spectator,
         scene.ui.active_tab,
+        scene.obs.map(|o| o.pending_placement.as_slice()).unwrap_or(&[]),
         lang,
         cjk_font,
     );
