@@ -6,9 +6,9 @@
 //! 边界口径（controller 裁定）：`2^53` 通过、`2^53 + 1` 报错。
 
 use protocol::types::{
-    CommandKind, ConstructionView, EconomySummary, EndStateView, EntityView, Fixed, GridPos, Handshake, Observation,
-    OutcomeView, PlayerCommand, PlayerResultView, ProductionCategory, QueueItemView, ReasonView,
-    Role, VerdictView,
+    CommandKind, ConstructionView, EconomySummary, EndStateView, EntityView, Fixed, GridPos, Handshake,
+    Observation, OreCellView, OutcomeView, PlayerCommand, PlayerResultView, ProductionCategory,
+    QueueItemView, ReasonView, Role, VerdictView,
 };
 
 /// 2^53：世界量整数允许的最大绝对值。
@@ -227,6 +227,7 @@ fn test_message_roundtrip_all_core_types() {
         },
         production: vec![],
         pending_placement: vec![],
+        ore: vec![OreCellView { x: 3, y: 4, amount: 500 }],
         spectator_economy: Some(vec![
             (0, EconomySummary { funds: 5000, power_supply: 100, power_demand: 40 }),
             (1, EconomySummary { funds: 700, power_supply: 0, power_demand: 0 }),
@@ -341,6 +342,7 @@ fn test_observation_production_and_end_frame_contract() {
             },
         ],
         pending_placement: vec![4, 3],
+        ore: vec![OreCellView { x: 6, y: 7, amount: 250 }],
         spectator_economy: None,
         end_state: Some(EndStateView {
             outcome: OutcomeView::Winner(0),

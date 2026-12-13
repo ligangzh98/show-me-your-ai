@@ -94,11 +94,6 @@ impl Camera {
         self.y = iso.cy;
     }
 
-    /// 缩放（以屏幕中心为锚，倍率 > 1 = 放大）。
-    pub fn zoom_by(&mut self, factor: f32) {
-        self.zoom = (self.zoom * factor).clamp(6.0, 96.0);
-    }
-
     /// 相机中心钳进地图范围（等轴下按地图包围盒放宽 —— 菱形四角会伸出）。
     pub fn clamp_to_map(&mut self, map_w: u32, map_h: u32, screen: (f32, f32)) {
         let w = map_w as f32;
@@ -335,8 +330,6 @@ pub enum Ev {
     Down { x: f32, y: f32, right: bool },
     /// 松开。
     Up { x: f32, y: f32, right: bool },
-    /// 滚轮（正 = 放大）。
-    Wheel(f32),
     /// 字母键（小写）。
     Key(char),
     /// 数字键 1..9（选编队）。
@@ -525,11 +518,6 @@ impl UiState {
                         self.camera.clamp_to_map(view.map.w, view.map.h, view.screen);
                     }
                 }
-                Vec::new()
-            }
-            Ev::Wheel(d) => {
-                self.camera.zoom_by(1.1f32.powf(d));
-                self.camera.clamp_to_map(view.map.w, view.map.h, view.screen);
                 Vec::new()
             }
             Ev::Down { x, y, right } => self.on_down(view, x, y, right),

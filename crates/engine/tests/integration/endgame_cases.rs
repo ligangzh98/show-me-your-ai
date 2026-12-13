@@ -188,9 +188,13 @@ mod observe {
     // =======================================================================
 
     /// `test_observation_contains_no_spatial_aggregation`：`Observation` 序列化
-    /// JSON 键集恰为「实体列表 + 经济摘要」（旁观另加 `spectator_economy`），
-    /// **无** occupancy/minimap/grid 之类聚合面字段（设计明文：Bot 想聚合只能
-    /// 自己算）。
+    /// JSON 键集恰为「实体列表 + 己方生产面 + 经济摘要 + **矿脉地形**」
+    /// （旁观另加 `spectator_economy`），**无** occupancy/minimap/grid 之类
+    /// 聚合面字段（设计明文：Bot 想聚合只能自己算）。
+    ///
+    /// 注意 `ore` 不是聚合面：矿脉是**地形**（双方都看得见、客户端本地也有初始图），
+    /// 下发的是「剩余储量」稀疏列表——不含任何单位/占领/聚合格，缺了它客户端
+    /// 就无法表现「采空」（本测试的禁词表仍把 minimap/occupancy 等列为红线）。
     #[test]
     fn test_observation_contains_no_spatial_aggregation() {
         let world = world();
@@ -203,8 +207,9 @@ mod observe {
         assert_eq!(
             key_set(&serde_json::to_value(&player).expect("序列化不应失败")),
             keys([
-                "tick", "you", "entities", "economy", "production", "pending_placement", "id",
-                "owner", "kind", "pos_x", "pos_y", "hp", "funds", "power_supply", "power_demand",
+                "tick", "you", "entities", "economy", "production", "pending_placement", "ore",
+                "id", "owner", "kind", "pos_x", "pos_y", "hp", "funds", "power_supply",
+                "power_demand",
             ]),
             "参赛观察只含实体列表 + 己方生产面 + 经济摘要"
         );
@@ -213,8 +218,8 @@ mod observe {
             key_set(&serde_json::to_value(&god).expect("序列化不应失败")),
             keys([
                 "tick", "you", "entities", "economy", "spectator_economy", "production",
-                "pending_placement", "id", "owner", "kind", "pos_x", "pos_y", "hp", "funds",
-                "power_supply", "power_demand",
+                "pending_placement", "ore", "id", "owner", "kind", "pos_x", "pos_y", "hp",
+                "funds", "power_supply", "power_demand",
             ]),
             "旁观观察只多一个全场经济，无任何聚合面"
         );

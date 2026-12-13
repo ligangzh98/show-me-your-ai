@@ -159,6 +159,7 @@ fn test_echo_bot_seq_strictly_increasing() {
         economy: engine::EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
         production: vec![],
         pending_placement: vec![],
+        ore: vec![],
         spectator_economy: None,
         end_state: None,
         delta: None,

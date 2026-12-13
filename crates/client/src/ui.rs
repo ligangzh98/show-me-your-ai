@@ -172,6 +172,7 @@ pub fn draw_sidebar(
     obs: Option<&Observation>,
     rules: &Ruleset,
     map: &MapData,
+    ore: &[u32],
     cam: &crate::input::Camera,
     viewer: PlayerId,
     spectator: bool,
@@ -195,7 +196,7 @@ pub fn draw_sidebar(
     for gy in 0..map.h {
         for gx in 0..map.w {
             let idx = (gy * map.w + gx) as usize;
-            let col = if map.ore[idx] > 0 {
+            let col = if ore.get(idx).copied().unwrap_or(0) > 0 {
                 c(art::ORE[1])
             } else if map.walk[idx] == 0 {
                 c(art::ROCK[1])
@@ -562,7 +563,7 @@ pub fn settings_button_rect() -> (f32, f32, f32, f32) {
 /// 设置面板矩形（居中于游戏区，不压侧栏）。
 pub fn settings_panel_rect() -> (f32, f32, f32, f32) {
     let (sw, sh) = (screen_width(), screen_height());
-    let (w, h) = (400.0f32, 238.0f32);
+    let (w, h) = (400.0f32, 330.0f32);
     ((sw - SIDEBAR_W - w) / 2.0, (sh - h) / 2.0, w, h)
 }
 
@@ -586,6 +587,33 @@ fn speed_label(permille: u64) -> String {
     }
 }
 
+/// 缩放档位（像素 / 格）：远 / 标准 / 近 / 很近。
+pub const ZOOM_STEPS: [f32; 4] = [32.0, 48.0, 64.0, 80.0];
+
+fn zoom_label(i: usize, zh: bool) -> &'static str {
+    match (i, zh) {
+        (0, true) => "远",
+        (0, false) => "FAR",
+        (1, true) => "标准",
+        (1, false) => "STD",
+        (2, true) => "近",
+        (2, false) => "NEAR",
+        (3, true) => "很近",
+        (3, false) => "CLOSE",
+        _ => "",
+    }
+}
+
+/// 缩放按钮矩形（与绘制共用）。
+pub fn zoom_button_rects() -> [(f32, (f32, f32, f32, f32)); 4] {
+    let (px, py, _pw, _ph) = settings_panel_rect();
+    let mut out = [(0.0f32, (0.0, 0.0, 0.0, 0.0)); 4];
+    for (i, z) in ZOOM_STEPS.iter().enumerate() {
+        out[i] = (*z, (px + 16.0 + i as f32 * 92.0, py + 192.0, 84.0, 40.0));
+    }
+    out
+}
+
 /// 侧栏底部「设置 / 游戏速度」按钮。
 pub fn draw_settings_button(open: bool, lang: Lang, font: Option<&Font>) {
     let (x, y, w, h) = settings_button_rect();
@@ -603,7 +631,13 @@ pub fn draw_settings_button(open: bool, lang: Lang, font: Option<&Font>) {
 }
 
 /// 设置面板：压暗背景 + 游戏速度按钮组 + 提示。
-pub fn draw_settings_panel(open: bool, speed_permille: u64, lang: Lang, font: Option<&Font>) {
+pub fn draw_settings_panel(
+    open: bool,
+    speed_permille: u64,
+    zoom: f32,
+    lang: Lang,
+    font: Option<&Font>,
+) {
     if !open {
         return;
     }
@@ -658,12 +692,46 @@ pub fn draw_settings_panel(open: bool, speed_permille: u64, lang: Lang, font: Op
             draw_rectangle_lines(bx, by, bw, bh, 2.0, c(0x5ac86e));
         }
     }
+    // 缩放行（滚轮缩放已关闭，统一在这里调）
+    l10n::text(
+        font,
+        if lang.zh() { "缩放" } else { "ZOOM" },
+        px + 16.0,
+        py + 162.0,
+        15.0,
+        c(TEXT_DIM),
+    );
+    for (i, (z, (bx, by, bw, bh))) in zoom_button_rects().into_iter().enumerate() {
+        let active = (zoom - z).abs() < 1.0;
+        let hot = mx >= bx && mx <= bx + bw && my >= by && my <= by + bh;
+        panel(
+            bx,
+            by,
+            bw,
+            bh,
+            if active { 0x33403a } else if hot { 0x222a31 } else { 0x1b2126 },
+            !active,
+        );
+        let label = zoom_label(i, lang.zh());
+        let dim = l10n::measure(font, label, 15.0);
+        l10n::text(
+            font,
+            label,
+            bx + (bw - dim.width) / 2.0,
+            by + 26.0,
+            15.0,
+            c(if active { 0x8ae09a } else { TEXT }),
+        );
+        if active {
+            draw_rectangle_lines(bx, by, bw, bh, 2.0, c(0x5ac86e));
+        }
+    }
     let hint = if lang.zh() {
         "更快 = 生产 / 移动 / 战斗整体按倍数推进（全场同一倍速）"
     } else {
         "Faster = production / movement / combat all advance faster"
     };
-    l10n::text(font, hint, px + 16.0, py + 162.0, 12.5, c(TEXT_DIM));
+    l10n::text(font, hint, px + 16.0, py + 258.0, 12.5, c(TEXT_DIM));
     let close = if lang.zh() {
         "点击框外 / F2 / Esc 关闭"
     } else {
@@ -776,6 +844,7 @@ mod tests {
             economy: EconomySummary { funds: 10_000, power_supply: 0, power_demand: 0 },
             production: vec![],
             pending_placement: vec![],
+            ore: vec![],
             spectator_economy: None,
             end_state: None,
             delta: None,

@@ -41,8 +41,8 @@
 //!   [`Observation::production`]（仅己方）。
 
 use protocol::{
-    ConstructionView, EconomySummary, EndStateView, EntityView, Observation, OutcomeView, PlayerId,
-    PlayerResultView, ProductionCategory, QueueItemView, ReasonView, Role, VerdictView,
+    ConstructionView, EconomySummary, EndStateView, EntityView, Observation, OreCellView, OutcomeView,
+    PlayerId, PlayerResultView, ProductionCategory, QueueItemView, ReasonView, Role, VerdictView,
 };
 
 use crate::engine::Engine;
@@ -122,6 +122,7 @@ pub fn build_observation(
             economy: economy_of(viewer),
             production: own_production(world, viewer),
             pending_placement: own_pending_placement(world, viewer),
+            ore: ore_view(world),
             spectator_economy: None,
             end_state: None,
             delta: None,
@@ -136,6 +137,7 @@ pub fn build_observation(
             economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
             production: Vec::new(),
             pending_placement: Vec::new(),
+            ore: ore_view(world),
             spectator_economy: Some(
                 world.players.keys().map(|&p| (p, economy_of(p))).collect(),
             ),
@@ -240,6 +242,21 @@ impl Engine {
         obs.end_state = self.end_state().map(end_state_view);
         obs
     }
+}
+
+/// 矿脉剩余储量（稀疏：只列 > 0 的格；`BTreeMap` 键序 `(x, y)` 升序，确定性）。
+fn ore_view(world: &WorldState) -> Vec<OreCellView> {
+    world
+        .map
+        .ore_amounts
+        .iter()
+        .filter(|(_, a)| **a > 0)
+        .map(|(&(x, y), &amount)| OreCellView {
+            x: x.max(0) as u32,
+            y: y.max(0) as u32,
+            amount: u64::from(amount),
+        })
+        .collect()
 }
 
 /// 单实体观察（**战况字段**：id/归属/条目/位置/血量/在建进度；经济类字段不在此、

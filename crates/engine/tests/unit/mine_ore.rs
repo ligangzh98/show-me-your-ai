@@ -608,6 +608,13 @@ fn test_real_map_ore_can_be_mined_out() {
 
     let cfg = EngineConfig::default();
     let mut engine = Engine::new_with_world(cfg, world, md, r).expect("预置世界应可开局");
+
+    // 观察面：矿脉储量（地形）必须下发——客户端据此把采空的矿擦掉。
+    let ore_total = |e: &Engine| -> u64 {
+        e.observation(0, engine::Role::Player).ore.iter().map(|c| c.amount).sum()
+    };
+    assert_eq!(ore_total(&engine), 3_600, "观察面矿脉总量 = 地图初始（36 格 × 100）");
+
     let mut ticks = 0u64;
     while !engine.world().map.ore_amounts.is_empty() {
         engine.step();
@@ -615,11 +622,13 @@ fn test_real_map_ore_can_be_mined_out() {
         assert!(ticks < 20_000, "采空验证超时（真地图真实行程 + 缩小矿量应在 2 万 tick 内采空）");
     }
     // 采空后继续跑：矿车停采、矿量保持 0、已入账资金不再增长。
+    assert!(ore_total(&engine) < 3_600, "采过矿后观察面储量必须减少");
     let funds_after_depletion = engine.world().players[&0].funds;
     for _ in 0..200 {
         engine.step();
     }
     assert!(engine.world().map.ore_amounts.is_empty(), "采空后不得再生（默认不再生）");
+    assert_eq!(ore_total(&engine), 0, "采空后观察面矿列表为空（客户端此时全图无矿）");
     assert_eq!(engine.world().players[&0].funds, funds_after_depletion, "采空后不得再入账");
     assert!(funds_after_depletion > 0, "采空前必须已真实卸货入账（实际 {funds_after_depletion}）");
     assert_eq!(funds_after_depletion, 7 * i64::from(CAPACITY), "缩小矿量 3600 = 7 车满载 + 余 100");

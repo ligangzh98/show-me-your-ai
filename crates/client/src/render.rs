@@ -29,6 +29,9 @@ pub struct Scene<'a> {
     pub obs: Option<&'a Observation>,
     /// 本地静态地图。
     pub map: &'a MapData,
+    /// **当前矿脉剩余储量**（行主序，长度 = w×h；来源 = 观察面 `Observation::ore`，
+    /// 采空即 0）。用它画矿，而不是静态 `map.ore`——否则采完矿地图看不出来。
+    pub ore: &'a [u32],
     /// 本地静态规则表。
     pub rules: &'a Ruleset,
     /// 输入层状态（相机/选择/放置/生产单）。
@@ -83,7 +86,7 @@ pub fn draw(scene: &Scene) {
 
 /// 地面：等轴菱形格（可走/可建/矿脉/水），带网格线与矿脉颗粒。
 fn draw_ground(scene: &Scene) {
-    let Scene { map, ui, .. } = scene;
+    let Scene { map, ui, ore, .. } = scene;
     let (sw, sh) = (screen_width(), screen_height());
     let iso = ui.camera.iso();
     let (vx0, vy0, vx1, vy1) = ui.camera.view_world_rect((sw, sh));
@@ -96,7 +99,7 @@ fn draw_ground(scene: &Scene) {
     for cy in cy0..cy1 {
         for cx in cx0..cx1 {
             let idx = (cy as u32 * map.w + cx as u32) as usize;
-            let color = if map.ore[idx] > 0 {
+            let color = if ore.get(idx).copied().unwrap_or(0) > 0 {
                 let k = ((cx * 7 + cy * 3) % 3) as usize;
                 art::c(art::ORE[1 + (k.min(1))])
             } else if map.walk[idx] == 0 {
@@ -119,10 +122,16 @@ fn draw_ground(scene: &Scene) {
             draw_triangle(Vec2::new(p0.0, p0.1), Vec2::new(p2.0, p2.1), Vec2::new(p3.0, p3.1), color);
             draw_line(p0.0, p0.1, p1.0, p1.1, 1.0, grid);
             draw_line(p1.0, p1.1, p2.0, p2.1, 1.0, grid);
-            // 矿脉颗粒
-            if map.ore[idx] > 0 {
-                for (dx, dy) in [(-9.0, 0.0), (3.0, -5.0), (8.0, 4.0), (-3.0, 6.0)] {
-                    draw_circle(p0.0 + dx, p0.1 + dy, 1.2, art::c(art::ORE[0]));
+            // 矿脉颗粒：按**剩余比例**决定留几颗（越采越秃，采空即全消失）
+            let remain = ore.get(idx).copied().unwrap_or(0);
+            if remain > 0 {
+                let init = map.ore.get(idx).copied().unwrap_or(remain).max(1);
+                let frac = (remain as f32 / init as f32).clamp(0.0, 1.0);
+                let dots = [(-9.0, 0.0), (3.0, -5.0), (8.0, 4.0), (-3.0, 6.0)];
+                for (i, (dx, dy)) in dots.iter().enumerate() {
+                    if ((i as f32) + 0.5) / 4.0 <= frac {
+                        draw_circle(p0.0 + dx, p0.1 + dy, 1.2, art::c(art::ORE[0]));
+                    }
                 }
             }
         }

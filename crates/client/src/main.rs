@@ -667,6 +667,8 @@ async fn run(
     let mut prev_funds: Option<i64> = None;
     let mut announced_end = false;
     let mut last_obs: Option<Observation> = None;
+    // 矿脉剩余储量（行主序）：初值取静态地图，之后每帧由观察面 `Observation::ore` 覆盖。
+    let mut ore_now: Vec<u32> = map.ore.clone();
     let mut framed_once = false;
     let mut shot_banner_done = false;
     let demo_start = Instant::now();
@@ -685,6 +687,16 @@ async fn run(
             // 不必只看到 CONNECTION CLOSED。
             if let Some(wire) = &o.end_state {
                 *net.end.lock().expect("end 锁") = Some(end_from_wire(wire));
+            }
+            // 矿脉储量以观察面为准（稀疏列表 → 行主序缓冲；采空格自然归零）。
+            for v in ore_now.iter_mut() {
+                *v = 0;
+            }
+            for cell in &o.ore {
+                let idx = cell.y as usize * map.w as usize + cell.x as usize;
+                if let Some(slot) = ore_now.get_mut(idx) {
+                    *slot = cell.amount.min(u32::MAX as u64) as u32;
+                }
             }
             last_obs = Some(o);
         }
@@ -728,6 +740,17 @@ async fn run(
                             a.play(&a.click);
                         }
                         let _ = net.cmd_tx.send(cmd);
+                    }
+                    break;
+                }
+            }
+            // 缩放（本地渲染参数，不需要指令）：设置面板里的四档
+            for (zoom, r) in ui::zoom_button_rects() {
+                if inside(r) {
+                    ui.camera.zoom = zoom;
+                    ui.camera.clamp_to_map(map.w, map.h, screen);
+                    if let Some(a) = sfx.as_ref() {
+                        a.play(&a.click);
                     }
                     break;
                 }
@@ -1020,6 +1043,7 @@ async fn run(
         let scene = Scene {
             obs: last_obs.as_ref(),
             map: &map,
+            ore: &ore_now,
             rules: &rules,
             ui: &ui,
             facings: &facings,
@@ -1044,6 +1068,7 @@ async fn run(
             scene.obs,
             scene.rules,
             scene.map,
+            scene.ore,
             &scene.ui.camera,
             ui.slot,
             ui.spectator,
@@ -1058,6 +1083,7 @@ async fn run(
         ui::draw_settings_panel(
             ui.settings_open,
             ui.speed_permille,
+            ui.camera.zoom,
             lang,
             cjk_font.as_ref(),
         );
@@ -1089,10 +1115,7 @@ fn collect_events() -> Vec<Ev> {
             evs.push(Ev::Up { x: mx, y: my, right });
         }
     }
-    let (_, wy) = mouse_wheel();
-    if wy != 0.0 {
-        evs.push(Ev::Wheel(wy));
-    }
+    // 滚轮缩放已关闭（缩放改到设置面板 F2）：这里不再产生 Wheel 事件。
     if is_key_pressed(KeyCode::Escape) {
         evs.push(Ev::Esc);
     }
@@ -1140,6 +1163,7 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene, lang: l10n::Lan
         scene.obs,
         scene.rules,
         scene.map,
+        scene.ore,
         &scene.ui.camera,
         scene.ui.slot,
         scene.ui.spectator,
@@ -1154,6 +1178,7 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene, lang: l10n::Lan
     ui::draw_settings_panel(
         scene.ui.settings_open,
         scene.ui.speed_permille,
+        scene.ui.camera.zoom,
         lang,
         cjk_font,
     );

@@ -158,6 +158,18 @@ pub struct EntityView {
     pub constructing: Option<ConstructionView>,
 }
 
+/// 一格矿脉的剩余储量（**地形数据**，不是单位/经济聚合）。
+///
+/// 观察面（[`Observation::ore`]）按稀疏列表下发：只列 `amount > 0` 的格。
+/// 客户端据此渲染矿脉与「采空枯竭」；Bot 可忽略。
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Copy)]
+pub struct OreCellView {
+    pub x: u32,
+    pub y: u32,
+    #[serde(with = "crate::serde_int::strict_int")]
+    pub amount: u64,
+}
+
 /// 经济摘要（**经济类字段只填己方**，见 [`Observation`] 字段级信息分级）。
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 pub struct EconomySummary {
@@ -284,6 +296,11 @@ pub struct Observation {
     /// 缺键 = 空（旧宿主兼容；新宿主总是序列化该键）。
     #[serde(default)]
     pub pending_placement: Vec<ItemId>,
+    /// **矿脉剩余储量（稀疏地形面）**：只列 `amount > 0` 的格，键序 `(x, y)` 升序。
+    /// 与静态地图不同——矿车采集会逐 tick 递减、采空即从列表消失（客户端擦掉矿）。
+    /// 这是**地形**数据（谁都能看见的矿），不是小地图/占领聚合面。
+    #[serde(default)]
+    pub ore: Vec<OreCellView>,
     /// Spectator 全场经济（每席位一份 = `(席位, 该席位经济摘要)`，`PlayerId`
     /// 升序）；参赛席位恒 `None`。缺省 = `None`（跨语言对手写 JSON 友好；
     /// `None` 不序列化该键，旧线格式逐字节兼容）。
