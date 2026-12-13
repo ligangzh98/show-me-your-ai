@@ -5,6 +5,8 @@
 //! 用法：`tcp_host [--listen <host:port>] [--seats <n>] --seed <u64> --ticks <N>`
 //! `\t--log <out.ndjson> [--map <map.toml>] [--fast]`
 //!
+//! `--ticks <N>` 是**上限**：终局提前收束时实际跑的 tick 更少（见输出 `ticks`）。
+//!
 //! `--map <path>` 同 headless 口径（`<root>/maps/<name>.toml` + 同数据根
 //! `factions/first.toml`）；缺省空地图/空规则（M0 兼容，进程外对局请给真图）。
 //! `--fast` 快跑不限速（缺省按墙钟 `tick_hz` 实时节拍）。
@@ -107,7 +109,7 @@ fn main() -> ExitCode {
                 summary.hashes.last().map(hex).unwrap_or_else(|| "none".to_string());
             println!("final_hash: {final_hash}");
             match &summary.end_state {
-                Some(end) => println!("end_state: {end:?}"),
+                Some(end) => println!("{}", engine::describe_end_state(end)),
                 None => println!("end_state: none"),
             }
             ExitCode::SUCCESS

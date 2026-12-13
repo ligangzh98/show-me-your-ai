@@ -16,6 +16,9 @@ cargo run -p client -- --connect <host:port> --map data/maps/duel_64.toml
 
 # 上帝视角旁观（只读；客户端隐藏/禁用指令输入，永不发指令）
 cargo run -p client -- --embedded --spectate --echo-bots 2
+
+# TCP 连宿主旁观（--connect --spectate 已支持：宿主接受旁观席位）
+cargo run -p client -- --connect 127.0.0.1:9000 --spectate --map data/maps/duel_64.toml
 ```
 
 | 旗标 | 说明 |
@@ -24,7 +27,7 @@ cargo run -p client -- --embedded --spectate --echo-bots 2
 | `--embedded` | 内嵌宿主（显式写法，同缺省） |
 | `--map <map.toml>` | 地图 TOML（缺省 `data/maps/duel_64.toml`；同数据根 `factions/first.toml` 装规则表） |
 | `--slot <u8>` | 席位（缺省 0；`--spectate` 缺省 8，避免与参赛席位撞号） |
-| `--spectate` | 旁观（只读） |
+| `--spectate` | 旁观（只读）；TCP `--connect --spectate` 可用——宿主接受旁观席位，**席位号须 ≥ 参赛席位数**（独立编号，缺省 8） |
 | `--seed <u64>` | 内嵌宿主种子（缺省 1） |
 | `--echo-bots <n>` | 内嵌宿主 echo 对手席位数（缺省 1） |
 | `--demo` | 冒烟自检脚本（合成输入走同一条输入路径，逐步打印 trace 后自动退出） |

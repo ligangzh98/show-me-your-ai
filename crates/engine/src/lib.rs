@@ -67,4 +67,7 @@ pub use state::{
 };
 pub use tcp_host::run_tcp_host;
 pub use verdict::rout::has_build_means;
-pub use verdict::{evaluate, timeout_score, EndState, Outcome, PlayerResult, Reason, Verdict};
+pub use verdict::{
+    describe_end_state, evaluate, result_label, timeout_score, EndState, Outcome, PlayerResult,
+    Reason, Verdict,
+};

@@ -3,6 +3,8 @@
 //!
 //! 用法：`headless --seed <u64> --ticks <N> --log <out.ndjson> [--map <map.toml>]`
 //!
+//! `--ticks <N>` 是**上限**：终局提前收束时实际跑的 tick 更少（见摘要 `ticks`）。
+//!
 //! `--map <path>`（决议 4）：加载 `<path>` 地图 TOML + 同数据根
 //! `factions/first.toml` 阵营规则表（`data/maps/duel_64.toml` →
 //! `data/factions/first.toml`）；缺省仍空地图/空规则（M0 兼容）。
@@ -72,7 +74,7 @@ fn main() -> ExitCode {
             // 终局裁决（③ 唯一评估点产物）：已终局打印顶层摘要 + 每席位结果；
             // `none` = 跑完 ticks 仍未终局。
             match &summary.end_state {
-                Some(end) => println!("end_state: {end:?}"),
+                Some(end) => println!("{}", engine::describe_end_state(end)),
                 None => println!("end_state: none"),
             }
             ExitCode::SUCCESS

@@ -16,7 +16,7 @@
 use macroquad::prelude::*;
 
 use engine::ruleset::{ItemCategory, Ruleset};
-use engine::{EndState, MapData, Outcome, Reason, Verdict};
+use engine::{EndState, MapData, Outcome, Verdict};
 use protocol::{EntityView, Observation, PlayerId, ProductionCategory};
 
 use crate::input::{
@@ -58,23 +58,6 @@ fn owner_color(owner: PlayerId, me: PlayerId, spectator: bool) -> Color {
         Color::new(0.95, 0.30, 0.30, 1.0) // 敌方：红
     } else {
         Color::new(0.55, 0.55, 0.55, 1.0) // 中立/未知：灰
-    }
-}
-
-fn reason_str(r: Reason) -> &'static str {
-    match r {
-        Reason::Rout => "Rout",
-        Reason::Timeout => "Timeout",
-        Reason::Resign => "Resign",
-        Reason::Disconnect => "Disconnect",
-    }
-}
-
-fn verdict_str(v: Verdict) -> &'static str {
-    match v {
-        Verdict::Win => "WIN",
-        Verdict::Lose => "LOSE",
-        Verdict::Draw => "DRAW",
     }
 }
 
@@ -409,10 +392,9 @@ fn draw_banner(scene: &Scene) {
         let y = sh / 2.0 - 20.0 + i as f32 * 32.0;
         draw_text(
             &format!(
-                "seat {}: {}  (reason: {})",
+                "seat {}: {}",
                 seat,
-                verdict_str(res.verdict),
-                reason_str(res.reason)
+                engine::result_label(res.verdict, res.reason)
             ),
             sw / 2.0 - 280.0,
             y,

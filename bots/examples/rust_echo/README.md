@@ -17,35 +17,47 @@
 
 ## 用法 A：内存直连（集成测试主路径，不起真实 TCP）
 
+观察帧由**宿主侧**每 tick 推入席位队列（`Engine::push_observation`），
+内存连接 `recv_obs` 出队；指令入本地 FIFO，宿主侧 `flush_to` 提交进引擎。
+
 ```rust
 use bot_sdk::{connect_memory, EchoBot};
-use engine::{Engine, EngineConfig, MapState, Ruleset, Session};
+use engine::{m0_map, m0_rules, Engine, EngineConfig, Session};
 
-let mut engine = Engine::new(
-    EngineConfig::default(), 0xDEAD_BEEF, MapState { cells: vec![] }, Ruleset::default(),
-)?;
-let mut conn = connect_memory(&mut engine, Session::bot_player(0))?;
+let mut engine = Engine::new(EngineConfig::default(), 0xDEAD_BEEF, m0_map(), m0_rules())?;
+let seat = Session::bot_player(0);
+let mut conn = connect_memory(&mut engine, seat.clone())?;
 let mut bot = EchoBot::new(0);
-// 每 tick：收观察 → 出指令 → 宿主侧提交 → 步进
-let obs = conn.recv_obs()?;          // 占位帧（Task 18 填实真观察源）
-conn.send(bot.reply(&obs))?;         // 无害 Stop
-conn.flush_to(&mut engine)?;         // 宿主侧 Engine::submit（会话校验同 TCP 路径）
+
+// 宿主生产者：开局首帧 + 每 tick step() 后推帧（满则丢新帧、模拟不阻塞）。
+let obs = engine.observation(seat.slot, seat.role.clone());
+engine.push_observation(&seat.obs_queue, obs);
+
+// 消费侧：出队观察 → 出指令 → 宿主提交 → 步进。
+let obs = conn.recv_obs()?.expect("宿主已推帧");
+conn.send(bot.reply(&obs))?; // 无害 Stop
+conn.flush_to(&mut engine)?; // 宿主侧 Engine::submit（会话校验同 TCP 路径）
 engine.step();
 ```
 
 ## 用法 B：真实 TCP（手动冒烟）
 
 ```sh
+# 宿主（另一个终端；--seats 1 缺省空图示例）
+cargo run -p engine --bin tcp_host -- --listen 127.0.0.1:9999 --seats 1 \
+  --seed 7 --ticks 200 --log /tmp/echo.ndjson --fast
+
+# Bot
 cargo run -p bot_sdk --bin echo_bot -- --addr 127.0.0.1:9999 --slot 0
 ```
 
 连接后先交换握手（`Handshake` 逐字段校验，不符拒连），随后每收到一行观察
 JSON 就回一行指令 JSON，对端关闭即正常退出。
 
-> **M0 状态**：宿主侧 TCP 监听属 Task 22（`--bots`/`--map` 旗标 Task 13/22 再加），
-> 当前无头宿主（`crates/engine/src/bin/headless.rs`）只接 `--seed --ticks --log`
-> 并跑 0 个 Bot；本命令需与宿主 TCP 侧配套后方可手动冒烟。确定性链路
-> （收观察→发指令→进日志→回放逐 tick 哈希一致）的验收在
+> **宿主状态**：`tcp_host` 已实现（`crates/engine/src/tcp_host.rs`）。缺省空图
+> （`m0_map`/`m0_rules`）下 echo_bot 的握手哈希与实际地图哈希不一致会拒连；
+> 真实对局请用 `--map data/maps/duel_64.toml` 并让 Bot 从同一数据表生成握手。
+> 确定性链路（收观察→发指令→进日志→回放逐 tick 哈希一致）的自动化验收在
 > `crates/engine/tests/integration/headless.rs`（M0 验收闸）。
 
 [`Observation`]: https://docs.rs/protocol  # protocol::types::Observation（本仓 crates/protocol）

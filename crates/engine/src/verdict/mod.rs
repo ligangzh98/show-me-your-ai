@@ -91,11 +91,51 @@ pub enum Outcome {
 ///
 /// `reason` = **该席位自己的败因首项**（平局双方各记各的）；胜方无自身败因，
 /// 记**终局缘由**（对手败因首项，或 [`Reason::Timeout`] 计分终局）——
-/// 不丢对手败因，日志与回放语义完整。
+/// 不丢对手败因，日志与回放语义完整。**打印层勿把胜方 `reason` 当成本方败因**：
+/// 用 [`result_label`] / [`describe_end_state`] 生成「WIN (opponent resigned)」
+/// 这类明确措辞。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PlayerResult {
     pub verdict: Verdict,
     pub reason: Reason,
+}
+
+/// 单席位结果的展示标签（打印层统一口径）：胜方 reason 明确标为对手败因/超时。
+pub fn result_label(verdict: Verdict, reason: Reason) -> String {
+    match verdict {
+        Verdict::Win => match reason {
+            Reason::Rout => "WIN (opponent routed)".to_string(),
+            Reason::Resign => "WIN (opponent resigned)".to_string(),
+            Reason::Disconnect => "WIN (opponent disconnected)".to_string(),
+            Reason::Timeout => "WIN (timeout score)".to_string(),
+        },
+        Verdict::Lose => match reason {
+            Reason::Rout => "LOSE (routed)".to_string(),
+            Reason::Resign => "LOSE (resigned)".to_string(),
+            Reason::Disconnect => "LOSE (disconnected)".to_string(),
+            Reason::Timeout => "LOSE (timeout score)".to_string(),
+        },
+        Verdict::Draw => match reason {
+            Reason::Rout => "DRAW (mutual rout)".to_string(),
+            Reason::Resign => "DRAW (resign)".to_string(),
+            Reason::Disconnect => "DRAW (disconnect)".to_string(),
+            Reason::Timeout => "DRAW (timeout)".to_string(),
+        },
+    }
+}
+
+/// 终局摘要的单行展示（bin 输出用）：`end_state: winner seat 0; seat 0: WIN
+/// (opponent resigned); seat 1: LOSE (resigned)`。
+pub fn describe_end_state(end: &EndState) -> String {
+    let outcome = match end.outcome {
+        Outcome::Winner(slot) => format!("winner seat {slot}"),
+        Outcome::Draw => "draw".to_string(),
+    };
+    let mut out = format!("end_state: {outcome}");
+    for (seat, r) in &end.detail {
+        out.push_str(&format!("; seat {seat}: {}", result_label(r.verdict, r.reason)));
+    }
+    out
 }
 
 /// 终局事件：顶层摘要 + 每席位结果（键 = 对局席位，**只含对局席位**）。
@@ -105,4 +145,33 @@ pub struct EndState {
     pub outcome: Outcome,
     /// 每席位结果（`BTreeMap` 键序稳定）。
     pub detail: BTreeMap<PlayerId, PlayerResult>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 打印层口径：胜方 reason 不是本方败因——必须明确标为「对手败因」。
+    #[test]
+    fn test_winner_reason_labels_are_explicit() {
+        assert_eq!(result_label(Verdict::Win, Reason::Resign), "WIN (opponent resigned)");
+        assert_eq!(result_label(Verdict::Win, Reason::Rout), "WIN (opponent routed)");
+        assert_eq!(
+            result_label(Verdict::Win, Reason::Disconnect),
+            "WIN (opponent disconnected)"
+        );
+        assert_eq!(result_label(Verdict::Lose, Reason::Resign), "LOSE (resigned)");
+        assert_eq!(result_label(Verdict::Draw, Reason::Rout), "DRAW (mutual rout)");
+        let end = EndState {
+            outcome: Outcome::Winner(0),
+            detail: BTreeMap::from([
+                (0, PlayerResult { verdict: Verdict::Win, reason: Reason::Resign }),
+                (1, PlayerResult { verdict: Verdict::Lose, reason: Reason::Resign }),
+            ]),
+        };
+        assert_eq!(
+            describe_end_state(&end),
+            "end_state: winner seat 0; seat 0: WIN (opponent resigned); seat 1: LOSE (resigned)"
+        );
+    }
 }
