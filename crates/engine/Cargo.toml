@@ -1,6 +1,6 @@
 [package]
 name = "engine"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -14,6 +14,8 @@ toml = "0.8"
 # engine）——cargo 支持 dev-dep 环，仅测试目标使用，不进库依赖图。
 [dev-dependencies]
 bot_sdk = { path = "../bot_sdk" }
+# Task 22 M3 集成用例：内存内接入官方 Bot 大脑（同 dev-dep 环口径，仅测试目标）。
+official = { path = "../../bots/official" }
 
 # tests/ 子目录不会被 cargo 自动发现；规约中每个测试文件逐个声明（名字固定，勿改）。
 [[test]]

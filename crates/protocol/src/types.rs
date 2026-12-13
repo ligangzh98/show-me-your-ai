@@ -139,19 +139,95 @@ pub struct EconomySummary {
     pub power_demand: i64,
 }
 
+/// 生产类别（协议视图；与规则数据表条目 `category` 同口径）。
+///
+/// `building` → 完成进「完成未放置」、`infantry`/`vehicle` → 完成出兵。
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum ProductionCategory {
+    Building,
+    Infantry,
+    Vehicle,
+}
+
+/// 己方生产队列条目（[`Observation::production`] 元素）。
+///
+/// 进度单位 = ‰资金（引擎口径）：`progress <= total`，
+/// `total = max(cost × 1000, 1)`；全速 1000‰/tick、低电下限 250‰。
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
+pub struct QueueItemView {
+    pub item: ItemId,
+    pub category: ProductionCategory,
+    #[serde(with = "crate::serde_int::strict_int")]
+    pub progress: u64,
+    #[serde(with = "crate::serde_int::strict_int")]
+    pub total: u64,
+}
+
+/// 终局单席位结果（`win` / `lose` / `draw`）。
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum VerdictView {
+    Win,
+    Lose,
+    Draw,
+}
+
+/// 终局原因（`rout` / `timeout` / `resign` / `disconnect`）。
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasonView {
+    Rout,
+    Timeout,
+    Resign,
+    Disconnect,
+}
+
+/// 终局单席位结果视图（[`EndStateView::detail`] 值）。
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Copy)]
+pub struct PlayerResultView {
+    pub verdict: VerdictView,
+    pub reason: ReasonView,
+}
+
+/// 终局顶层摘要视图：`winner(slot)` 或 `draw`。
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum OutcomeView {
+    Winner(PlayerId),
+    Draw,
+}
+
+/// 终局帧视图（[`Observation::end_state`]）：顶层摘要 + 每席位结果。
+///
+/// `detail` 是 `(席位, 该席位 result)` 的数组（**对局席位升序**；
+/// 与 [`Observation::spectator_economy`] 同序风格，跨语言手写解码友好）。
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
+pub struct EndStateView {
+    pub outcome: OutcomeView,
+    pub detail: Vec<(PlayerId, PlayerResultView)>,
+}
+
 /// 观察消息。
 ///
-/// # 字段级信息分级（Task 18，公平性红线）
+/// # 字段级信息分级（Task 18，公平性红线；Task 22 补生产面）
 ///
 /// - [`Self::entities`]：**战况信息**——可见实体的 id/归属/条目/位置/血量
 ///   （[`EntityView`]）；敌方实体的这些字段可见（可被打的都看得见）。
 /// - [`Self::economy`]：**经济信息**——只填**己方**（资金/电力/产量），
 ///   **永不**包含敌方资金/电力/产量（设计明文）。
+/// - [`Self::production`] / [`Self::pending_placement`]：**己方生产面**——
+///   只填**己方**生产队列（类别/FIFO 序/进度）与完成未放置建筑（完成序）；
+///   参赛席位只看己方，**敌方生产队列/待放置永不外泄**；旁观无己方概念 →
+///   恒空（全图战况与全场经济分别走 `entities` / `spectator_economy`）。
 /// - [`Self::spectator_economy`]：**旁观特权**（角色权限，不是过滤开关的
 ///   副作用）——Spectator 上帝视角的全场经济（每席位一份，`PlayerId` 升序）；
 ///   参赛席位恒 `None`（`skip_serializing_if`：线上不出现该键）。
-/// - **绝无小地图/空间聚合数据**（设计明文）：本结构只有实体列表 + 经济摘要，
-///   无 occupancy/minimap/grid 等聚合面字段——Bot 想聚合只能自己算。
+/// - [`Self::end_state`]：**终局帧**——仅对局终局时 `Some`（宿主随最后一条
+///   观察下发；未终局恒 `None`、不序列化该键），客户端可显示胜负/平与
+///   每席位 `reason`，不必只看到连接关闭。
+/// - **绝无小地图/空间聚合数据**（设计明文）：本结构只有实体列表 + 经济摘要 +
+///   己方生产面，无 occupancy/minimap/grid 等聚合面字段——Bot 想聚合只能自己算。
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 pub struct Observation {
     #[serde(with = "crate::serde_int::strict_int")]
@@ -159,9 +235,20 @@ pub struct Observation {
     pub you: PlayerId,
     pub entities: Vec<EntityView>,
     pub economy: EconomySummary,
+    /// 己方生产队列（按类别升序、类别内 FIFO 序；参赛席位只看己方，
+    /// 旁观恒空）。缺键 = 空（旧宿主兼容；新宿主总是序列化该键）。
+    #[serde(default)]
+    pub production: Vec<QueueItemView>,
+    /// 己方完成未放置建筑（完成序，参赛席位只看己方，旁观恒空）。
+    /// 缺键 = 空（旧宿主兼容；新宿主总是序列化该键）。
+    #[serde(default)]
+    pub pending_placement: Vec<ItemId>,
     /// Spectator 全场经济（每席位一份 = `(席位, 该席位经济摘要)`，`PlayerId`
     /// 升序）；参赛席位恒 `None`。缺省 = `None`（跨语言对手写 JSON 友好；
     /// `None` 不序列化该键，旧线格式逐字节兼容）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spectator_economy: Option<Vec<(PlayerId, EconomySummary)>>,
+    /// 终局帧（仅终局时 `Some`；未终局不序列化该键，旧线格式兼容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_state: Option<EndStateView>,
 }

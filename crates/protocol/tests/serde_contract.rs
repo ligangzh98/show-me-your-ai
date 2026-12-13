@@ -6,8 +6,9 @@
 //! 边界口径（controller 裁定）：`2^53` 通过、`2^53 + 1` 报错。
 
 use protocol::types::{
-    CommandKind, EconomySummary, EntityView, Fixed, GridPos, Handshake, Observation,
-    PlayerCommand, Role,
+    CommandKind, EconomySummary, EndStateView, EntityView, Fixed, GridPos, Handshake, Observation,
+    OutcomeView, PlayerCommand, PlayerResultView, ProductionCategory, QueueItemView, ReasonView,
+    Role, VerdictView,
 };
 
 /// 2^53：世界量整数允许的最大绝对值。
@@ -222,10 +223,13 @@ fn test_message_roundtrip_all_core_types() {
             power_supply: 100,
             power_demand: 40,
         },
+        production: vec![],
+        pending_placement: vec![],
         spectator_economy: Some(vec![
             (0, EconomySummary { funds: 5000, power_supply: 100, power_demand: 40 }),
             (1, EconomySummary { funds: 700, power_supply: 0, power_demand: 0 }),
         ]),
+        end_state: None,
     };
     roundtrip(&obs);
 }
@@ -302,4 +306,88 @@ fn test_protocol_ints_within_53_bits() {
         serde_json::from_str::<Observation>(too_big).is_err(),
         "反序列化 2^53+1 也必须报错（|v| <= 2^53 契约）"
     );
+}
+
+/// Task 22 协议补全：己方生产队列 + 完成未放置 + 终局帧视图的线格式契约。
+///
+/// - 新字段全部走严格整数通道（`progress`/`total` 浮点/超界即拒）；
+/// - `production` 按类别/条目/进度/总量序列化，`pending_placement` 为条目数组；
+/// - 终局帧 `end_state` 携带 outcome + 每席位 result，round-trip 逐字段一致；
+/// - `end_state` 缺省不序列化（旧线格式兼容）；`production`/`pending_placement`
+///   缺键反序列化为空（旧宿主兼容）。
+#[test]
+fn test_observation_production_and_end_frame_contract() {
+    let obs = Observation {
+        tick: 42,
+        you: 0,
+        entities: vec![],
+        economy: EconomySummary { funds: 10_000, power_supply: 100, power_demand: 50 },
+        production: vec![
+            QueueItemView {
+                item: 3,
+                category: ProductionCategory::Building,
+                progress: 600_000,
+                total: 1_200_000,
+            },
+            QueueItemView {
+                item: 9,
+                category: ProductionCategory::Vehicle,
+                progress: 0,
+                total: 1_400_000,
+            },
+        ],
+        pending_placement: vec![4, 3],
+        spectator_economy: None,
+        end_state: Some(EndStateView {
+            outcome: OutcomeView::Winner(0),
+            detail: vec![
+                (0, PlayerResultView { verdict: VerdictView::Win, reason: ReasonView::Rout }),
+                (1, PlayerResultView { verdict: VerdictView::Lose, reason: ReasonView::Rout }),
+            ],
+        }),
+    };
+
+    let line = serde_json::to_string(&obs).expect("序列化不应失败");
+    assert!(!line.contains('\n'), "NDJSON 单行契约");
+    let back: Observation = serde_json::from_str(&line).expect("反序列化不应失败");
+    assert_eq!(back, obs, "roundtrip 逐字段一致");
+    assert!(line.contains("\"production\""), "生产队列键必须序列化: {line}");
+    assert!(line.contains("\"pending_placement\":[4,3]"), "待放置完成序: {line}");
+    assert!(line.contains("\"end_state\""), "终局帧键必须序列化: {line}");
+    assert!(line.contains("\"category\":\"building\""), "类别线格式小写: {line}");
+    assert!(line.contains("\"verdict\":\"win\""), "结果线格式小写: {line}");
+    assert!(line.contains("\"reason\":\"rout\""), "原因线格式小写: {line}");
+
+    // 严格整数：生产进度/总量同样禁浮点（1.0 也不行）。
+    for bad in [
+        r#"{"tick":1,"you":0,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0},"production":[{"item":3,"category":"building","progress":1.0,"total":2}],"pending_placement":[]}"#,
+        r#"{"tick":1,"you":0,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0},"production":[{"item":3,"category":"building","progress":1,"total":1.5}],"pending_placement":[]}"#,
+        r#"{"tick":1,"you":0,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0},"production":[],"pending_placement":[1.0]}"#,
+    ] {
+        assert!(serde_json::from_str::<Observation>(bad).is_err(), "浮点必须拒绝: {bad}");
+    }
+
+    // 旧宿主兼容：新字段缺键 = 空 / None（不误判为错误）。
+    let old = r#"{"tick":1,"you":0,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0}}"#;
+    let old_back: Observation = serde_json::from_str(old).expect("旧线格式应可解析");
+    assert!(old_back.production.is_empty());
+    assert!(old_back.pending_placement.is_empty());
+    assert!(old_back.end_state.is_none());
+    // 未终局不序列化 end_state（`None` 不出现该键）。
+    let no_end = Observation { end_state: None, ..old_back };
+    let no_end_line = serde_json::to_string(&no_end).expect("序列化不应失败");
+    assert!(!no_end_line.contains("end_state"), "未终局不序列化终局帧: {no_end_line}");
+
+    // 平局终局帧：outcome = "draw"。
+    let draw = EndStateView {
+        outcome: OutcomeView::Draw,
+        detail: vec![
+            (0, PlayerResultView { verdict: VerdictView::Draw, reason: ReasonView::Resign }),
+            (1, PlayerResultView { verdict: VerdictView::Draw, reason: ReasonView::Disconnect }),
+        ],
+    };
+    let draw_line = serde_json::to_string(&draw).expect("序列化不应失败");
+    assert!(draw_line.contains("\"outcome\":\"draw\""), "平局线格式: {draw_line}");
+    let draw_back: EndStateView = serde_json::from_str(&draw_line).expect("反序列化不应失败");
+    assert_eq!(draw_back, draw);
 }

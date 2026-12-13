@@ -16,7 +16,7 @@
   推向敌方（敌方坐标来自观察）。
 
 用法：
-    python3 main.py --addr 127.0.0.1:9000 --slot 1
+    python3 main.py --addr 127.0.0.1:9000 --slot 1 --meta /tmp/botmatch.handshake.json
     python3 main.py --selftest        # 编解码/握手/scale 解码自检（不连网）
 """
 

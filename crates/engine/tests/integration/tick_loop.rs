@@ -71,7 +71,10 @@ fn obs(tick: u64) -> Observation {
         you: 0,
         entities: vec![],
         economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+        production: vec![],
+        pending_placement: vec![],
         spectator_economy: None,
+        end_state: None,
     }
 }
 

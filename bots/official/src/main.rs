@@ -87,8 +87,21 @@ fn main() -> ExitCode {
             }
             // TCP 阻塞读不返回「暂无帧」（防御分支）。
             Ok(None) => continue,
-            // 对端关闭 = 正常收尾（宿主结束对局）。
+            // 对端关闭 = 正常收尾（宿主结束对局）。TCP 收尾可能表现为 EOF
+            // （`UnexpectedEnd`）或对端关闭导致的 reset/broken pipe——都是宿主
+            // 正常结束，不按失败处理。
             Err(BotError::UnexpectedEnd) => return ExitCode::SUCCESS,
+            Err(BotError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return ExitCode::SUCCESS;
+            }
             Err(e) => return fail(&e.to_string()),
         }
     }

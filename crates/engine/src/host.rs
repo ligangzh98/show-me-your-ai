@@ -143,7 +143,8 @@ pub enum HostError {
     BotViolation(PlayerId),
     /// TCP 宿主握手拒连（[`protocol::verify_handshake`] 逐字段校验不符）。
     Handshake(protocol::HandshakeError),
-    /// TCP 宿主线格式违规（握手行缺失/非法 JSON）。
+    /// TCP 宿主线格式/席位违规（握手行缺失/非法 JSON/读超时/行超长/
+    /// 席位越界/席位撞号——不可信对端一律拒连或断开该席位）。
     Wire(String),
 }
 
@@ -157,7 +158,7 @@ impl fmt::Display for HostError {
             HostError::Rules(e) => write!(f, "阵营规则表失败: {e}"),
             HostError::BotViolation(slot) => write!(f, "席位 {slot} 越权提交（协议违规），中止运行"),
             HostError::Handshake(e) => write!(f, "{e}"),
-            HostError::Wire(what) => write!(f, "TCP 线格式违规: {what}"),
+            HostError::Wire(what) => write!(f, "TCP 线格式/席位违规: {what}"),
         }
     }
 }
@@ -180,7 +181,7 @@ impl std::error::Error for HostError {
 /// `None` = 对局跑完 `ticks` 个 tick 仍未终局）。
 #[derive(Clone, Debug)]
 pub struct RunSummary {
-    /// 实际跑过的 tick 数。
+    /// 实际跑过的 tick 数（终局提前收束时 < `ticks` 上限）。
     pub ticks: u64,
     /// 逐 tick 权威状态哈希（每 tick `step()` 后），供回放逐 tick 比对。
     pub hashes: Vec<[u8; 32]>,
@@ -201,12 +202,19 @@ fn push_frame(engine: &Engine, session: &Session) -> bool {
     engine.push_observation(&session.obs_queue, obs)
 }
 
+/// 终局帧（宿主收尾专用）：满则淘汰最旧帧，`EndState` 不被背压丢弃。
+fn push_final_frame(engine: &Engine, session: &Session) {
+    let obs = engine.observation(session.slot, session.role.clone());
+    engine.push_final_observation(&session.obs_queue, obs);
+}
+
 /// 无头宿主装配（**纯函数**，M0/M1 验收路径）：构造引擎（`map`/`rules`——缺省
 /// 传 [`m0_map`]/[`m0_rules`] 跑 M0 空图；`--map` 路径传 [`load_data`] 装载的
 /// 真数据，`Engine::new` 内 `validate_map` 失败即拒绝开局）→ 挂载各 bot 席位会话
-/// → 逐 tick「收观察 → 出指令 → 提交 → 步进 → 日志落盘」。`ticks` 个 tick 后返回
-/// [`RunSummary`]；日志写入 `log_path`（同名截断重建），头元数据走
-/// [`game_meta`] 真哈希口径。
+/// → 逐 tick「收观察 → 出指令 → 提交 → 步进 → 日志落盘」。`ticks` 个 tick 后
+/// 返回 [`RunSummary`]（**终局即提前收束**，`ticks` = 实际跑过的 tick 数）；
+/// 日志写入 `log_path`（同名截断重建），头元数据走 [`game_meta`] 真哈希口径。
+/// 终局时额外把**终局帧**（携带 `EndState`）强制推入每席位队列（不被背压丢弃）。
 pub fn run_headless(
     cfg: EngineConfig,
     seed: u64,
@@ -258,9 +266,20 @@ pub fn run_headless(
         let rec = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
         log.append_tick(rec).map_err(HostError::Io)?;
         hashes.push(engine.state_hash());
+        // 终局即提前收束（与 TCP 宿主同口径；日志/哈希只记实际跑过的 tick）。
+        if engine.end_state().is_some() {
+            break;
+        }
     }
+    // 终局帧：最后一条观察携带 `EndState`（强制入队，避免背压丢帧）。
+    if engine.end_state().is_some() {
+        for (session, _) in &seats {
+            push_final_frame(&engine, session);
+        }
+    }
+    let ran = hashes.len() as u64;
     Ok(RunSummary {
-        ticks,
+        ticks: ran,
         hashes,
         meta,
         end_state: engine.end_state().cloned(),

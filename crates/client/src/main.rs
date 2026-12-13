@@ -32,11 +32,41 @@ use bot_sdk::{connect, connect_memory, Connection};
 use engine::ruleset::Ruleset;
 use engine::{load_data, EndState, Engine, EngineConfig, HeadlessBot, MapData, Session, ENGINE_VERSION};
 use protocol::{
-    Handshake, Observation, PlayerCommand, PlayerId, Role, COORD_SCALE, HP_SCALE, MONEY_SCALE,
+    EndStateView, Handshake, Observation, OutcomeView, PlayerCommand, PlayerId, ReasonView, Role,
+    VerdictView, COORD_SCALE, HP_SCALE, MONEY_SCALE,
 };
 
 use input::{Camera, Ev, UiState, View};
 use render::Scene;
+
+/// 终局帧线格式 → 引擎 `EndState`（渲染层只读展示；客户端零模拟逻辑）。
+fn end_from_wire(wire: &EndStateView) -> EndState {
+    use engine::{Outcome, PlayerResult, Reason, Verdict};
+
+    let outcome = match wire.outcome {
+        OutcomeView::Winner(slot) => Outcome::Winner(slot),
+        OutcomeView::Draw => Outcome::Draw,
+    };
+    let detail = wire
+        .detail
+        .iter()
+        .map(|(slot, r)| {
+            let verdict = match r.verdict {
+                VerdictView::Win => Verdict::Win,
+                VerdictView::Lose => Verdict::Lose,
+                VerdictView::Draw => Verdict::Draw,
+            };
+            let reason = match r.reason {
+                ReasonView::Rout => Reason::Rout,
+                ReasonView::Timeout => Reason::Timeout,
+                ReasonView::Resign => Reason::Resign,
+                ReasonView::Disconnect => Reason::Disconnect,
+            };
+            (*slot, PlayerResult { verdict, reason })
+        })
+        .collect();
+    EndState { outcome, detail }
+}
 
 /// 客户端配置（命令行）。
 struct Cfg {
@@ -351,6 +381,11 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
     loop {
         // 1. 取最新观察帧（权威状态唯一来源）。
         if let Some(o) = net.obs.lock().expect("obs 锁").take() {
+            // 终局帧：最后一条观察携带 EndState（TCP/内嵌同口径），客户端
+            // 不必只看到 CONNECTION CLOSED。
+            if let Some(wire) = &o.end_state {
+                *net.end.lock().expect("end 锁") = Some(end_from_wire(wire));
+            }
             last_obs = Some(o);
         }
         let screen = (screen_width(), screen_height());

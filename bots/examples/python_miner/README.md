@@ -21,10 +21,16 @@ scale 换算**全部取自握手字段**（[`main.py`](main.py) 手写编解码�
   `{"x":..,"y":..}` = 指定矿区）、`{"Train":{"item":5}}`、
   `{"Move":{"units":[..],"to":{"x":..,"y":..}}}`、`{"Attack":{"units":[..],"target":9}}`。
 - **观察**（宿主每 tick 一行）：`{tick, you, entities[{id,owner,kind,pos_x,pos_y,hp}],
-  economy{funds,power_supply,power_demand}}`——参赛席位**只有己方经济**，
-  无小地图/空间聚合字段（想要聚合只能自己算）。
+  economy{funds,power_supply,power_demand}, production[{item,category,progress,total}],
+  pending_placement[item]}`——参赛席位只有己方经济与己方生产面，无小地图/空间
+  聚合字段（想要聚合只能自己算）；终局最后一行另带 `end_state`（胜负/平 +
+  每席位 reason）。
 
 ## 连接步骤（起宿主 → 跑官方 → 跑 python，对战一局）
+
+> **一键无头对局**：`scripts/run_bot_match.sh` 自动完成下面三步（构建 → 起
+> 宿主 → 起官方/Python → 等终局），日志落 `task-22-evidence/e2e/`，退出码
+> 非零即验收失败（`end_state: none` = ticks 用尽未终局，退出 2）。
 
 在仓库根目录（先 `cargo build --release` 一次亦可，下面用 `cargo run` 现场编译）：
 
@@ -47,6 +53,8 @@ python3 bots/examples/python_miner/main.py --addr 127.0.0.1:9000 --slot 1 \
 
 宿主启动时会打印握手元数据路径与这两条连接命令，直接复制即可。对局结束宿主
 打印 `end_state`（胜/负/平 + `reason`），指令日志落 `--log`（可回放）。
+`--ticks` 只是**上限**：用尽仍未分胜负时宿主打印 `end_state: none`（合法收束，
+不是崩溃；提高 `--ticks` 或等软超时计分即可出现终局）。
 真人观战/客户端接入等更多玩法见 `crates/client/README.md`。
 
 > 握手口径：**对端先发一行，宿主回一行**——本示例先发握手（`slot` = `--slot`

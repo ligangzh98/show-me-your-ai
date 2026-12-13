@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # macroquad（client crate）在 Linux 的窗口/音频系统依赖。
+      - name: Install client system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxi-dev libgl1-mesa-dev libasound2-dev
+
+      # 全部单元/集成/回归测试（含确定性三件套 M0/M1/M2）。
+      - name: cargo test --workspace
+        run: cargo test --workspace
+
+      # 里程碑递进确定性回归显式门禁：逐 tick 哈希不一致即失败（阻断）。
+      - name: Milestone deterministic regressions (hash gate)
+        run: |
+          cargo test -p engine --test regression_m0_smoke
+          cargo test -p engine --test regression_m1_economic
+          cargo test -p engine --test regression_m2_combat_endgame
+
+      # 第三方 Python 示例的自检（编解码/握手/scale 解码）。
+      - name: Python bot self-check
+        run: |
+          python3 -m py_compile bots/examples/python_miner/main.py
+          python3 bots/examples/python_miner/main.py --selftest

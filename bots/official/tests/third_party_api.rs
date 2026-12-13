@@ -124,7 +124,11 @@ fn test_third_party_bot_follows_public_observation_api() {
     let obj = serde_json::to_value(&obs1).expect("序列化不应失败");
     let mut keys: Vec<&str> = obj.as_object().expect("观察必须是对象").keys().map(|k| k.as_str()).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["economy", "entities", "tick", "you"], "参赛帧键集恰为过滤面");
+    assert_eq!(
+        keys,
+        ["economy", "entities", "pending_placement", "production", "tick", "you"],
+        "参赛帧键集恰为过滤面（实体 + 己方经济 + 己方生产面）"
+    );
 
     // ================= (b) 行为走同一校验：越权/非法被拒或空转、不崩 =================
     let enemy_id =

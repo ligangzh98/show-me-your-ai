@@ -157,7 +157,10 @@ fn test_echo_bot_seq_strictly_increasing() {
         you: 3,
         entities: vec![],
         economy: engine::EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+        production: vec![],
+        pending_placement: vec![],
         spectator_economy: None,
+        end_state: None,
     };
     let seqs: Vec<u64> = (0..3)
         .map(|_| {

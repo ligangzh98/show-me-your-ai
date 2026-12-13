@@ -17,15 +17,22 @@
 //!   入队（N = 1，下一 `step()` 生效；丢弃类 TooLate/OverCap/DuplicateSeq
 //!   不中止——引擎已记空操作）→ `step()` → 逐席位推帧（[`Engine::observation`]
 //!   过滤管线 → [`Engine::push_observation`]，满则丢新帧）→ 日志落盘。
+//!   开局先推 **tick-0 首帧**（与 [`crate::host::run_headless`] 对齐，Bot 不必晚一 tick）。
 //! - **越权 = 协议违规**：`WrongRole` 由宿主处置——**踢掉该席位**
 //!   （[`Engine::mark_disconnected`]，终局按 `disconnect` 裁决），世界照常推进。
 //!   与 [`run_headless`] 把 `WrongRole` 当装配错误中止的口径不同：TCP 对端
 //!   不可信（设计「Err 即违规信号，由宿主处置（计违规/断连）」）。
-//! - **席位离场**：socket EOF / 线格式违规 → [`Engine::mark_disconnected`]——
+//! - **不可信对端加固（最小面）**：握手行读超时 [`HANDSHAKE_READ_TIMEOUT`]、
+//!   指令行读超时 [`COMMAND_READ_TIMEOUT`]、单行长度上限 [`MAX_LINE_BYTES`]
+//!   （防无界 `read_line` 内存攻击）；任一违规 = 拒连/断开该席位（不中止宿主）。
+//!   重复 slot 声明**拒该连接并继续等待**，不中止整个宿主。
+//! - **席位离场**：socket EOF / 线格式违规 / 读超时 → [`Engine::mark_disconnected`]——
 //!   Bot 崩溃/断开**不拖死引擎**（已知债务红线），终局按 `disconnect` 裁决。
 //! - **推帧 = 宿主侧有界发送缓冲**：帧入席位 [`crate::session::ObsQueue`]（容量
 //!   [`crate::session::OBS_QUEUE_CAP`]，满则丢**新**帧），每席位一个**发送线程**
 //!   出队写 socket（慢消费者丢帧、tick 不等——设计「帧可丢、tick 不能等」）。
+//!   终局时**强制推送终局帧**（[`Engine::push_final_observation`]：淘汰最旧帧），
+//!   客户端可显示 `EndState`，不必只看到 CONNECTION CLOSED。
 //! - **节拍**：`realtime` = 按墙钟 `tick_hz` 推进（逻辑时钟仍是 `t * tick_len`）；
 //!   缺省快跑不限速（验收/CI 用）。终局（[`Engine::end_state`]）即提前收束。
 //! - 无真实 socket 的单测/集成测试仍走 [`crate::host::run_headless`] /
@@ -33,7 +40,7 @@
 //!   验证 = 手动验收（真实进程对局）。
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +59,15 @@ use crate::intake::SubmitError;
 use crate::log::CommandLog;
 use crate::ruleset::Ruleset;
 use crate::session::Session;
+
+/// 握手行读超时（未认证对端不可信；超时即拒连，不拖住 accept 循环）。
+pub const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// 指令行读超时：对局内 Bot 可长时间不发指令（官方推进刷新 400 tick = 20s
+/// @20Hz）——30s 留足余量；超时视为对端失联/半开连接，断开该席位。
+pub const COMMAND_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// 单行长度上限（握手/指令 NDJSON 行）：防无界 `read_line` 内存攻击。
+/// 64 KiB 对合法消息（实体观察行最长，实体会被过滤到可见集）远够。
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// 读线程 → 主循环的席位事件。
 enum SeatEvent {
@@ -89,20 +105,50 @@ pub fn run_tcp_host(
     let mut engine = Engine::new(cfg, seed, map.clone(), rules.clone()).map_err(HostError::Init)?;
     let meta = game_meta(seed, &cfg, &map, &rules);
     let mut log = CommandLog::create(log_path, &meta).map_err(HostError::Io)?;
+    let initial_ore: u64 = map.ore.iter().map(|&v| u64::from(v)).sum();
 
     let listener = TcpListener::bind(listen).map_err(HostError::Io)?;
     let (evt_tx, evt_rx) = mpsc::channel::<SeatEvent>();
     let shutdown = Arc::new(AtomicBool::new(false));
 
     // 连接 + 握手（席位 = 对端声明；握手元数据 = 宿主权威口径）。
+    // 不可信对端：握手失败/超时/重复 slot 一律**拒该连接并继续等待**，
+    // 绝不中止整个宿主（只影响违规连接）。
     let mut seat_v: Vec<Seat> = Vec::new();
-    for _ in 0..seats {
+    while (seat_v.len() as u8) < seats {
         let (stream, peer) = listener.accept().map_err(HostError::Io)?;
-        let mut reader = BufReader::new(stream.try_clone().map_err(HostError::Io)?);
-        let session = read_client_handshake(&mut reader, seats, &map, &rules)?;
+        if let Err(e) = stream.set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT)) {
+            println!("[host] 拒绝连接 {peer}: 设置握手读超时失败: {e}");
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        }
+        let mut reader = match stream.try_clone() {
+            Ok(s) => BufReader::new(s),
+            Err(e) => {
+                println!("[host] 拒绝连接 {peer}: 复制读句柄失败: {e}");
+                let _ = stream.shutdown(Shutdown::Both);
+                continue;
+            }
+        };
+        let session = match read_client_handshake(&mut reader, seats, &map, &rules) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("[host] 拒绝连接 {peer}: {e}");
+                let _ = stream.shutdown(Shutdown::Both);
+                continue;
+            }
+        };
         let slot = session.slot;
         if seat_v.iter().any(|s| s.session.slot == slot) {
-            return Err(HostError::Wire(format!("席位 {slot} 重复声明（对端 {peer}）")));
+            println!("[host] 拒绝连接 {peer}: 席位 {slot} 重复声明（该席位已在座）");
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        }
+        // 指令行读超时（比握手宽松：合法 Bot 可长时间不发指令）。
+        if let Err(e) = stream.set_read_timeout(Some(COMMAND_READ_TIMEOUT)) {
+            println!("[host] 拒绝连接 {peer}: 设置指令读超时失败: {e}");
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
         }
         let hs = Handshake {
             engine_version: ENGINE_VERSION.to_string(),
@@ -115,7 +161,11 @@ pub fn run_tcp_host(
             slot,
             role: Role::Player,
         };
-        reply_handshake(&stream, &hs)?;
+        if let Err(e) = reply_handshake(&stream, &hs) {
+            println!("[host] 拒绝连接 {peer}: 回握手失败: {e}");
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        }
         engine.attach_session(session.clone());
         let reader_h = spawn_reader(reader, slot, evt_tx.clone(), shutdown.clone());
         let writer = spawn_writer(stream.try_clone().map_err(HostError::Io)?, session.clone(), shutdown.clone());
@@ -123,6 +173,12 @@ pub fn run_tcp_host(
         seat_v.push(Seat { session, stream, writer: Some(writer), reader: Some(reader_h) });
     }
     drop(evt_tx); // 主循环只收读线程的副本；读线程全退 = 通道关闭。
+
+    // 开局首帧（tick-0 状态；与 run_headless 对齐，Bot 不必晚一 tick）。
+    for seat in &seat_v {
+        let obs = engine.observation(seat.session.slot, seat.session.role.clone());
+        engine.push_observation(&seat.session.obs_queue, obs);
+    }
 
     let tick_len_ms = 1000 / u64::from(cfg.tick_hz);
     let mut hashes = Vec::with_capacity(ticks as usize);
@@ -195,17 +251,37 @@ pub fn run_tcp_host(
         }
     }
 
-    // 收尾：停线程（shutdown 解除阻塞读），join 不留僵尸。
+    // 终局帧：最后一条观察携带 `EndState`，强制入队（淘汰最旧帧，不被背压丢弃）；
+    // 发送线程在 shutdown 后仍会把队列排空再退出（见 `spawn_writer`）。
+    if engine.end_state().is_some() {
+        for seat in &seat_v {
+            if kicked.contains(&seat.session.slot) {
+                continue;
+            }
+            let obs = engine.observation(seat.session.slot, seat.session.role.clone());
+            engine.push_final_observation(&seat.session.obs_queue, obs);
+        }
+    }
+
+    // 收尾：先让发送线程排空队列（终局帧已强制入队）再关 socket；
+    // 最后 shutdown 解除读线程阻塞，join 不留僵尸。
     shutdown.store(true, Ordering::SeqCst);
-    for mut seat in seat_v {
-        let _ = seat.stream.shutdown(Shutdown::Both);
+    for seat in &mut seat_v {
         if let Some(h) = seat.writer.take() {
             let _ = h.join();
         }
+    }
+    for mut seat in seat_v {
+        let _ = seat.stream.shutdown(Shutdown::Both);
         if let Some(h) = seat.reader.take() {
             let _ = h.join();
         }
     }
+    let remaining_ore: u64 =
+        engine.world().map.ore_amounts.values().map(|&v| u64::from(v)).sum();
+    println!(
+        "[host] 矿量: 初始 {initial_ore} 剩余 {remaining_ore}（默认不再生，成功标准 7）"
+    );
     Ok(RunSummary {
         ticks: ran,
         hashes,
@@ -224,13 +300,54 @@ fn read_client_handshake(
     map: &crate::map::MapData,
     rules: &Ruleset,
 ) -> Result<Session, HostError> {
-    let mut line = String::new();
-    if reader.read_line(&mut line).map_err(HostError::Io)? == 0 {
-        return Err(HostError::Wire("对端未发握手即关闭".to_string()));
-    }
+    let line = read_line_limited(reader, MAX_LINE_BYTES)
+        .map_err(|e| HostError::Wire(format!("握手读失败（超时/超长/IO）: {e}")))?
+        .ok_or_else(|| HostError::Wire("对端未发握手即关闭".to_string()))?;
     let remote: Handshake = serde_json::from_str(line.trim_end_matches(['\n', '\r']))
         .map_err(|e| HostError::Wire(format!("握手解析失败: {e}")))?;
     validate_client_handshake(&remote, seats, map, rules)
+}
+
+/// 有界读一行（不含无界 `read_line` 的内存风险）：最多 [`MAX_LINE_BYTES`]，
+/// 读到 `\n` / EOF 为止；超长返回 [`io::ErrorKind::InvalidData`]。
+///
+/// `BufRead::fill_buf` 逐块消费——超长行不会先把整行读进内存再判。
+/// 非 UTF-8 同样拒绝（线格式 UTF-8 契约）。
+fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let (take, newline, too_long) = {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return String::from_utf8(buf)
+                    .map(Some)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "行不是合法 UTF-8"));
+            }
+            let newline = available.iter().position(|&b| b == b'\n');
+            let take = newline.map_or(available.len(), |i| i + 1);
+            if buf.len() + take > max_bytes {
+                (take, false, true)
+            } else {
+                buf.extend_from_slice(&available[..take]);
+                (take, newline.is_some(), false)
+            }
+        };
+        reader.consume(take);
+        if too_long {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("单行超过 {max_bytes} 字节上限"),
+            ));
+        }
+        if newline {
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "行不是合法 UTF-8"));
+        }
+    }
 }
 
 /// 对端握手校验（**纯函数、零 I/O**，可单测；`read_client_handshake` 只做读行/解析）：
@@ -296,7 +413,7 @@ fn spawn_writer(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut w = stream;
-        while !shutdown.load(Ordering::SeqCst) {
+        loop {
             let mut drained = 0usize;
             while let Some(obs) = session.obs_queue.pop() {
                 let Ok(line) = serde_json::to_string(&obs) else { continue };
@@ -305,6 +422,10 @@ fn spawn_writer(
                 }
                 drained += 1;
             }
+            // 停线程前把队列排空（终局帧在 shutdown 前已强制入队）。
+            if shutdown.load(Ordering::SeqCst) {
+                return;
+            }
             if drained == 0 {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -312,8 +433,8 @@ fn spawn_writer(
     })
 }
 
-/// 每席位读线程：socket 行 → [`PlayerCommand`] → 主循环通道。EOF / 线格式违规
-/// → [`SeatEvent::Closed`]（宿主 `mark_disconnected`，不拖死引擎）。
+/// 每席位读线程：socket 行 → [`PlayerCommand`] → 主循环通道。EOF / 线格式违规 /
+/// 读超时 / 行超长 → [`SeatEvent::Closed`]（宿主 `mark_disconnected`，不拖死引擎）。
 /// 接手握手阶段的同一个 [`BufReader`]（缓冲字节不丢）。
 fn spawn_reader(
     mut r: BufReader<TcpStream>,
@@ -321,33 +442,31 @@ fn spawn_reader(
     tx: Sender<SeatEvent>,
     shutdown: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
-    thread::spawn(move || {
-        loop {
-            if shutdown.load(Ordering::SeqCst) {
-                return;
-            }
-            let mut line = String::new();
-            match r.read_line(&mut line) {
-                Ok(0) | Err(_) => {
-                    let _ = tx.send(SeatEvent::Closed(slot));
-                    return;
-                }
-                Ok(_) => {
-                    let parsed: Result<PlayerCommand, _> =
-                        serde_json::from_str(line.trim_end_matches(['\n', '\r']));
-                    match parsed {
-                        Ok(cmd) => {
-                            if tx.send(SeatEvent::Cmd(slot, cmd)).is_err() {
-                                return;
-                            }
-                        }
-                        // 线格式违规 = 不可信对端：断开处置（同 EOF）。
-                        Err(_) => {
-                            let _ = tx.send(SeatEvent::Closed(slot));
+    thread::spawn(move || loop {
+        if shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        match read_line_limited(&mut r, MAX_LINE_BYTES) {
+            Ok(Some(line)) => {
+                let parsed: Result<PlayerCommand, _> =
+                    serde_json::from_str(line.trim_end_matches(['\n', '\r']));
+                match parsed {
+                    Ok(cmd) => {
+                        if tx.send(SeatEvent::Cmd(slot, cmd)).is_err() {
                             return;
                         }
                     }
+                    // 线格式违规 = 不可信对端：断开处置（同 EOF）。
+                    Err(_) => {
+                        let _ = tx.send(SeatEvent::Closed(slot));
+                        return;
+                    }
                 }
+            }
+            // EOF / 读超时 / 行超长（均按对端失联/违规断开该席位）。
+            Ok(None) | Err(_) => {
+                let _ = tx.send(SeatEvent::Closed(slot));
+                return;
             }
         }
     })
@@ -421,5 +540,34 @@ mod tests {
             validate_client_handshake(&hs, 2, &map, &rules),
             Err(HostError::Handshake(HandshakeError::MapMismatch))
         ));
+    }
+
+    /// 有界读行：正常多行 / 行尾 CRLF / EOF 最后一行无换行 / 空输入。
+    #[test]
+    fn test_read_line_limited_reads_lines_and_eof() {
+        let data = b"one\nsecond\r\nlast";
+        let mut r = BufReader::new(std::io::Cursor::new(&data[..]));
+        assert_eq!(read_line_limited(&mut r, 64).unwrap().as_deref(), Some("one\n"));
+        assert_eq!(read_line_limited(&mut r, 64).unwrap().as_deref(), Some("second\r\n"));
+        assert_eq!(read_line_limited(&mut r, 64).unwrap().as_deref(), Some("last"));
+        assert_eq!(read_line_limited(&mut r, 64).unwrap(), None);
+    }
+
+    /// 单行超过上限 → `InvalidData`（不把无界数据读进内存）。
+    #[test]
+    fn test_read_line_limited_rejects_overlong_line() {
+        let data = vec![b'a'; 9];
+        let mut r = BufReader::new(std::io::Cursor::new(data));
+        let err = read_line_limited(&mut r, 8).expect_err("超长行必须拒绝");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// 非 UTF-8 行 → `InvalidData`（线格式 UTF-8 契约）。
+    #[test]
+    fn test_read_line_limited_rejects_non_utf8() {
+        let data = [0xff, 0xfe, b'\n'];
+        let mut r = BufReader::new(std::io::Cursor::new(&data[..]));
+        let err = read_line_limited(&mut r, 64).expect_err("非 UTF-8 必须拒绝");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

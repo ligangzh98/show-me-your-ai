@@ -21,6 +21,7 @@
 
 use protocol::{
     CommandKind, EntityId, EntityView, GridPos, ItemId, Observation, PlayerCommand, PlayerId,
+    COORD_SCALE,
 };
 
 /// 条目 id（`data/factions/first.toml` 第一阵营数据表；弱 AI 按表硬编码）。
@@ -279,8 +280,8 @@ impl OfficialBot {
             .iter()
             .filter(|e| e.owner != self.player)
             .min_by_key(|e| {
-                (e.pos_x - i64::from(anchor.0) * 1024).abs()
-                    + (e.pos_y - i64::from(anchor.1) * 1024).abs()
+                (e.pos_x - i64::from(anchor.0) * COORD_SCALE).abs()
+                    + (e.pos_y - i64::from(anchor.1) * COORD_SCALE).abs()
             })
             .map(|e| (e.id, grid_of(e)));
         match enemy {
@@ -366,10 +367,11 @@ fn own_counts(obs: &Observation, player: PlayerId) -> Counts {
     Counts(map)
 }
 
-/// 实体 → 逻辑格（坐标定点：`COORD_SCALE` = 1024/格；向零截断同引擎口径）。
+/// 实体 → 逻辑格（坐标定点：`COORD_SCALE` 定点单位/格；`div_euclid` = **向下取整**
+/// （floor，负数向 -∞），与引擎格判定同口径）。
 fn grid_of(e: &EntityView) -> (i32, i32) {
     (
-        (e.pos_x.div_euclid(1024)) as i32,
-        (e.pos_y.div_euclid(1024)) as i32,
+        (e.pos_x.div_euclid(COORD_SCALE)) as i32,
+        (e.pos_y.div_euclid(COORD_SCALE)) as i32,
     )
 }

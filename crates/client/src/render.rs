@@ -5,9 +5,10 @@
 //! # 语义契约
 //!
 //! - **零模拟逻辑**：画面只消费 [`protocol::Observation`] 回包 + 本地静态
-//!   数据表（地图/规则表——协议不下发地图与队列）；放置红/绿框是渲染层提示
+//!   数据表（地图/规则表——协议不下发地图）；放置红/绿框是渲染层提示
 //!   （[`crate::input::placement_ok`]），权威判定在引擎 `Place` 应用阶段。
-//!   本地生产队列面板是命令侧账（渲染层状态），线上观察无队列字段。
+//!   生产队列面板读观察的**己方权威字段**（`production` / `pending_placement`，
+//!   Task 22 协议补全），不再是本地命令侧账。
 //! - 小地图由 [`protocol::Observation::entities`] **本地绘制**（协议无聚合
 //!   数据——客户端自己画）：实体点 + 当前视口框 + 点击跳转（输入层处理）。
 //! - 窗内文字一律 ASCII（macroquad 内置字体无 CJK 字形；中文文档见 README）。
@@ -16,7 +17,7 @@ use macroquad::prelude::*;
 
 use engine::ruleset::{ItemCategory, Ruleset};
 use engine::{EndState, MapData, Outcome, Reason, Verdict};
-use protocol::{EntityView, Observation, PlayerId};
+use protocol::{EntityView, Observation, PlayerId, ProductionCategory};
 
 use crate::input::{
     entity_cells, menu_rows, minimap_rect, placement_ok, screen_to_grid, UiState, MINIMAP_SIZE,
@@ -288,31 +289,47 @@ fn draw_menu(scene: &Scene) {
     }
 }
 
-/// 生产队列条目（本地命令侧账；线上观察无队列字段）。
+/// 生产队列条目（**服务端权威**：`Observation::production` 己方队列 +
+/// `pending_placement` 完成未放置；Task 22 协议补全后不再用本地命令侧账）。
 fn draw_queue(scene: &Scene) {
-    let ui = scene.ui;
-    if ui.queue.is_empty() {
+    let Some(obs) = scene.obs else { return };
+    let rows = obs.production.len() + obs.pending_placement.len();
+    if rows == 0 {
         return;
     }
     let (sw, _) = (screen_width(), screen_height());
     let x = sw - 340.0;
-    let rows = ui.queue.len().min(8);
+    let rows = rows.min(8);
     draw_rectangle(x - 8.0, 8.0, 340.0, rows as f32 * 24.0 + 30.0, Color::new(0.0, 0.0, 0.0, 0.55));
-    draw_text("PRODUCTION (local orders)", x, 32.0, 18.0, GRAY);
-    for (i, q) in ui.queue.iter().take(8).enumerate() {
+    draw_text("PRODUCTION (server)", x, 32.0, 18.0, GRAY);
+    let mut i = 0usize;
+    for q in obs.production.iter().take(8) {
         let y = 56.0 + i as f32 * 24.0;
         let kind = match q.category {
-            ItemCategory::Building => "build",
-            ItemCategory::Infantry => "inf",
-            ItemCategory::Vehicle => "veh",
+            ProductionCategory::Building => "build",
+            ProductionCategory::Infantry => "inf",
+            ProductionCategory::Vehicle => "veh",
         };
+        let pct = if q.total == 0 { 0 } else { q.progress.saturating_mul(100) / q.total };
         draw_text(
-            &format!("{kind} item {}  (t+{})", q.item, ui.tick.saturating_sub(q.issued_tick)),
+            &format!("{kind} item {}  {pct}%", q.item),
             x,
             y,
             18.0,
             Color::new(0.85, 0.90, 1.0, 0.9),
         );
+        i += 1;
+    }
+    for item in obs.pending_placement.iter().take(8 - i.min(8)) {
+        let y = 56.0 + i as f32 * 24.0;
+        draw_text(
+            &format!("place item {item}  READY"),
+            x,
+            y,
+            18.0,
+            Color::new(0.45, 0.95, 0.55, 0.95),
+        );
+        i += 1;
     }
 }
 

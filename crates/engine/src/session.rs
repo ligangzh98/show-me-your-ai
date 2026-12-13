@@ -149,6 +149,16 @@ impl ObsQueue {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// 终局帧入队（**不被背压丢弃**）：队列满时淘汰最旧帧再追加，
+    /// 保证最后一条（携带 `EndState`）一定进入发送路径。仅宿主收尾使用。
+    pub fn push_final(&self, obs: Observation) {
+        let mut buf = self.buf.lock().expect("ObsQueue 锁中毒（持有者 panic），按 bug 处理");
+        while buf.len() >= OBS_QUEUE_CAP {
+            buf.pop_front();
+        }
+        buf.push_back(obs);
+    }
 }
 
 impl Default for ObsQueue {
@@ -175,5 +185,48 @@ impl Engine {
         }
         buf.push_back(obs);
         true
+    }
+
+    /// 终局帧推送（宿主收尾专用）：与 [`Self::push_observation`] 同为非阻塞
+    /// 写，但**满则淘汰最旧帧**（[`ObsQueue::push_final`]）——终局 `EndState`
+    /// 绝不被背压丢帧吞掉。终局后世界不再推进，淘汰旧帧无语义损失。
+    pub fn push_final_observation(&self, q: &ObsQueue, obs: Observation) {
+        q.push_final(obs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::EconomySummary;
+
+    fn obs(tick: u64) -> Observation {
+        Observation {
+            tick,
+            you: 0,
+            entities: vec![],
+            economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+            production: vec![],
+            pending_placement: vec![],
+            spectator_economy: None,
+            end_state: None,
+        }
+    }
+
+    /// 终局帧不走「满则丢新帧」：`push_final` 满时淘汰最旧帧，最后一条一定入队。
+    #[test]
+    fn test_push_final_evicts_oldest_not_dropped() {
+        let q = ObsQueue::new();
+        for tick in 0..OBS_QUEUE_CAP as u64 {
+            q.push_final(obs(tick));
+        }
+        assert_eq!(q.len(), OBS_QUEUE_CAP);
+        q.push_final(obs(99));
+        assert_eq!(q.len(), OBS_QUEUE_CAP, "终局帧不扩容、不越界");
+        let mut ticks = Vec::new();
+        while let Some(o) = q.pop() {
+            ticks.push(o.tick);
+        }
+        assert_eq!(ticks, vec![1, 2, 3, 99], "淘汰最旧帧，终局帧保留在队尾");
     }
 }

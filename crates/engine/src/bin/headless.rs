@@ -6,8 +6,10 @@
 //! `--map <path>`（决议 4）：加载 `<path>` 地图 TOML + 同数据根
 //! `factions/first.toml` 阵营规则表（`data/maps/duel_64.toml` →
 //! `data/factions/first.toml`）；缺省仍空地图/空规则（M0 兼容）。
-//! `--bots` 仍留 Task 22。终局打印 `end_state`（`none` = 跑完 ticks 仍未终局；
-//! 已终局打印 `outcome` + 每席位 `result`/`reason`，见 [`engine::verdict`]）。
+//! 一键双 Bot 无头对局走 `scripts/run_bot_match.sh`（真实 TCP：host + 官方
+//! Bot + Python 示例，Task 22）。终局打印 `end_state`（`none` = 跑完 ticks
+//! 仍未终局；已终局打印 `outcome` + 每席位 `result`/`reason`，见
+//! [`engine::verdict`]）。
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
