@@ -41,7 +41,7 @@ pub use economy::power::{
     POWER_SUFFICIENT_PERMILLE, PRODUCTION_SPEED_FLOOR_PERMILLE,
 };
 pub use economy::production::{
-    apply_enqueue, apply_place, on_building_destroyed, tick_production,
+    apply_enqueue, apply_place, apply_set_primary, on_building_destroyed, tick_production,
 };
 pub use economy::repair::{apply_repair, apply_sell, tick_repairs};
 pub use engine::{Engine, EngineConfig, InitError, TickRecord};

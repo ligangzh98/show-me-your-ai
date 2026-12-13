@@ -89,6 +89,22 @@ fn alloc_entity_id(world: &mut WorldState) -> EntityId {
 /// 生产建筑：该席位能产 `category` 的实体（`produces == Some(category)`）。
 /// 取 **`EntityId` 最小**的一栋（确定性；同类别多栋时固定选第一栋）。
 fn producer_of(world: &WorldState, rules: &Ruleset, player: PlayerId, category: ItemCategory) -> Option<EntityId> {
+    let is_producer = |id: EntityId| {
+        world.entities.get(&id).map_or(false, |e| {
+            e.owner == player
+                && rules.items.get(&e.kind).map(|d| d.produces == Some(category)).unwrap_or(false)
+                && !matches!(
+                    e.deploy,
+                    Some(crate::state::DeployState::BuildingUnderConstruction { .. })
+                )
+        })
+    };
+    // 玩家双击指定的主生产建筑优先；失效（被卖/被拆/在建）时回退到最小 id。
+    if let Some(&id) = world.primary_producer.get(&(player, category)) {
+        if is_producer(id) {
+            return Some(id);
+        }
+    }
     world
         .entities
         .values()
@@ -281,6 +297,31 @@ pub fn apply_enqueue(
     Ok(())
 }
 
+/// 设置**主生产建筑**：该席位后续该类别的新单位从这栋建筑旁出兵。
+/// 仅接受己方、已完成、`produces` 有值的建筑；非法目标静默忽略（返回 `false`）。
+pub fn apply_set_primary(
+    world: &mut WorldState,
+    rules: &Ruleset,
+    player: PlayerId,
+    building: EntityId,
+) -> bool {
+    let Some(e) = world.entities.get(&building) else { return false };
+    if e.owner != player {
+        return false;
+    }
+    let Some(category) = rules.items.get(&e.kind).and_then(|d| d.produces) else {
+        return false;
+    };
+    if matches!(
+        e.deploy,
+        Some(crate::state::DeployState::BuildingUnderConstruction { .. })
+    ) {
+        return false;
+    }
+    world.primary_producer.insert((player, category), building);
+    true
+}
+
 /// 生产前置判定：该席位存在条目 `category` 对应的**已完成**生产建筑
 ///（[`crate::ruleset::ItemDef::produces`] == 类别、不在建；普通建筑放置即完成）。
 /// 实体按 `EntityId` 升序遍历（`BTreeMap` 自然序，确定性）。
@@ -469,6 +510,10 @@ pub fn apply_place(
 /// 防御性无操作；条目缺失规则表属不变量违例，防御性无 `produces` 处理
 /// （不触碰队列）。
 pub fn on_building_destroyed(world: &mut WorldState, id: EntityId, rules: &Ruleset) {
+    // 被毁/被卖的生产建筑不再能当「主厂」：清掉指向它的登记（回退到最小 id）。
+    world
+        .primary_producer
+        .retain(|_, primary| *primary != id);
     let Some(e) = world.entities.get(&id) else { return };
     let player = e.owner;
     // 只按显式 produces 触达队列：无 produces（非生产建筑/单位）→ 不触碰。

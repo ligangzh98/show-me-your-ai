@@ -152,6 +152,7 @@ fn test_message_roundtrip_all_core_types() {
             units: vec![],
             target: None,
         },
+        CommandKind::SetPrimaryProducer { building: 3 },
         CommandKind::Repair { building: 3, on: true },
         CommandKind::Sell { building: 3 },
         CommandKind::SetSpeed { permille: 2000 },
@@ -221,6 +222,7 @@ fn test_message_roundtrip_all_core_types() {
             pos_y: 2048,
             hp: 100,
             repairing: false,
+            primary: false,
             constructing: Some(ConstructionView { progress: 3, total: 100 }),
         }],
         economy: EconomySummary {
@@ -282,6 +284,7 @@ fn test_protocol_ints_within_53_bits() {
         pos_y: 0,
         hp: 0,
         repairing: false,
+        primary: false,
         constructing: None,
     };
     assert!(

@@ -122,6 +122,7 @@ fn world(funds: i64, entities: Vec<Entity>) -> WorldState {
         entities: ents,
         map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
         pending_placement: Vec::new(),
+        primary_producer: BTreeMap::new(),
         next_entity_id: 0,
     }
 }
@@ -134,6 +135,41 @@ fn q(w: &WorldState, player: PlayerId, cat: ItemCategory) -> Vec<QueueEntry> {
 /// 充足档电力（单席位）。
 fn full_power() -> BTreeMap<PlayerId, PowerState> {
     BTreeMap::from([(0, PowerState { supply: 100, demand: 0 })])
+}
+
+// ===========================================================================
+// 主生产建筑（双击指定）：新单位从主厂出兵
+// ===========================================================================
+
+/// 两栋兵营时，指定第二栋为主厂 → 新兵出现在第二栋旁（不是最早那栋）。
+#[test]
+fn test_primary_producer_directs_spawn_location() {
+    use engine::apply_set_primary;
+
+    let r = rules();
+    // 兵营 1 在 (0,0)，兵营 2 在 (20,0)（都能放 2×2）。
+    let mut w = world(10_000, vec![ent(1, 0, BARRACKS, 0, 0), ent(2, 0, BARRACKS, 20, 0)]);
+    apply_set_primary(&mut w, &r, 0, 2);
+    assert_eq!(w.primary_producer.get(&(0, ItemCategory::Infantry)), Some(&2));
+
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("有兵营应可入队");
+    // 兵营 cost=500 → 全速 2× 速率：500 tick 完成；多跑几 tick 保证出兵。
+    for _ in 0..520 {
+        tick_production(&mut w, &r, &full_power());
+    }
+    // 找新生成的步兵实体（id 不是 1/2），检查离主厂更近。
+    let inf = w
+        .entities
+        .values()
+        .find(|e| e.kind == INFANTRY && e.owner == 0)
+        .expect("步兵应已出兵");
+    let gx = inf.pos_x.0.div_euclid(COORD_SCALE);
+    assert!(gx >= 15, "新兵应在主厂（x=20）旁，而不是旧厂（x=0）：实际 x={gx}");
+
+    // 主厂被卖/被毁 → 登记清理，回退到最小 id。
+    on_building_destroyed(&mut w, 2, &r);
+    w.entities.remove(&2);
+    assert_eq!(w.primary_producer.get(&(0, ItemCategory::Infantry)), None, "主厂失效后清登记");
 }
 
 // ===========================================================================

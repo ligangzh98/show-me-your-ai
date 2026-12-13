@@ -492,6 +492,8 @@ fn draw_entities(scene: &Scene) {
         gy: f32,
         hp: i64,
         is_unit: bool,
+        /// 本席位的主生产建筑（画金色菱形标记）。
+        primary: bool,
         fw: f32,
         fh: f32,
         /// 在建进度（MCV → 建造厂过渡态）：建筑上方直接显示，不必点选。
@@ -520,6 +522,7 @@ fn draw_entities(scene: &Scene) {
             gy,
             hp: e.hp,
             is_unit,
+            primary: e.primary,
             fw,
             fh,
             constructing: e.constructing,
@@ -581,6 +584,27 @@ fn draw_entities(scene: &Scene) {
             Color::new(0.95, 0.3, 0.3, 1.0)
         };
         draw_rectangle(hx - bw / 2.0, hy - 8.0, bw * frac, bh, col);
+
+        // 主生产建筑标记（金色小菱形 + 竖杆）
+        if it.primary {
+            let (mx0, my0) = iso.project(
+                (sw, sh),
+                it.gx + it.fw / 2.0,
+                it.gy + it.fh / 2.0,
+                if it.is_unit { 1.2 } else { 1.9 },
+            );
+            let gold = Color::new(0.98, 0.82, 0.25, 0.98);
+            let dark = Color::new(0.06, 0.05, 0.02, 0.95);
+            draw_line(mx0, my0 - 2.0, mx0, my0 - 12.0, 1.6, dark);
+            let pts = [
+                Vec2::new(mx0, my0 - 20.0),
+                Vec2::new(mx0 + 7.0, my0 - 15.0),
+                Vec2::new(mx0, my0 - 10.0),
+                Vec2::new(mx0 - 7.0, my0 - 15.0),
+            ];
+            draw_triangle(pts[0], pts[1], pts[2], gold);
+            draw_triangle(pts[0], pts[2], pts[3], gold);
+        }
 
         // 在建进度：**直接画在建筑上方**（不用点选；基地展开时最有用）
         if let Some(cv) = it.constructing {

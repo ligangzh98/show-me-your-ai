@@ -40,6 +40,8 @@
 //!   [`crate::state::PlayerState::funds`]。产量（生产队列进度）在
 //!   [`Observation::production`]（仅己方）。
 
+use std::collections::BTreeSet;
+
 use protocol::{
     ConstructionView, EconomySummary, EndStateView, EntityView, Observation, OreCellView, OutcomeView,
     PlayerId, PlayerResultView, ProductionCategory, QueueItemView, ReasonView, Role, VerdictView,
@@ -111,13 +113,20 @@ pub fn build_observation(
             power_demand: p.demand,
         }
     };
+    // 「主生产建筑」标记（己方 = 自己指定的；旁观 = 全部席位的）。
+    let primaries: BTreeSet<protocol::EntityId> = world
+        .primary_producer
+        .iter()
+        .filter(|((p, _), _)| role == Role::Spectator || *p == viewer)
+        .map(|(_, id)| *id)
+        .collect();
     match role {
         Role::Player => Observation {
             tick: world.tick,
             you: viewer,
             entities: visible(world, viewer, vision)
                 .into_iter()
-                .map(|e| entity_view(e, rules))
+                .map(|e| entity_view(e, rules, primaries.contains(&e.id)))
                 .collect(),
             economy: economy_of(viewer),
             production: own_production(world, viewer),
@@ -133,7 +142,11 @@ pub fn build_observation(
         Role::Spectator => Observation {
             tick: world.tick,
             you: viewer,
-            entities: world.entities.values().map(|e| entity_view(e, rules)).collect(),
+            entities: world
+                .entities
+                .values()
+                .map(|e| entity_view(e, rules, primaries.contains(&e.id)))
+                .collect(),
             economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
             production: Vec::new(),
             pending_placement: Vec::new(),
@@ -261,7 +274,7 @@ fn ore_view(world: &WorldState) -> Vec<OreCellView> {
 
 /// 单实体观察（**战况字段**：id/归属/条目/位置/血量/在建进度；经济类字段不在此、
 /// 绝不外泄）。
-fn entity_view(e: &Entity, rules: &Ruleset) -> EntityView {
+fn entity_view(e: &Entity, rules: &Ruleset, primary: bool) -> EntityView {
     // 在建进度（MCV → 建造厂过渡态）：`progress / build_time`，让客户端能禁产/画进度。
     let constructing = match e.deploy {
         Some(crate::state::DeployState::BuildingUnderConstruction { progress, .. }) => {
@@ -282,6 +295,7 @@ fn entity_view(e: &Entity, rules: &Ruleset) -> EntityView {
         pos_y: e.pos_y.0,
         hp: e.hp,
         repairing: e.repairing,
+        primary,
         constructing,
     }
 }

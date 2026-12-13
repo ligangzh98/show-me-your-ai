@@ -1080,6 +1080,7 @@ mod tests {
             pos_y: 0,
             hp: 1000,
             repairing: false,
+            primary: false,
             constructing,
         }
     }

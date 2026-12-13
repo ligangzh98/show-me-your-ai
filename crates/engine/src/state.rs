@@ -236,6 +236,9 @@ pub struct WorldState {
     /// **不是建造手段**（无 [`DeployState`] 语义、不入实体表），不否决 rout
     /// （Task 16 判定口径）；权威状态，入哈希。
     pub pending_placement: Vec<(PlayerId, ItemId)>,
+    /// **主生产建筑**：键 = `(席位, 类别)`，值 = 该类别出兵/出训练单位的建筑。
+    /// 未设置/已失效时回退到 `EntityId` 最小的一栋（旧口径）。权威状态，入哈希。
+    pub primary_producer: BTreeMap<(PlayerId, ItemCategory), EntityId>,
     /// 实体 id 分配水位（只前进；出兵/放置创建实体用，防 id 复用 ABA）。
     /// 权威状态，入哈希。
     pub next_entity_id: EntityId,

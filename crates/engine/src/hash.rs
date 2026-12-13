@@ -42,7 +42,7 @@ use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIn
 /// `Entity.attack_cooldown` 攻击冷却（Task 15 战斗字段布局变更）→ v8；
 /// 矿车真实行程：`MinerPhase` 阶段载荷改为无 `ticks_left`、`MinerState` 增
 /// `target_refinery`（矿车字段布局变更）→ v9。
-const DOMAIN: &[u8] = b"ra2-world-state-v13";
+const DOMAIN: &[u8] = b"ra2-world-state-v14";
 
 /// 权威状态哈希（blake3，32 字节）。
 pub fn hash_state(state: &WorldState) -> [u8; 32] {
@@ -155,6 +155,10 @@ fn put_command(out: &mut Vec<u8>, c: &CommandKind) {
         CommandKind::SetSpeed { permille } => {
             put_u8(out, 12);
             put_u64(out, *permille);
+        }
+        CommandKind::SetPrimaryProducer { building } => {
+            put_u8(out, 15);
+            put_u64(out, *building);
         }
         CommandKind::Repair { building, on } => {
             put_u8(out, 13);
@@ -303,6 +307,19 @@ fn put_entity(out: &mut Vec<u8>, e: &Entity) {
     put_miner(out, &e.miner);
 }
 
+/// 主生产建筑（键 = 席位 × 类别，BTreeMap 自然序）。
+fn put_primary(
+    out: &mut Vec<u8>,
+    p: &BTreeMap<(protocol::PlayerId, ItemCategory), protocol::EntityId>,
+) {
+    put_u64(out, p.len() as u64);
+    for ((player, cat), id) in p {
+        put_u8(out, *player);
+        put_item_category(out, cat);
+        put_u64(out, *id);
+    }
+}
+
 fn put_map(out: &mut Vec<u8>, m: &MapState) {
     put_u32(out, m.w);
     put_u32(out, m.h);
@@ -335,6 +352,7 @@ fn put_world(out: &mut Vec<u8>, w: &WorldState) {
         put_entity(out, e);
     }
     put_map(out, &w.map);
+    put_primary(out, &w.primary_producer);
     // Vec 迭代即写入序（完成序——顺序本身是权威状态）
     put_u64(out, w.pending_placement.len() as u64);
     for &(player, item) in &w.pending_placement {

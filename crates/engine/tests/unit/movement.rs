@@ -110,6 +110,7 @@ fn test_unit_paths_around_buildings() {
         entities,
         map: MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() },
         pending_placement: Vec::new(),
+        primary_producer: BTreeMap::new(),
         next_entity_id: 3,
     };
     let mut e = Engine::new_with_world(EngineConfig::default(), world, map(), r)

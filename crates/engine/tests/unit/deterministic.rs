@@ -171,6 +171,7 @@ fn baseline() -> WorldState {
         },
         // 完成未放置建筑（Task 12）：完成序即写入序（Vec 序是权威状态）。
         pending_placement: vec![(0, 3), (1, 4)],
+        primary_producer: BTreeMap::new(),
         next_entity_id: 9,
     }
 }
@@ -215,6 +216,7 @@ fn test_hash_changes_on_any_authoritative_field() {
             ore_amounts: BTreeMap::from([((-3, 7), 12_345u32), ((4, 5), 1)]),
         },
         pending_placement: vec![(0, 3), (1, 4)],
+        primary_producer: BTreeMap::new(),
         next_entity_id: 9,
     };
     assert_eq!(h0, hash_state(&ordered), "插入顺序不同必须同哈希");
@@ -632,7 +634,7 @@ fn test_log_cursor_not_in_world_hash() {
     let h: [u8; 32] = hash_state(&w);
 
     // 编译期：穷举解构证明 WorldState 恰有这八个字段、无日志游标
-    let WorldState { tick, rng, players, queues, entities, map, pending_placement, next_entity_id } =
+    let WorldState { tick, rng, players, queues, entities, map, pending_placement, next_entity_id, .. } =
         w;
     let RngState(_rng_state) = rng;
     let _ = (tick, players, queues, map, pending_placement, next_entity_id);
@@ -669,7 +671,7 @@ fn assert_no_float<T: NoFloat>(_: &T) {}
 fn test_forbid_float_in_authoritative_state() {
     // (1) 编译期：逐字段整数约束
     let w = baseline();
-    let WorldState { tick, rng, players, queues, entities, map, pending_placement, next_entity_id } =
+    let WorldState { tick, rng, players, queues, entities, map, pending_placement, next_entity_id, .. } =
         w;
     assert_no_float(&tick);
     assert_no_float(&next_entity_id);
@@ -842,6 +844,7 @@ fn move_world(map: MapState, e: Entity) -> WorldState {
         entities,
         map,
         pending_placement: Vec::new(),
+        primary_producer: BTreeMap::new(),
         next_entity_id: 1,
     }
 }

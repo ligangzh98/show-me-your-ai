@@ -94,6 +94,7 @@ mod observe {
             queues: BTreeMap::new(),
             map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
             pending_placement: Vec::new(),
+            primary_producer: BTreeMap::new(),
             next_entity_id: 4,
         }
     }
@@ -210,7 +211,7 @@ mod observe {
             key_set(&serde_json::to_value(&player).expect("序列化不应失败")),
             keys([
                 "tick", "you", "entities", "economy", "production", "pending_placement", "ore",
-                "id", "owner", "kind", "pos_x", "pos_y", "hp", "repairing", "funds",
+                "id", "owner", "kind", "pos_x", "pos_y", "hp", "repairing", "primary", "funds",
                 "power_supply", "power_demand",
             ]),
             "参赛观察只含实体列表 + 己方生产面 + 经济摘要"
@@ -221,7 +222,7 @@ mod observe {
             keys([
                 "tick", "you", "entities", "economy", "spectator_economy", "production",
                 "pending_placement", "ore", "id", "owner", "kind", "pos_x", "pos_y", "hp",
-                "repairing", "funds", "power_supply", "power_demand",
+                "repairing", "primary", "funds", "power_supply", "power_demand",
             ]),
             "旁观观察只多一个全场经济，无任何聚合面"
         );
@@ -967,6 +968,7 @@ mod m3_match {
                 ore_amounts: map.initial_state().ore_amounts,
             },
             pending_placement: Vec::new(),
+            primary_producer: BTreeMap::new(),
             next_entity_id: id,
         };
         let mut engine =

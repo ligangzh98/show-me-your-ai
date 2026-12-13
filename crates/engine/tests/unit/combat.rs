@@ -141,6 +141,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
         entities: entities.into_iter().map(|e| (e.id, e)).collect(),
         map: MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() },
         pending_placement: Vec::new(),
+        primary_producer: BTreeMap::new(),
         next_entity_id: 100,
     }
 }

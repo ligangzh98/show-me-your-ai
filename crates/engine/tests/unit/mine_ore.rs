@@ -116,6 +116,7 @@ fn world_with_map(funds: i64, entities: Vec<Entity>, map: MapState) -> WorldStat
         entities: ents,
         map,
         pending_placement: Vec::new(),
+        primary_producer: BTreeMap::new(),
         next_entity_id: 0,
     }
 }

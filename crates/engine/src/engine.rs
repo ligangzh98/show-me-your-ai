@@ -193,6 +193,7 @@ impl Engine {
             entities: BTreeMap::new(),
             map: map.initial_state(),
             pending_placement: Vec::new(),
+            primary_producer: BTreeMap::new(),
             next_entity_id: 0,
         };
         for e in map.initial_entities(&rules) {
@@ -588,6 +589,9 @@ fn apply_command(
                 protocol::ProductionCategory::Vehicle => crate::ruleset::ItemCategory::Vehicle,
             };
             let _ = crate::economy::production::apply_cancel_production(world, rules, player, cat);
+        }
+        CommandKind::SetPrimaryProducer { building } => {
+            let _ = crate::economy::production::apply_set_primary(world, rules, player, *building);
         }
         CommandKind::Repair { building, on } => {
             let _ = crate::economy::repair::apply_repair(

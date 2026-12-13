@@ -86,6 +86,12 @@ pub enum CommandKind {
         #[serde(with = "crate::serde_int::strict_int")]
         permille: u64,
     },
+    /// **设为主生产建筑**：该席位后续该类别（步兵/载具）的新单位从这栋
+    /// `produces` 建筑旁出兵，而不是永远从最早那栋。
+    SetPrimaryProducer {
+        #[serde(with = "crate::serde_int::strict_int")]
+        building: EntityId,
+    },
     /// **维修建筑**：`on = true` 开始/继续维修，`false` 取消。
     /// 每 tick 修复少量 HP 并按修复量扣款（资金不足则暂停）；满血自动结束。
     Repair {
@@ -166,6 +172,9 @@ pub struct EntityView {
     /// 是否处于**维修中**（己方建筑；渲染层据此显示状态）。
     #[serde(default)]
     pub repairing: bool,
+    /// 是否是本席位的**主生产建筑**（渲染层画「主厂」标记）。
+    #[serde(default)]
+    pub primary: bool,
     /// 在建进度：`Some` = **正在施工未被使用**（MCV → 建造厂过渡态）；
     /// `None` = 完成态 / 普通单位。客户端据此禁产并显示施工进度条
     /// （施工中的建造厂**不能**作为生产前置——引擎侧同口径拒绝）。

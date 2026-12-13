@@ -627,6 +627,7 @@ fn seeded_world(
         entities: ents,
         map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
         pending_placement: Vec::new(),
+        primary_producer: BTreeMap::new(),
         next_entity_id: 0,
     }
 }

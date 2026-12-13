@@ -453,6 +453,8 @@ pub struct UiState {
     pub quit_armed: bool,
     /// 玩家主动取消的待放置条目：`sync` 不再自动重开预览（否则取消立刻被撤销）。
     pub place_dismissed: Option<ItemId>,
+    /// 上一次单击（时间, 实体 id）：双击 = 同一个建筑 0.35s 内点两下。
+    pub last_click: Option<(f64, EntityId)>,
     /// 设置面板页签（0 = 游戏 / 1 = 音频）。
     pub settings_page: usize,
     /// 音频通道开关（设置 → 音频；默认开总音效与 EVA，**建造音默认关**）。
@@ -485,6 +487,7 @@ impl UiState {
             speed_permille: 1000,
             quit_armed: false,
             place_dismissed: None,
+            last_click: None,
             settings_page: 0,
             audio_master: true,
             audio_eva: true,
@@ -736,7 +739,25 @@ impl UiState {
             let (wx, wy) = self.camera.screen_to_world(view.screen, x, y);
             match pick_at(view.rules, view.entities, wx, wy) {
                 Some(e) if e.owner == self.slot => {
+                    let now = macroquad::time::get_time();
+                    let double = matches!(
+                        self.last_click,
+                        Some((t, id)) if id == e.id && now - t < 0.35
+                    );
+                    self.last_click = Some((now, e.id));
                     self.selection = vec![e.id];
+                    // 双击己方**生产建筑** → 设为该类别的主生产建筑。
+                    let produces = view.rules.items.get(&e.kind).and_then(|d| d.produces);
+                    if double {
+                        if produces.is_some() {
+                            self.status = "已设为主生产建筑（后续单位从这里出兵）".into();
+                            return vec![self.cmd(CommandKind::SetPrimaryProducer {
+                                building: e.id,
+                            })];
+                        }
+                        self.status = "该建筑不是生产建筑".into();
+                        return Vec::new();
+                    }
                     self.status = format!("selected {}", e.id);
                     return Vec::new();
                 }
@@ -1059,6 +1080,7 @@ mod tests {
             pos_y: cy * COORD_SCALE,
             hp: 100 * 256,
             repairing: false,
+            primary: false,
             constructing: None,
         }
     }
