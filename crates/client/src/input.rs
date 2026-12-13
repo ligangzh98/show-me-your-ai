@@ -437,6 +437,12 @@ pub struct UiState {
     pub speed_permille: u64,
     /// 设置面板里「退出游戏」是否已进入二次确认（防误触）。
     pub quit_armed: bool,
+    /// 设置面板页签（0 = 游戏 / 1 = 音频）。
+    pub settings_page: usize,
+    /// 音频通道开关（设置 → 音频；默认开总音效与 EVA，**建造音默认关**）。
+    pub audio_master: bool,
+    pub audio_eva: bool,
+    pub audio_build: bool,
 }
 
 impl UiState {
@@ -462,6 +468,10 @@ impl UiState {
             settings_open: false,
             speed_permille: 1000,
             quit_armed: false,
+            settings_page: 0,
+            audio_master: true,
+            audio_eva: true,
+            audio_build: false,
         }
     }
 

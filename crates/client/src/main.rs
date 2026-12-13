@@ -739,6 +739,10 @@ async fn run(
             ui.settings_open = !ui.settings_open;
             ui.quit_armed = false;
         }
+        // 音频通道开关（设置 → 音频；音频层只做播放门控，不含模拟语义）。
+        if let Some(a) = sfx.as_ref() {
+            a.set_channels(ui.audio_master, ui.audio_eva, ui.audio_build);
+        }
         // 1. 取最新观察帧（权威状态唯一来源）。
         if let Some(o) = net.obs.lock().expect("obs 锁").take() {
             // 终局帧：最后一条观察携带 EndState（TCP/内嵌同口径），客户端
@@ -790,44 +794,90 @@ async fn run(
         if is_mouse_button_pressed(MouseButton::Left) && ui.settings_open {
             let (mx, my) = mouse_position();
             let inside = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
-            // 「退出游戏」：点一次进入确认态，再点一次才真的退出（防误触）。
-            let mut quit_clicked = false;
-            if inside(ui::quit_button_rect()) {
-                quit_clicked = true;
-                if ui.quit_armed {
-                    trace("退出游戏（用户确认）——关闭窗口，宿主与 AI 自行收尾");
-                    std::process::exit(0);
-                }
-                ui.quit_armed = true;
-                ui.status = "再点一次「退出游戏」确认".into();
-            }
-            if !quit_clicked {
-                ui.quit_armed = false;
-            }
-            for (permille, r) in ui::speed_button_rects() {
+            let mut handled = false;
+            // 页签（游戏 / 音频）
+            for (i, r) in ui::settings_tab_rects() {
                 if inside(r) {
-                    for cmd in ui.set_speed(permille) {
-                        trace(&format!("→ 指令 seq {} 游戏速度 {}‰", cmd.seq, permille));
-                        if let Some(a) = sfx.as_ref() {
-                            a.play(&a.click);
+                    ui.settings_page = i;
+                    ui.quit_armed = false;
+                    handled = true;
+                    break;
+                }
+            }
+            if !handled && ui.settings_page == 0 {
+                // 「退出游戏」：点一次进入确认态，再点一次才真的退出（防误触）。
+                if inside(ui::quit_button_rect()) {
+                    handled = true;
+                    if ui.quit_armed {
+                        trace("退出游戏（用户确认）——关闭窗口，宿主与 AI 自行收尾");
+                        std::process::exit(0);
+                    }
+                    ui.quit_armed = true;
+                    ui.status = "再点一次「退出游戏」确认".into();
+                }
+                if !handled {
+                    for (permille, r) in ui::speed_button_rects() {
+                        if inside(r) {
+                            handled = true;
+                            for cmd in ui.set_speed(permille) {
+                                trace(&format!("→ 指令 seq {} 游戏速度 {}‰", cmd.seq, permille));
+                                if let Some(a) = sfx.as_ref() {
+                                    a.sfx(&a.click);
+                                }
+                                let _ = net.cmd_tx.send(cmd);
+                            }
+                            break;
                         }
-                        let _ = net.cmd_tx.send(cmd);
                     }
-                    break;
+                }
+                if !handled {
+                    // 缩放（本地渲染参数，不需要指令）：设置面板里的四档
+                    for (zoom, r) in ui::zoom_button_rects() {
+                        if inside(r) {
+                            handled = true;
+                            ui.camera.zoom = zoom;
+                            ui.camera.clamp_to_map(map.w, map.h, screen);
+                            if let Some(a) = sfx.as_ref() {
+                                a.sfx(&a.click);
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else if !handled {
+                // 音频页三个开关（立即生效，无需保存）
+                for (i, r) in ui::audio_toggle_rects() {
+                    if inside(r) {
+                        handled = true;
+                        match i {
+                            0 => ui.audio_master = !ui.audio_master,
+                            1 => ui.audio_build = !ui.audio_build,
+                            _ => ui.audio_eva = !ui.audio_eva,
+                        }
+                        let on = match i {
+                            0 => ui.audio_master,
+                            1 => ui.audio_build,
+                            _ => ui.audio_eva,
+                        };
+                        ui.status = format!(
+                            "{}：{}",
+                            match i {
+                                0 => "总音效",
+                                1 => "建造音效",
+                                _ => "EVA 播报",
+                            },
+                            if on { "开" } else { "关" }
+                        );
+                        if let Some(a) = sfx.as_ref() {
+                            a.sfx(&a.click);
+                        }
+                        break;
+                    }
                 }
             }
-            // 缩放（本地渲染参数，不需要指令）：设置面板里的四档
-            for (zoom, r) in ui::zoom_button_rects() {
-                if inside(r) {
-                    ui.camera.zoom = zoom;
-                    ui.camera.clamp_to_map(map.w, map.h, screen);
-                    if let Some(a) = sfx.as_ref() {
-                        a.play(&a.click);
-                    }
-                    break;
-                }
-            }
-            if !quit_clicked && !inside(ui::settings_button_rect()) {
+            if handled {
+                ui.quit_armed = ui.quit_armed && ui.settings_page == 0;
+            } else if !inside(ui::settings_button_rect()) {
                 ui.settings_open = false;
                 ui.quit_armed = false;
             }
@@ -872,7 +922,7 @@ async fn run(
                         let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, ore: &ore_now, rules: &rules, screen };
                         for cmd in ui.pick_item(&view, item) {
                             if let Some(a) = sfx.as_ref() {
-                                a.play(&a.click);
+                                a.sfx(&a.click);
                             }
                             let _ = net.cmd_tx.send(cmd);
                         }
@@ -896,7 +946,7 @@ async fn run(
                 let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, ore: &ore_now, rules: &rules, screen };
                 for cmd in ui.cancel_item(&view, item) {
                     if let Some(a) = sfx.as_ref() {
-                        a.play(&a.click);
+                        a.sfx(&a.click);
                     }
                     let _ = net.cmd_tx.send(cmd);
                 }
@@ -959,7 +1009,7 @@ async fn run(
                     if cfg.spectator { "旁观不应出现！" } else { "ok" }
                 ));
                 if let Some(a) = sfx.as_ref() {
-                    a.play(&a.click);
+                    a.sfx(&a.click);
                 }
                 if net.cmd_tx.send(cmd).is_err() {
                     trace("指令通道已关闭（宿主收尾）");
@@ -987,28 +1037,28 @@ async fn run(
                     ) && last_incoming_sfx.elapsed().as_secs_f32() > 5.0
                     {
                         last_incoming_sfx = Instant::now();
-                        a.play(&a.enemy_incoming);
+                        a.eva(&a.enemy_incoming);
                     }
                     continue;
                 }
                 let Some(def) = rules.items.get(&e.kind) else { continue };
                 if def.is_conyard {
-                    a.play(&a.conyard_ready);
+                    a.eva(&a.conyard_ready);
                 } else if def.category == engine::ruleset::ItemCategory::Building {
-                    a.play(&a.building_complete);
+                    a.eva(&a.building_complete);
                 } else {
-                    a.play(&a.unit_ready);
+                    a.eva(&a.unit_ready);
                 }
             }
             if !announced_end {
                 if let Some(end) = net.end.lock().expect("end").as_ref() {
                     use engine::{Outcome, Verdict};
                     match end.detail.get(&ui.slot).map(|r| r.verdict) {
-                        Some(Verdict::Win) => a.play(&a.victory),
-                        Some(Verdict::Lose) => a.play(&a.defeat),
+                        Some(Verdict::Win) => a.eva(&a.victory),
+                        Some(Verdict::Lose) => a.eva(&a.defeat),
                         _ => {
                             if matches!(end.outcome, Outcome::Winner(_)) && ui.spectator {
-                                a.play(&a.victory);
+                                a.eva(&a.victory);
                             }
                         }
                     }
@@ -1033,12 +1083,12 @@ async fn run(
                     if hp < p_hp {
                         // 任意掉血 = 有交火：枪声（高频节流）
                         if last_shot_sfx.elapsed().as_secs_f32() > 0.12 {
-                            a.play(&a.shot);
+                            a.sfx(&a.shot);
                             last_shot_sfx = Instant::now();
                         }
                         // 己方建筑挨打 → EVA（低频节流）
                         if *owner == ui.slot && last_damage_sfx.elapsed().as_secs_f32() > 1.2 {
-                            a.play(&a.base_attacked);
+                            a.eva(&a.base_attacked);
                             last_damage_sfx = Instant::now();
                         }
                     }
@@ -1049,7 +1099,7 @@ async fn run(
                 let f = obs.economy.funds;
                 if let Some(p) = prev_funds {
                     if f > p && last_harvest_sfx.elapsed().as_secs_f32() > 2.5 {
-                        a.play(&a.harvest);
+                        a.sfx(&a.harvest);
                         last_harvest_sfx = Instant::now();
                     }
                 }
@@ -1059,28 +1109,28 @@ async fn run(
             if obs.production.iter().any(|q| q.progress > 0)
                 && last_build_sfx.elapsed().as_secs_f32() > 2.0
             {
-                a.play(&a.build);
+                a.build(&a.build);
                 last_build_sfx = Instant::now();
             }
             // 消失的实体 → 爆炸；敌方建造厂消失 → 专门播报
             for (id, (owner, _, is_cy)) in prev.iter() {
                 if !cur.contains_key(id) {
-                    a.play(&a.boom);
+                    a.sfx(&a.boom);
                     if *owner != ui.slot && *is_cy {
-                        a.play(&a.enemy_conyard_down);
+                        a.eva(&a.enemy_conyard_down);
                     }
                 }
             }
             // 资金见底提示（限流 8s）
             if !ui.spectator && obs.economy.funds < 600 && last_nofunds_sfx.elapsed().as_secs_f32() > 8.0 {
                 last_nofunds_sfx = Instant::now();
-                a.play(&a.no_funds);
+                a.eva(&a.no_funds);
             }
             // 断电（供需翻转）只播一次
             let (sup, dem) = (obs.economy.power_supply, obs.economy.power_demand);
             if !ui.spectator {
                 if dem > sup && !low_power_announced {
-                    a.play(&a.low_power);
+                    a.eva(&a.low_power);
                     low_power_announced = true;
                 } else if dem <= sup {
                     low_power_announced = false;
@@ -1161,14 +1211,7 @@ async fn run(
         ui::draw_selection_panel(scene.obs, scene.rules, &ui.selection, lang, cjk_font.as_ref());
         ui::draw_message_bar(&ui.status, lang, cjk_font.as_ref());
         ui::draw_settings_button(ui.settings_open, lang, cjk_font.as_ref());
-        ui::draw_settings_panel(
-            ui.settings_open,
-            ui.speed_permille,
-            ui.camera.zoom,
-            ui.quit_armed,
-            lang,
-            cjk_font.as_ref(),
-        );
+        ui::draw_settings_panel(&ui, lang, cjk_font.as_ref());
         // 用「画这一帧时」的状态再判一次：本帧刚按 Esc 开面板也能立刻还回系统光标
         if !ui.settings_open && pointer_in_window() {
             ui::draw_custom_cursor(scene.obs, scene.rules, scene.ui);
@@ -1260,14 +1303,7 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene, lang: l10n::Lan
     ui::draw_selection_panel(scene.obs, scene.rules, &scene.ui.selection, lang, cjk_font);
     ui::draw_message_bar(&scene.ui.status, lang, cjk_font);
     ui::draw_settings_button(scene.ui.settings_open, lang, cjk_font);
-    ui::draw_settings_panel(
-        scene.ui.settings_open,
-        scene.ui.speed_permille,
-        scene.ui.camera.zoom,
-        scene.ui.quit_armed,
-        lang,
-        cjk_font,
-    );
+    ui::draw_settings_panel(scene.ui, lang, cjk_font);
     ui::draw_custom_cursor(scene.obs, scene.rules, scene.ui);
     set_default_camera();
     let img = rt.texture.get_texture_data();

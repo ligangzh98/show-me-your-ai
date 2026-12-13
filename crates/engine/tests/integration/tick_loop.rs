@@ -666,9 +666,13 @@ fn test_step_wires_tick_production_with_power() {
         "⓪ 按席位结算：A 的电厂不给 B 供电"
     );
     let progress = |player: PlayerId| e.world().queues[&(player, ItemCategory::Vehicle)][0].progress;
-    assert_eq!(progress(0), 3 * 1000, "充足档 1000‰/tick × 3 tick");
-    assert_eq!(progress(1), 3 * 250, "断电走地板 250‰/tick × 3 tick（含建筑/单位同罚口径）");
-    assert_eq!(progress(0) - progress(1), 2250, "进度差 = 两席位 ⓪ 因子差逐 tick 累积（队列真消费 ⓪ 结算值）");
+    assert_eq!(progress(0), 3 * 2000, "充足档 2000‰/tick（全局速率 2×）× 3 tick");
+    assert_eq!(
+        progress(1),
+        3 * 500,
+        "断电走地板 250‰ × 全局 2× = 500‰/tick × 3 tick（含建筑/单位同罚口径）"
+    );
+    assert_eq!(progress(0) - progress(1), 4500, "进度差 = 两席位 ⓪ 因子差逐 tick 累积（队列真消费 ⓪ 结算值）");
 }
 
 /// Task 12 时序钉（brief 测试交付物，堵永真断言的坑）：**⓪ 先于 ①② 是结构性
@@ -947,14 +951,14 @@ fn test_deploy_construction_progress_and_build_gate() {
         "下一 tick 的 ⓪ 才计入完成建造厂供给（不回归既有口径）"
     );
 
-    // 完成后 Build 放行（渐进扣款：第 1 tick 只付 1）。
+    // 完成后 Build 放行（渐进扣款：第 1 tick 付 2 = 600 × 2000 / 600000）。
     e.submit(
         &s0,
         PlayerCommand { player: 0, seq: 4, tick: 0, kind: CommandKind::Build { item: POWER_PLANT } },
     )
     .expect("Build 应入队");
     e.step();
-    assert_eq!(e.world().players[&0].funds, funds0 - 1, "完成后 Build 放行（渐进扣款，首 tick 付 1）");
+    assert_eq!(e.world().players[&0].funds, funds0 - 2, "完成后 Build 放行（渐进扣款，首 tick 付 2）");
     assert_eq!(
         e.world().queues[&(0, ItemCategory::Building)][0].item,
         POWER_PLANT,
@@ -1021,22 +1025,22 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
         PlayerCommand { player: 0, seq: 2, tick: 0, kind: CommandKind::Build { item: POWER_PLANT } },
     )
     .expect("Build 应入队");
-    e.step(); // 生产 tick 1/600（① 入队同 tick ② 即推进）
+    e.step(); // 生产 tick 1/300（全局速率 2×；① 入队同 tick ② 即推进）
     assert_eq!(
         e.world().players[&0].funds,
-        rules.starting_funds - 1,
-        "建造按进度扣款（首 tick 付 1）"
+        rules.starting_funds - 2,
+        "建造按进度扣款（首 tick 付 2 = 600 × 2000 / 600000）"
     );
-    for _ in 0..598 {
-        e.step(); // 生产 tick 2..599
+    for _ in 0..298 {
+        e.step(); // 生产 tick 2..299
     }
     assert_eq!(
         e.world().queues[&(0, ItemCategory::Building)][0].progress,
-        599_000,
-        "全速 1000‰/tick（无需求 = 充足档；total = cost × 1000）"
+        598_000,
+        "全速 2000‰/tick（无需求 = 充足档；全局速率 2×）"
     );
     assert!(e.world().pending_placement.is_empty(), "未完成不得进完成未放置");
-    e.step(); // 生产 tick 600 → 完成
+    e.step(); // 生产 tick 300 → 完成
     assert_eq!(e.world().pending_placement, vec![(0, POWER_PLANT)], "建筑走「完成未放置」");
     e.submit(
         &s0,
@@ -1057,22 +1061,22 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
         PlayerCommand { player: 0, seq: 4, tick: 0, kind: CommandKind::Build { item: REFINERY } },
     )
     .expect("Build 应入队");
-    e.step(); // 生产 tick 1/2000
+    e.step(); // 生产 tick 1/1000（电厂 +100 供电 → 充足档，全局速率 2×）
     assert_eq!(
         e.world().players[&0].funds,
-        rules.starting_funds - 600 - 1,
-        "电厂已按进度付清 600 + 精炼首 tick 付 1"
+        rules.starting_funds - 600 - 2,
+        "电厂已按进度付清 600 + 精炼首 tick 付 2"
     );
-    for _ in 0..1_998 {
-        e.step(); // 生产 tick 2..1999
+    for _ in 0..998 {
+        e.step(); // 生产 tick 2..999
     }
     assert_eq!(
         e.world().queues[&(0, ItemCategory::Building)][0].progress,
-        1_999_000,
-        "全速 1000‰/tick（电厂充足档，队列真消费 ⓪ 结算值）"
+        1_998_000,
+        "全速 2000‰/tick（电厂充足档，队列真消费 ⓪ 结算值）"
     );
     assert!(e.world().pending_placement.is_empty(), "未完成不得进完成未放置");
-    e.step(); // 生产 tick 2000 → 完成
+    e.step(); // 生产 tick 1000 → 完成
     assert!(
         e.world().queues.get(&(0, ItemCategory::Building)).is_none(),
         "队列清空即移除键（键存在 ⟺ 队列非空）"
@@ -1100,17 +1104,17 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
         PlayerCommand { player: 0, seq: 6, tick: 0, kind: CommandKind::Build { item: WAR_FACTORY } },
     )
     .expect("Build 应入队");
-    e.step(); // 生产 tick 1/2000
+    e.step(); // 生产 tick 1/1000
     assert_eq!(
         e.world().players[&0].funds,
-        rules.starting_funds - 600 - 2_000 - 1,
-        "已付：电厂 600 + 精炼 2000 + 车厂首 tick 1"
+        rules.starting_funds - 600 - 2_000 - 2,
+        "已付：电厂 600 + 精炼 2000 + 车厂首 tick 2"
     );
-    for _ in 0..1_998 {
-        e.step(); // 生产 tick 2..1999
+    for _ in 0..998 {
+        e.step(); // 生产 tick 2..999
     }
     assert!(e.world().pending_placement.is_empty(), "未完成不得进完成未放置");
-    e.step(); // 生产 tick 2000 → 完成
+    e.step(); // 生产 tick 1000 → 完成
     assert_eq!(e.world().pending_placement, vec![(0, WAR_FACTORY)], "车厂进完成未放置");
     e.submit(
         &s0,
@@ -1139,7 +1143,7 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
         PlayerCommand { player: 0, seq: 8, tick: 0, kind: CommandKind::Train { item: MINER } },
     )
     .expect("Train 应入队");
-    e.step(); // 生产 tick 1/1400（供 100 ≥ 需 80 → 充足档）
+    e.step(); // 生产 tick 1/700（供 200 ≥ 需 120 → 充足档，全局速率 2×）
     assert_eq!(
         e.power(),
         Some(BTreeMap::from([
@@ -1150,14 +1154,14 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
     );
     assert_eq!(
         e.world().players[&0].funds,
-        rules.starting_funds - 600 - 2_000 - 2_000 - 1,
-        "已付：600+2000+2000 付清 + 矿车首 tick 1"
+        rules.starting_funds - 600 - 2_000 - 2_000 - 2,
+        "已付：600+2000+2000 付清 + 矿车首 tick 2"
     );
-    for _ in 0..1_398 {
-        e.step(); // 生产 tick 2..1399
+    for _ in 0..698 {
+        e.step(); // 生产 tick 2..699
     }
     assert_eq!(e.world().entities.len(), 5, "未完成不得出兵（非永真前提）");
-    e.step(); // 生产 tick 1400 → 出兵
+    e.step(); // 生产 tick 700 → 出兵
     assert_eq!(e.world().entities.len(), 6, "出兵创建实体（席位最小 id 锚点出兵）");
     let miner = &e.world().entities[&5];
     assert_eq!((miner.owner, miner.kind), (0, MINER));

@@ -157,6 +157,8 @@ fn draw_entities(scene: &Scene) {
         is_unit: bool,
         fw: f32,
         fh: f32,
+        /// 在建进度（MCV → 建造厂过渡态）：建筑上方直接显示，不必点选。
+        constructing: Option<protocol::ConstructionView>,
     }
     let mut items: Vec<Item> = Vec::with_capacity(obs.entities.len());
     for e in &obs.entities {
@@ -180,6 +182,7 @@ fn draw_entities(scene: &Scene) {
             is_unit,
             fw,
             fh,
+            constructing: e.constructing,
         });
     }
     items.sort_by(|a, b| {
@@ -238,6 +241,61 @@ fn draw_entities(scene: &Scene) {
             Color::new(0.95, 0.3, 0.3, 1.0)
         };
         draw_rectangle(hx - bw / 2.0, hy - 8.0, bw * frac, bh, col);
+
+        // 在建进度：**直接画在建筑上方**（不用点选；基地展开时最有用）
+        if let Some(cv) = it.constructing {
+            let frac = if cv.total == 0 {
+                0.0
+            } else {
+                (cv.progress as f32 / cv.total as f32).clamp(0.0, 1.0)
+            };
+            let (bx, by) = iso.project(
+                (sw, sh),
+                it.gx + it.fw / 2.0,
+                it.gy + it.fh / 2.0,
+                top_z + 0.55,
+            );
+            let w = (it.fw.max(1.0) * ui.camera.zoom * 0.6).max(52.0);
+            let h = 5.0;
+            draw_rectangle(bx - w / 2.0, by, w, h, Color::new(0.06, 0.07, 0.08, 0.9));
+            draw_rectangle(
+                bx - w / 2.0,
+                by,
+                w * frac,
+                h,
+                Color::new(0.85, 0.7, 0.23, 1.0),
+            );
+            draw_rectangle_lines(
+                bx - w / 2.0,
+                by,
+                w,
+                h,
+                1.0,
+                Color::new(0.55, 0.45, 0.15, 0.9),
+            );
+            let pct = (frac * 100.0).round() as i64;
+            let label = if scene.lang.zh() {
+                format!("施工中 {pct}%")
+            } else {
+                format!("BUILDING {pct}%")
+            };
+            let dim = l10n::measure(scene.font, &label, 12.0);
+            draw_rectangle(
+                bx - dim.width / 2.0 - 4.0,
+                by - 15.0,
+                dim.width + 8.0,
+                15.0,
+                Color::new(0.0, 0.0, 0.0, 0.72),
+            );
+            l10n::text(
+                scene.font,
+                &label,
+                bx - dim.width / 2.0,
+                by - 4.0,
+                12.0,
+                Color::new(0.95, 0.85, 0.5, 1.0),
+            );
+        }
 
         // 选中：脚下菱形描边
         if ui.selection.contains(&it.id) {

@@ -9,6 +9,8 @@
 //!
 //! 文案与语音文件对应关系见 `assets/audio/eva/README.md`。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use macroquad::audio::{load_sound_from_bytes, play_sound, PlaySoundParams, Sound};
 
 macro_rules! snd {
@@ -34,6 +36,10 @@ pub struct Audio {
     pub build: Sound,
     pub harvest: Sound,
     pub boom: Sound,
+    /// 通道门控（UI 每帧同步；默认：总音效开、EVA 开、**建造音关**）。
+    master_on: AtomicBool,
+    eva_on: AtomicBool,
+    build_on: AtomicBool,
 }
 
 impl Audio {
@@ -60,11 +66,21 @@ impl Audio {
             build: l!(snd!("sfx/build.wav")),
             harvest: l!(snd!("sfx/harvest.wav")),
             boom: l!(snd!("sfx/boom.wav")),
+            master_on: AtomicBool::new(true),
+            eva_on: AtomicBool::new(true),
+            build_on: AtomicBool::new(false),
         })
     }
 
-    /// 播放一次（不循环）。
-    pub fn play(&self, s: &Sound) {
+    /// 同步设置面板的三个开关（主音效 / EVA 播报 / 建造音）。
+    pub fn set_channels(&self, master: bool, eva: bool, build: bool) {
+        self.master_on.store(master, Ordering::Relaxed);
+        self.eva_on.store(eva, Ordering::Relaxed);
+        self.build_on.store(build, Ordering::Relaxed);
+    }
+
+    /// 播放一次（不循环；不做门控）。
+    fn play_raw(&self, s: &Sound) {
         play_sound(
             s,
             PlaySoundParams {
@@ -72,5 +88,26 @@ impl Audio {
                 volume: 0.85,
             },
         );
+    }
+
+    /// 普通音效（点击/枪声/爆炸/采矿）。
+    pub fn sfx(&self, s: &Sound) {
+        if self.master_on.load(Ordering::Relaxed) {
+            self.play_raw(s);
+        }
+    }
+
+    /// EVA 播报（受「EVA 播报」开关控制）。
+    pub fn eva(&self, s: &Sound) {
+        if self.master_on.load(Ordering::Relaxed) && self.eva_on.load(Ordering::Relaxed) {
+            self.play_raw(s);
+        }
+    }
+
+    /// 建造推进音（默认关；玩家可在设置 → 音频里打开）。
+    pub fn build(&self, s: &Sound) {
+        if self.master_on.load(Ordering::Relaxed) && self.build_on.load(Ordering::Relaxed) {
+            self.play_raw(s);
+        }
     }
 }

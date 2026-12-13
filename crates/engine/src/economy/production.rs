@@ -304,6 +304,10 @@ fn has_completed_producer(
 /// （出兵点 = 席位最小 `EntityId` 实体锚点格）。队列清空即移除键
 /// （「键存在 ⟺ 队列非空」不变量）。条目缺失规则表属不变量违例，
 /// 防御性丢弃不 panic（确定性不破坏）。
+/// 全局生产速率（‰，相对条目总进度）：**2000 = 建造耗时减半**（手感调优，
+/// 用户反馈「3 倍速下建造仍太慢」）。与电力倍率、多生产建筑倍率**相乘**。
+const PRODUCTION_RATE_PERMILLE: u64 = 2000;
+
 /// 多生产建筑加速倍率（‰）：该类别**已完成**的生产建筑数量 n →
 /// `1000 + 500×(n−1)`，封顶 `4000`（1 栋 1×、2 栋 1.5×、3 栋 2×、7 栋及以上 4×）。
 /// 在建（`BuildingUnderConstruction`）不计；确定性：只按实体表计数。
@@ -339,8 +343,13 @@ pub fn tick_production(
         let base = production_speed_permille(&power.get(&player).copied().unwrap_or_default(), rules)
             // 「进度永不归零」硬约束的防御收口（正常口径由非零下限保证）。
             .max(1) as u64;
-        // 多生产建筑加速（同类别每多一栋已完成的生产建筑 +50%，封顶 4×）。
-        let speed = (base * producer_multiplier_permille(world, rules, player, category) / 1000)
+        // 多生产建筑加速（同类别每多一栋已完成的生产建筑 +50%，封顶 4×），
+        // 再乘全局生产速率（建造耗时减半）。
+        let speed = (base
+            * PRODUCTION_RATE_PERMILLE
+            / 1000
+            * producer_multiplier_permille(world, rules, player, category)
+            / 1000)
             .max(1);
         // **渐进扣款**：按「进度占比」付款 —— paid_target = cost × progress / total。
         // 本 tick 应付 = 新旧 target 之差；资金不足 → 本条停滞（不推进、不扣款）。

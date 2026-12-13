@@ -146,17 +146,20 @@ fn test_extra_producers_speed_up_production() {
     let mut w = world(100_000, vec![ent(1, 0, BARRACKS, 0, 0)]);
     apply_enqueue(&mut w, &r, 0, INFANTRY).expect("有兵营应可入队");
 
-    // n 栋 → 每 tick 推进量（‰）：1× 1000、2 栋 1500、3 栋 2000、4 栋 2500、
-    // 5 栋 3000、6 栋 3500、7 栋 4000（封顶）、8 栋仍 4000。
-    let mut prev = 0u64;
+    // n 栋 → 每 tick 推进量（‰，含全局 2×）：1 栋 2000、2 栋 3000、3 栋 4000、
+    // 4 栋 5000、5 栋 6000、6 栋 7000、7 栋 8000（封顶）、8 栋仍 8000。
+    let mut prev = 2_000u64; // 首 tick（1 栋）已在下面第一次 tick 前扣除
+    // 先推进一 tick 建立基准（1 栋 = 2000‰/tick）。
+    tick_production(&mut w, &r, &full_power());
+    prev = q(&w, 0, ItemCategory::Infantry)[0].progress;
     for (n, want) in [
-        (2u64, 1_500u64),
-        (3, 2_000),
-        (4, 2_500),
-        (5, 3_000),
-        (6, 3_500),
-        (7, 4_000),
-        (8, 4_000),
+        (2u64, 3_000u64),
+        (3, 4_000),
+        (4, 5_000),
+        (5, 6_000),
+        (6, 7_000),
+        (7, 8_000),
+        (8, 8_000),
     ] {
         while (w
             .entities
@@ -191,7 +194,7 @@ fn test_extra_producers_speed_up_production() {
     }
     tick_production(&mut w, &r, &full_power());
     let now = q(&w, 0, ItemCategory::Infantry)[0].progress;
-    assert_eq!(now - prev, 1_500, "在建不计：2 栋有效 → 1.5×");
+    assert_eq!(now - prev, 3_000, "在建不计：2 栋有效 → 1.5× × 全局 2×");
 
     // 低电地板（250‰）也按倍率放大：250 × 1500 / 1000 = 375。
     let low = BTreeMap::from([(0, PowerState { supply: 0, demand: 100 })]);
@@ -203,8 +206,8 @@ fn test_extra_producers_speed_up_production() {
     tick_production(&mut w2, &r, &low);
     assert_eq!(
         q(&w2, 0, ItemCategory::Infantry)[0].progress,
-        375,
-        "低电地板 250‰ × 1.5 = 375‰"
+        750,
+        "低电地板 250‰ × 1.5 × 全局 2× = 750‰"
     );
 }
 
@@ -233,42 +236,42 @@ fn test_production_building_destroyed_cancels_only_its_category_queue() {
     apply_enqueue(&mut w, &r, 1, INFANTRY).expect("资金足够");
     assert_eq!(w.players[&0].funds, 10_000, "入队不扣款（随进度扣）");
 
-    // 全速推进 150 tick：进度 150_000；已付 = cost × 150_000 / total。
-    // 步兵：200 × 150_000 / 200_000 = 150；载具：700 × 150_000 / 700_000 = 150。
-    for _ in 0..150 {
+    // 推进 50 tick（全局 2× → 2000‰/tick）：进度 100_000；已付 = cost × 100_000 / total。
+    // 步兵：200 × 100_000 / 200_000 = 100；载具：700 × 100_000 / 700_000 = 100。
+    for _ in 0..50 {
         tick_production(&mut w, &r, &full_power());
     }
     assert_eq!(
         q(&w, 0, ItemCategory::Infantry),
-        vec![QueueEntry { item: INFANTRY, progress: 150_000, total: 200_000, paid: 150 }]
+        vec![QueueEntry { item: INFANTRY, progress: 100_000, total: 200_000, paid: 100 }]
     );
     assert_eq!(
         q(&w, 0, ItemCategory::Vehicle),
-        vec![QueueEntry { item: VEHICLE, progress: 150_000, total: 700_000, paid: 150 }]
+        vec![QueueEntry { item: VEHICLE, progress: 100_000, total: 700_000, paid: 100 }]
     );
-    assert_eq!(w.players[&0].funds, 10_000 - 150 - 150, "按进度累计扣款");
+    assert_eq!(w.players[&0].funds, 10_000 - 100 - 100, "按进度累计扣款");
 
     // 杀电厂（无 produces）→ 不取消任何队列、不退款。
     on_building_destroyed(&mut w, 3, &r);
     assert_eq!(q(&w, 0, ItemCategory::Infantry).len(), 1, "杀电厂不取消步兵队列");
     assert_eq!(q(&w, 0, ItemCategory::Vehicle).len(), 1, "杀电厂不取消坦克队列");
-    assert_eq!(w.players[&0].funds, 10_000 - 300, "无 produces 被毁实体不退款");
+    assert_eq!(w.players[&0].funds, 10_000 - 200, "无 produces 被毁实体不退款");
 
-    // 杀兵营 → 取消步兵队列，退「已付」150。
+    // 杀兵营 → 取消步兵队列，退「已付」100。
     on_building_destroyed(&mut w, 1, &r);
     assert!(q(&w, 0, ItemCategory::Infantry).is_empty(), "杀兵营取消步兵队列");
     assert!(!w.queues.contains_key(&(0, ItemCategory::Infantry)), "空队列移除键");
-    assert_eq!(w.players[&0].funds, 10_000 - 300 + 150, "退款 = 已付金额");
+    assert_eq!(w.players[&0].funds, 10_000 - 200 + 100, "退款 = 已付金额");
 
-    // 杀车厂 → 取消坦克队列，退已付 150。
+    // 杀车厂 → 取消坦克队列，退已付 100。
     on_building_destroyed(&mut w, 2, &r);
     assert!(q(&w, 0, ItemCategory::Vehicle).is_empty(), "杀车厂取消坦克队列");
     assert_eq!(w.players[&0].funds, 10_000, "两笔退款后回到原额");
 
     // 席位隔离：席位 1 未受影响（其条目仍在、资金未被扣/退）。
     assert_eq!(q(&w, 1, ItemCategory::Infantry).len(), 1, "席位 1 队列不受影响");
-    // 席位 1 同被打表推进 150 tick：渐进扣款已付 150（不被席位 0 的退款波及）。
-    assert_eq!(w.players[&1].funds, 5_000 - 150, "席位 1 只受自己生产扣款影响");
+    // 席位 1 同被打表推进 50 tick：渐进扣款已付 100（不被席位 0 的退款波及）。
+    assert_eq!(w.players[&1].funds, 5_000 - 100, "席位 1 只受自己生产扣款影响");
 
     // 单位被毁不触碰任何队列。
     apply_enqueue(&mut w, &r, 1, VEHICLE).expect("资金足够");
@@ -392,14 +395,14 @@ fn test_production_queue_honor_low_power_penalty_with_floor() {
     let mut w = world(1_000, vec![ent(1, 0, REFINERY, 0, 0), conyard_ent(2, 0, CONYARD, 6, 0)]);
     apply_enqueue(&mut w, &r, 0, POWER_PLANT).expect("资金足够"); // −600，进建筑队列
 
-    // 低电调制：减速到非零下限 250‰（1/4 速），不归零。
+    // 低电调制：减速到非零下限 250‰（1/4 速），再乘全局速率 2× = 500‰/tick。
     let power = settle_power(&mut w, &r);
     assert_eq!(production_speed_permille(&power[&0], &r), 250, "断电降档到下限 250‰");
     tick_production(&mut w, &r, &power);
-    assert_eq!(q(&w, 0, ItemCategory::Building)[0].progress, 250, "断电按下限推进，不停");
+    assert_eq!(q(&w, 0, ItemCategory::Building)[0].progress, 500, "断电按下限推进（250‰×2），不停");
 
-    // 电厂生产可以完成：total 600_000 / 250‰ = 2400 tick（首 tick 已推进 1）。
-    for _ in 1..2400 {
+    // 电厂生产可以完成：total 600_000 / 500‰ = 1200 tick（首 tick 已推进一次）。
+    for _ in 1..1200 {
         let power = settle_power(&mut w, &r);
         tick_production(&mut w, &r, &power);
     }
@@ -446,8 +449,8 @@ fn test_production_queue_speed_modulated_by_power() {
     for _ in 0..10 {
         tick_production(&mut w, &r, &power);
     }
-    assert_eq!(q(&w, 0, ItemCategory::Infantry)[0].progress, 10_000, "充足档 1000‰/tick");
-    assert_eq!(q(&w, 1, ItemCategory::Infantry)[0].progress, 2_500, "低电档 250‰/tick（下限）");
+    assert_eq!(q(&w, 0, ItemCategory::Infantry)[0].progress, 20_000, "充足档 2000‰/tick（全局 2×）");
+    assert_eq!(q(&w, 1, ItemCategory::Infantry)[0].progress, 5_000, "低电档 500‰/tick（250‰×2）");
     // 按席位调制互不影响：同一类别队列结构、两种速度精确 4:1。
     assert_eq!(
         q(&w, 0, ItemCategory::Infantry)[0].progress,
@@ -751,12 +754,12 @@ fn test_cancel_production_refunds_and_frees_slot() {
     let mut w = world(1_000, vec![ent(1, 0, BARRACKS, 0, 0), conyard_ent(2, 0, CONYARD, 4, 0)]);
     let funds0 = w.players[&0].funds;
 
-    // 渐进扣款：入队不扣钱；推进 1 tick 后队首已付 1（200 × 1000 / 200000）。
+    // 渐进扣款：入队不扣钱；推进 1 tick 后队首已付 2（200 × 2000 / 200000）。
     apply_enqueue(&mut w, &r, 0, INFANTRY).expect("步兵 1");
     apply_enqueue(&mut w, &r, 0, INFANTRY).expect("步兵 2");
     assert_eq!(w.players[&0].funds, funds0, "入队不扣款");
     tick_production(&mut w, &r, &full_power());
-    assert_eq!(w.players[&0].funds, funds0 - 1, "按进度付款");
+    assert_eq!(w.players[&0].funds, funds0 - 2, "按进度付款");
     assert_eq!(
         w.queues.get(&(0, ItemCategory::Infantry)).map(|q| q.len()),
         Some(2),
@@ -765,14 +768,14 @@ fn test_cancel_production_refunds_and_frees_slot() {
 
     // 取消最后一条（未开工、已付 0）→ 无退款；队列剩一条。
     apply_cancel_production(&mut w, &r, 0, ItemCategory::Infantry).expect("取消一条");
-    assert_eq!(w.players[&0].funds, funds0 - 1, "未开工条目无款可退");
+    assert_eq!(w.players[&0].funds, funds0 - 2, "未开工条目无款可退");
     assert_eq!(
         w.queues.get(&(0, ItemCategory::Infantry)).map(|q| q.len()),
         Some(1),
         "仍保留一条"
     );
 
-    // 取消剩下那条（已付 1）→ 退回 1。
+    // 取消剩下那条（已付 2）→ 退回 2。
     apply_cancel_production(&mut w, &r, 0, ItemCategory::Infantry).expect("取消剩下一条");
     assert_eq!(w.players[&0].funds, funds0, "退已付金额");
     assert!(!w.queues.contains_key(&(0, ItemCategory::Infantry)), "空队列移除键");

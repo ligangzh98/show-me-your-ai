@@ -328,7 +328,9 @@ fn test_official_bot_can_mine_build_and_push() {
             let cmds = official.on_observation(&obs);
             for cmd in &cmds {
                 if let CommandKind::Attack { units, target } = &cmd.kind {
-                    let army_ok = units.len() >= 6
+                    // AI 的推线阈值 PUSH_MIN = 3（生产提速后更早开打；目标可能在攒到
+                    // 6 之前就被打死，所以按 PUSH_MIN 断言「攒队后推敌」）。
+                    let army_ok = units.len() >= 3
                         && units.iter().all(|id| {
                             obs.entities.iter().any(|e| {
                                 e.id == *id
@@ -371,7 +373,7 @@ fn test_official_bot_can_mine_build_and_push() {
     }
     // 能采：矿车入账可观测。
     assert!(deposit_tick.is_some(), "官方 AI 的矿车必须入账（能采）");
-    // 能推：攒队后向敌方可见实体发起 Attack（选择集 = 己方步兵/载具 ≥ 6）。
+    // 能推：攒队后向敌方可见实体发起 Attack（选择集 = 己方步兵/载具 ≥ PUSH_MIN(3)）。
     assert!(attack.is_some(), "官方 AI 必须攒队后推敌（能推）");
 }
 

@@ -595,8 +595,17 @@ pub fn settings_button_rect() -> (f32, f32, f32, f32) {
 /// 设置面板矩形（居中于游戏区，不压侧栏）。
 pub fn settings_panel_rect() -> (f32, f32, f32, f32) {
     let (sw, sh) = (screen_width(), screen_height());
-    let (w, h) = (400.0f32, 380.0f32);
+    let (w, h) = (400.0f32, 340.0f32);
     ((sw - SIDEBAR_W - w) / 2.0, (sh - h) / 2.0, w, h)
+}
+
+/// 设置面板页签：`(页号, 矩形)`（0 = 游戏 / 1 = 音频）。
+pub fn settings_tab_rects() -> [(usize, (f32, f32, f32, f32)); 2] {
+    let (px, py, _pw, _ph) = settings_panel_rect();
+    [
+        (0, (px + 16.0, py + 12.0, 88.0, 28.0)),
+        (1, (px + 110.0, py + 12.0, 88.0, 28.0)),
+    ]
 }
 
 /// 倍速按钮矩形（与绘制共用同一套布局）。
@@ -641,7 +650,7 @@ pub fn zoom_button_rects() -> [(f32, (f32, f32, f32, f32)); 4] {
     let (px, py, _pw, _ph) = settings_panel_rect();
     let mut out = [(0.0f32, (0.0, 0.0, 0.0, 0.0)); 4];
     for (i, z) in ZOOM_STEPS.iter().enumerate() {
-        out[i] = (*z, (px + 16.0 + i as f32 * 92.0, py + 192.0, 84.0, 40.0));
+        out[i] = (*z, (px + 16.0 + i as f32 * 92.0, py + 176.0, 84.0, 40.0));
     }
     out
 }
@@ -649,7 +658,18 @@ pub fn zoom_button_rects() -> [(f32, (f32, f32, f32, f32)); 4] {
 /// 设置面板里的「退出游戏」按钮矩形（二次确认才真的退）。
 pub fn quit_button_rect() -> (f32, f32, f32, f32) {
     let (px, py, _pw, _ph) = settings_panel_rect();
-    (px + 16.0, py + 278.0, 240.0, 38.0)
+    (px + 16.0, py + 262.0, 240.0, 36.0)
+}
+
+/// 音频页三个开关：`(序号, 矩形)`（0 总音效 / 1 建造音 / 2 EVA 播报）。
+pub fn audio_toggle_rects() -> [(usize, (f32, f32, f32, f32)); 3] {
+    let (px, py, _pw, _ph) = settings_panel_rect();
+    let x = px + 268.0;
+    [
+        (0, (x, py + 64.0, 116.0, 30.0)),
+        (1, (x, py + 116.0, 116.0, 30.0)),
+        (2, (x, py + 168.0, 116.0, 30.0)),
+    ]
 }
 
 /// 侧栏底部「设置 / 游戏速度」按钮。
@@ -668,16 +688,47 @@ pub fn draw_settings_button(open: bool, lang: Lang, font: Option<&Font>) {
     );
 }
 
-/// 设置面板：压暗背景 + 游戏速度按钮组 + 提示。
-pub fn draw_settings_panel(
-    open: bool,
-    speed_permille: u64,
-    zoom: f32,
-    quit_armed: bool,
-    lang: Lang,
+fn toggle_button(
     font: Option<&Font>,
+    r: (f32, f32, f32, f32),
+    on: bool,
+    lang: Lang,
+    mx: f32,
+    my: f32,
 ) {
-    if !open {
+    let hot = mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
+    let fill = if on {
+        0x33403a
+    } else if hot {
+        0x222a31
+    } else {
+        0x1b2126
+    };
+    panel(r.0, r.1, r.2, r.3, fill, !on);
+    let label = if on {
+        if lang.zh() { "开" } else { "ON" }
+    } else if lang.zh() {
+        "关"
+    } else {
+        "OFF"
+    };
+    let dim = l10n::measure(font, label, 15.0);
+    l10n::text(
+        font,
+        label,
+        r.0 + (r.2 - dim.width) / 2.0,
+        r.1 + 21.0,
+        15.0,
+        c(if on { 0x8ae09a } else { TEXT_DIM }),
+    );
+    if on {
+        draw_rectangle_lines(r.0, r.1, r.2, r.3, 2.0, c(0x5ac86e));
+    }
+}
+
+/// 设置面板：页签（游戏 / 音频）+ 对应页内容 + 退出游戏。
+pub fn draw_settings_panel(ui: &crate::input::UiState, lang: Lang, font: Option<&Font>) {
+    if !ui.settings_open {
         return;
     }
     let (px, py, pw, ph) = settings_panel_rect();
@@ -690,121 +741,169 @@ pub fn draw_settings_panel(
     );
     panel(px, py, pw, ph, PANEL, false);
     draw_rectangle_lines(px, py, pw, ph, 2.0, c(EDGE_LIGHT));
-    l10n::text(font, if lang.zh() { "设置" } else { "SETTINGS" }, px + 16.0, py + 32.0, 20.0, c(TEXT));
-    l10n::text(
-        font,
-        if lang.zh() { "游戏速度" } else { "GAME SPEED" },
-        px + 16.0,
-        py + 62.0,
-        15.0,
-        c(TEXT_DIM),
-    );
     let (mx, my) = mouse_position();
-    for (permille, (bx, by, bw, bh)) in speed_button_rects() {
-        let active = permille == speed_permille;
-        let hot = mx >= bx && mx <= bx + bw && my >= by && my <= by + bh;
-        panel(
-            bx,
-            by,
-            bw,
-            bh,
-            if active {
-                0x33403a
-            } else if hot {
-                0x222a31
-            } else {
-                0x1b2126
-            },
-            !active,
-        );
-        let label = speed_label(permille);
-        let dim = l10n::measure(font, &label, 17.0);
-        l10n::text(
-            font,
-            &label,
-            bx + (bw - dim.width) / 2.0,
-            by + 26.0,
-            17.0,
-            c(if active { 0x8ae09a } else { TEXT }),
-        );
-        if active {
-            draw_rectangle_lines(bx, by, bw, bh, 2.0, c(0x5ac86e));
-        }
-    }
-    // 缩放行（滚轮缩放已关闭，统一在这里调）
-    l10n::text(
-        font,
-        if lang.zh() { "缩放" } else { "ZOOM" },
-        px + 16.0,
-        py + 162.0,
-        15.0,
-        c(TEXT_DIM),
-    );
-    for (i, (z, (bx, by, bw, bh))) in zoom_button_rects().into_iter().enumerate() {
-        let active = (zoom - z).abs() < 1.0;
-        let hot = mx >= bx && mx <= bx + bw && my >= by && my <= by + bh;
-        panel(
-            bx,
-            by,
-            bw,
-            bh,
-            if active { 0x33403a } else if hot { 0x222a31 } else { 0x1b2126 },
-            !active,
-        );
-        let label = zoom_label(i, lang.zh());
+
+    // 页签
+    for (i, (px_, py_, pw_, ph_)) in settings_tab_rects().iter().map(|(i, r)| (*i, *r)).collect::<Vec<_>>() {
+        let active = ui.settings_page == i;
+        panel(px_, py_, pw_, ph_, if active { 0x2a323c } else { 0x14181c }, !active);
+        let label = if i == 0 {
+            if lang.zh() { "游戏" } else { "GAME" }
+        } else if lang.zh() {
+            "音频"
+        } else {
+            "AUDIO"
+        };
         let dim = l10n::measure(font, label, 15.0);
         l10n::text(
             font,
             label,
-            bx + (bw - dim.width) / 2.0,
-            by + 26.0,
+            px_ + (pw_ - dim.width) / 2.0,
+            py_ + 19.0,
             15.0,
-            c(if active { 0x8ae09a } else { TEXT }),
+            c(if active { TEXT } else { TEXT_DIM }),
         );
         if active {
-            draw_rectangle_lines(bx, by, bw, bh, 2.0, c(0x5ac86e));
+            draw_line(px_ + 4.0, py_ + ph_ - 1.0, px_ + pw_ - 4.0, py_ + ph_ - 1.0, 2.0, c(ACCENT));
         }
     }
-    let hint = if lang.zh() {
-        "更快 = 生产 / 移动 / 战斗整体按倍数推进（全场同一倍速）"
+
+    if ui.settings_page == 0 {
+        // ---- 游戏页 ----
+        l10n::text(
+            font,
+            if lang.zh() { "游戏速度" } else { "GAME SPEED" },
+            px + 16.0,
+            py + 62.0,
+            15.0,
+            c(TEXT_DIM),
+        );
+        for (permille, (bx, by, bw, bh)) in speed_button_rects() {
+            let active = permille == ui.speed_permille;
+            let hot = mx >= bx && mx <= bx + bw && my >= by && my <= by + bh;
+            panel(
+                bx,
+                by,
+                bw,
+                bh,
+                if active { 0x33403a } else if hot { 0x222a31 } else { 0x1b2126 },
+                !active,
+            );
+            let label = speed_label(permille);
+            let dim = l10n::measure(font, &label, 17.0);
+            l10n::text(
+                font,
+                &label,
+                bx + (bw - dim.width) / 2.0,
+                by + 26.0,
+                17.0,
+                c(if active { 0x8ae09a } else { TEXT }),
+            );
+            if active {
+                draw_rectangle_lines(bx, by, bw, bh, 2.0, c(0x5ac86e));
+            }
+        }
+        // 缩放行（滚轮缩放已关闭，统一在这里调）
+        l10n::text(
+            font,
+            if lang.zh() { "缩放" } else { "ZOOM" },
+            px + 16.0,
+            py + 150.0,
+            15.0,
+            c(TEXT_DIM),
+        );
+        for (i, (z, (bx, by, bw, bh))) in zoom_button_rects().into_iter().enumerate() {
+            let active = (ui.camera.zoom - z).abs() < 1.0;
+            let hot = mx >= bx && mx <= bx + bw && my >= by && my <= by + bh;
+            panel(
+                bx,
+                by,
+                bw,
+                bh,
+                if active { 0x33403a } else if hot { 0x222a31 } else { 0x1b2126 },
+                !active,
+            );
+            let label = zoom_label(i, lang.zh());
+            let dim = l10n::measure(font, label, 15.0);
+            l10n::text(
+                font,
+                label,
+                bx + (bw - dim.width) / 2.0,
+                by + 26.0,
+                15.0,
+                c(if active { 0x8ae09a } else { TEXT }),
+            );
+            if active {
+                draw_rectangle_lines(bx, by, bw, bh, 2.0, c(0x5ac86e));
+            }
+        }
+        let hint = if lang.zh() {
+            "更快 = 生产 / 移动 / 战斗整体按倍数推进（全场同一倍速）"
+        } else {
+            "Faster = production / movement / combat all advance faster"
+        };
+        l10n::text(font, hint, px + 16.0, py + 240.0, 12.5, c(TEXT_DIM));
+
+        // 退出游戏（二次确认，防误触）
+        let (qx, qy, qw, qh) = quit_button_rect();
+        draw_rectangle(qx, qy, qw, qh, c(if ui.quit_armed { 0x4a2626 } else { 0x241a1a }));
+        draw_rectangle_lines(
+            qx,
+            qy,
+            qw,
+            qh,
+            if ui.quit_armed { 2.0 } else { 1.0 },
+            Color::new(0.75, 0.35, 0.35, 0.95),
+        );
+        let qlabel = if ui.quit_armed {
+            if lang.zh() { "再次点击确认退出" } else { "CLICK AGAIN TO QUIT" }
+        } else if lang.zh() {
+            "退出游戏"
+        } else {
+            "QUIT GAME"
+        };
+        let qdim = l10n::measure(font, qlabel, 16.0);
+        l10n::text(
+            font,
+            qlabel,
+            qx + (qw - qdim.width) / 2.0,
+            qy + 25.0,
+            16.0,
+            Color::new(0.95, 0.55, 0.55, 0.98),
+        );
     } else {
-        "Faster = production / movement / combat all advance faster"
-    };
-    l10n::text(font, hint, px + 16.0, py + 258.0, 12.5, c(TEXT_DIM));
-    // 退出游戏（二次确认，防误触）
-    let (qx, qy, qw, qh) = quit_button_rect();
-    draw_rectangle(qx, qy, qw, qh, c(if quit_armed { 0x4a2626 } else { 0x241a1a }));
-    draw_rectangle_lines(
-        qx,
-        qy,
-        qw,
-        qh,
-        if quit_armed { 2.0 } else { 1.0 },
-        Color::new(0.75, 0.35, 0.35, 0.95),
-    );
-    let qlabel = if quit_armed {
-        if lang.zh() { "再次点击确认退出" } else { "CLICK AGAIN TO QUIT" }
-    } else if lang.zh() {
-        "退出游戏"
-    } else {
-        "QUIT GAME"
-    };
-    let qdim = l10n::measure(font, qlabel, 16.0);
-    l10n::text(
-        font,
-        qlabel,
-        qx + (qw - qdim.width) / 2.0,
-        qy + 25.0,
-        16.0,
-        Color::new(0.95, 0.55, 0.55, 0.98),
-    );
+        // ---- 音频页 ----
+        let rows = [
+            (if lang.zh() { "总音效" } else { "MASTER SFX" }, ui.audio_master),
+            (
+                if lang.zh() { "建造音效（默认关）" } else { "BUILD SFX (default off)" },
+                ui.audio_build,
+            ),
+            (if lang.zh() { "EVA 播报" } else { "EVA VOICE" }, ui.audio_eva),
+        ];
+        for (i, (label, on)) in rows.iter().enumerate() {
+            let y = py + 64.0 + i as f32 * 52.0;
+            l10n::text(font, label, px + 16.0, y + 21.0, 15.0, c(TEXT));
+            if let Some((_, r)) = audio_toggle_rects().into_iter().find(|(k, _)| *k == i) {
+                toggle_button(font, r, *on, lang, mx, my);
+            }
+        }
+        let hint = if lang.zh() {
+            "改动立即生效；建造音默认关闭（生产推进时不再播提示音）"
+        } else {
+            "changes apply immediately; build sound is off by default"
+        };
+        l10n::text(font, hint, px + 16.0, py + 232.0, 12.5, c(TEXT_DIM));
+    }
+
     let close = if lang.zh() {
         "点击框外 / F2 / Esc 关闭"
     } else {
         "click outside / F2 / Esc to close"
     };
-    l10n::text(font, close, px + 16.0, py + ph - 18.0, 12.5, c(TEXT_DIM));
+    l10n::text(font, close, px + 16.0, py + ph - 14.0, 12.5, c(TEXT_DIM));
 }
+
 // ---- 命中测试（输入层用；与绘制共用同一套布局常量）----------------------
 
 pub fn tab_rects() -> [(f32, f32, f32, f32); 3] {

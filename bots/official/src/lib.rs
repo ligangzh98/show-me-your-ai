@@ -21,7 +21,7 @@
 
 use protocol::{
     CommandKind, EntityId, EntityView, GridPos, ItemId, Observation, PlayerCommand, PlayerId,
-    COORD_SCALE,
+    ProductionCategory, COORD_SCALE,
 };
 
 /// 条目 id（`data/factions/first.toml` 第一阵营数据表；弱 AI 按表硬编码）。
@@ -254,8 +254,16 @@ impl OfficialBot {
             return;
         }
         let funds = obs.economy.funds;
+        // 队列非空时不再下单：渐进扣款下排队条目会持续扣钱，弱 AI 若狂点会把资金
+        // 排空（队列停滞），连「先出矿车」都做不到——一次只造一个最稳。
+        let infantry_busy =
+            obs.production.iter().any(|q| q.category == ProductionCategory::Infantry);
+        let vehicle_busy =
+            obs.production.iter().any(|q| q.category == ProductionCategory::Vehicle);
         // ① 矿车（Train Vehicle：战车工厂产载具类）。
-        if counts.get(WAR_FACTORY) > 0 && counts.get(MINER) < MINER_TARGET as u64
+        if counts.get(WAR_FACTORY) > 0
+            && counts.get(MINER) < MINER_TARGET as u64
+            && !vehicle_busy
             && funds >= MINER_COST + 200
         {
             out.push(self.cmd(obs.tick, CommandKind::Train { item: MINER }));
@@ -266,9 +274,9 @@ impl OfficialBot {
         let reserve = if counts.get(MINER) < MINER_TARGET as u64 { MINER_COST * 2 } else { 800 };
         let army = counts.get(INFANTRY) + counts.get(VEHICLE);
         let (item, cost, ok) = if army % 2 == 0 {
-            (INFANTRY, INFANTRY_COST, counts.get(BARRACKS) > 0)
+            (INFANTRY, INFANTRY_COST, counts.get(BARRACKS) > 0 && !infantry_busy)
         } else {
-            (VEHICLE, VEHICLE_COST, counts.get(WAR_FACTORY) > 0)
+            (VEHICLE, VEHICLE_COST, counts.get(WAR_FACTORY) > 0 && !vehicle_busy)
         };
         if ok && funds >= cost + reserve {
             out.push(self.cmd(obs.tick, CommandKind::Train { item }));
