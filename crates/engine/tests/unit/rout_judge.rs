@@ -1,19 +1,14 @@
 //! 规约 rout 1/4 + 附录用例 1：击溃判定（`has_build_means`，Task 16）。
 //!
-//! 判定口径（设计写死的操作性定义）：`has_build_means(world, rules, player) == false`
-//! 当且仅当**同时**满足——
+//! 判定口径（产品修订）：`has_build_means == false` 当且仅当该席位
+//! **既没有任何建筑、也没有可重新展开的基地车**——
 //!
-//! 1. 场上没有**建造厂**（含在建）：`build_method() == Some(Conyard)` 且 deploy 为
-//!    `BuildingUnderConstruction` / `BuildingComplete`；
-//! 2. 没有**可机动基地车**：`build_method() == Some(DeployableFactory)` 且 deploy 为
-//!    `McvMobile`；
-//! 3. 所有生产队列（席位 × 类别全查）中没有产出「建造手段类」（
-//!    `build_method().is_some()`）的条目；
-//! 4. 按数据表 + 能力集合不存在其它重建路径（v1 数据禁产第二基地车，
-//!    队列检查即覆盖）。
+//! 1. 场上没有**任何建筑**（`category == Building`，含在建建造厂）；
+//! 2. 没有**可机动基地车**；
+//! 3. 没有**已完成未放置**的建筑（尚未被摧毁）；
+//! 4. 队列中没有仍在生产的建筑 / 可部署基地车。
 //!
-//! **不否决**：`pending_placement`（已完成未放置普通建筑——非建造手段）、
-//! 残兵/矿车/资金/电力（存活单位绝不阻止 rout）。
+//! **不否决**：残兵、矿车、资金、电力（单位不阻止击溃）。
 //!
 //! 判定与数据校验**共用同一枚举**（[`engine::BuildMethod`]，经 `ItemDef::build_method()`），
 //! 本文件断言的分类口径不得另立。
@@ -177,8 +172,8 @@ fn test_rout_no_factory_no_mcv_no_queue_trigger_rout() {
 // 残兵/矿车/资金不否决 —— 规约 rout 3/4
 // ===========================================================================
 
-/// 规约 M2-UNIT rout 3/4-③：击溃条件成立但场上仍有大量矿车/步兵/普通建筑/
-/// 巨款 → **仍触发 rout**（存活单位绝不阻止击溃；电力同理不进判定）。
+/// 新口径：只要还剩**任何建筑**（兵营/车厂/精炼/电厂…）就不算输；
+/// 只剩单位（矿车/步兵/资金）才击溃。
 #[test]
 fn test_rout_surviving_units_do_not_prevent_rout() {
     let r = rules();
@@ -202,8 +197,20 @@ fn test_rout_surviving_units_do_not_prevent_rout() {
     ]);
     w.players.insert(0, PlayerState { funds: 999_999 });
     assert!(
-        !has_build_means(&w, &r, 0),
-        "残兵/矿车/普通建筑/资金/电力绝不否决 rout（存活单位不阻止击溃）"
+        has_build_means(&w, &r, 0),
+        "还有普通建筑（兵营/车厂/精炼/电厂）→ 不算输"
+    );
+
+    // 只剩单位：建筑全灭 → 击溃（单位不阻止）。
+    let mut w2 = world(vec![
+        miner(1, 0, 2, 2),
+        ent(5, 0, INFANTRY, 2, 4, 125, None),
+        ent(6, 0, INFANTRY, 3, 4, 125, None),
+    ]);
+    w2.players.insert(0, PlayerState { funds: 999_999 });
+    assert!(
+        !has_build_means(&w2, &r, 0),
+        "只剩单位（无建筑/无基地车）→ 击溃"
     );
 }
 
@@ -211,10 +218,8 @@ fn test_rout_surviving_units_do_not_prevent_rout() {
 // 未放置建筑不否决 —— 附录用例 1
 // ===========================================================================
 
-/// 附录用例 1：`pending_placement`（已完成但**未放置**的普通建筑）**不否决 rout**。
-/// 此条仅指队列产出的普通建筑（兵营/车厂/防御等——从未是建造手段）；
-/// 建造厂由 MCV 部署而来只有「在建 → 完成」两态、**恒为建造手段**（含在建），
-/// 从不进 `pending_placement`——两规则互斥不重叠。
+/// `pending_placement`（已完成但未放置的建筑）：**尚未被摧毁**，放下去就有一栋，
+/// 因此否决 rout（新口径）。
 #[test]
 fn test_unplaced_completed_building_does_not_veto_rout() {
     let r = rules();
@@ -223,8 +228,8 @@ fn test_unplaced_completed_building_does_not_veto_rout() {
     w.pending_placement.push((0, WAR_FACTORY));
     w.pending_placement.push((0, POWER_PLANT));
     assert!(
-        !has_build_means(&w, &r, 0),
-        "pending_placement（已完成未放置普通建筑）不是建造手段，不否决 rout"
+        has_build_means(&w, &r, 0),
+        "已完成未放置的建筑尚未被摧毁，不判输"
     );
 }
 

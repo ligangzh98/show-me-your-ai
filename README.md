@@ -2,7 +2,8 @@
 
 一句话：**宿主进程里跑唯一一份确定性权威状态**（20 Hz tick，定点整数），人类客户端和 AI Bot
 都只能「收观察帧、交指令」——客户端**零模拟逻辑**，Bot **不碰引擎内部**。玩法上尽量还原
-《红色警戒 2》：先生产、后放置，渐进扣款、电力调制生产、采矿车自动采矿、击溃裁决。
+《红色警戒 2》：先生产、后放置，渐进扣款、电力调制生产、采矿车自动采矿、
+**建筑全部被摧毁才判负**（基地车仍可重展开复活）的击溃裁决。
 
 - 设计真源：[`docs/superpowers/specs/2026-12-12-ra2-like-rts-design.md`](docs/superpowers/specs/2026-12-12-ra2-like-rts-design.md)
 - 会话交接 / 现状：[`docs/AGENT_HANDOFF.md`](docs/AGENT_HANDOFF.md)
@@ -317,7 +318,7 @@ graph TD
 | `combat.rs` | 射程/冷却/伤害定点结算、追击（外围槽位分配）、死亡处置（先退款再移除） |
 | `deploy.rs` | MCV ↔ 建造厂状态机：部署 → 在建（施工进度）→ 完成 / 取消回退 / 被击毁 |
 | `economy/` | `power`（供需与生产速度）、`production`（队列/渐进扣款/**多生产建筑加速**/放置/退款）、`mining`（矿车自动采集） |
-| `verdict/` | **唯一权威裁决**：击溃谓词 `has_build_means` + 决策表（resign/disconnect/rout/timeout、双败平局、超时计分） |
+| `verdict/` | **唯一权威裁决**：击溃谓词 `has_build_means`（无任何建筑且无可部署基地车）+ 决策表（resign/disconnect/rout/timeout、双败平局、超时计分） |
 | `host.rs` | 无头宿主装配 `run_headless`、`load_data`、`game_meta`、`ENGINE_VERSION` |
 | `tcp_host.rs` | TCP 宿主：握手/席位线程/事件通道/逐 tick 推帧/动态倍速（`SetSpeed`） |
 | `rng.rs` | 确定性 RNG（seed 入状态） |
