@@ -71,8 +71,8 @@ const EST_MARGIN: u64 = 5;
 /// Train 节流（tick/条）。
 const TRAIN_EVERY: u64 = 20;
 /// 推进触发的最小队容与刷新间隔（tick）。
-const PUSH_MIN: usize = 6;
-const PUSH_REFRESH: u64 = 400;
+const PUSH_MIN: usize = 3;
+const PUSH_REFRESH: u64 = 250;
 /// 部署重试间隔（tick；部署被地形拒时重试）。
 const DEPLOY_RETRY: u64 = 40;
 
