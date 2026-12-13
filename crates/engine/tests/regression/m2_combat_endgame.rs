@@ -153,8 +153,8 @@ fn test_m2_replay_combat_log() {
         "击溃终局：败方 reason == Rout"
     );
 
-    // 战损：对局中真实出现伤害结算（守备自动索敌让双方一接触就交火）。
-    // 进攻方至少一支带伤或阵亡；防守方两支带伤。
+    // 战损：对局中真实出现伤害结算（守备自动索敌 + 有序攻击先打近敌，双方一接触就交火）。
+    // 进攻方至少一支带伤或阵亡；防守方至少一支带伤/阵亡。
     let mut attacker_loss = 0;
     for id in [0u64, 1, 2, 3, 4] {
         match engine_a.world().entities.get(&id) {
@@ -164,14 +164,15 @@ fn test_m2_replay_combat_log() {
         }
     }
     assert!(attacker_loss >= 1, "对战日志必须含战损（守备自动索敌还击）");
+    let mut defender_loss = 0;
     for id in [7u64, 8] {
-        let e = &engine_a.world().entities[&id];
-        assert!(
-            e.hp > 0 && e.hp < VEHICLE_HP,
-            "防守方 id {id} 应带伤（hp = {} < {VEHICLE_HP}）",
-            e.hp
-        );
+        match engine_a.world().entities.get(&id) {
+            Some(e) if e.hp < VEHICLE_HP => defender_loss += 1,
+            None => defender_loss += 1,
+            _ => {}
+        }
     }
+    assert!(defender_loss >= 1, "防守方必须有战损（被近距还击优先攻击）");
 
     // 日志账本：移动/交战全谱可见（**不得用经济日志或空日志**充当 M2 证据）。
     let meta = game_meta(SEED, &EngineConfig::default(), &battle_map(), &rules());

@@ -219,14 +219,21 @@ impl OfficialBot {
             (Some(sent), false) => {
                 // 确认口径（渐进扣款后）：**看自己的生产队列/待放置**，而不是看扣款。
                 // 观察面的 `production` / `pending_placement` 是服务端权威字段。
+                let pending_now = obs.pending_placement.iter().any(|i| *i == item);
                 let seen = obs.production.iter().any(|q| q.item == item)
-                    || obs.pending_placement.iter().any(|i| *i == item)
+                    || pending_now
                     || counts.get(item) >= need;
                 if seen {
                     self.st.confirmed = true;
-                    let powered = obs.economy.power_supply >= obs.economy.power_demand;
-                    let speed_ticks = (if powered { cost } else { cost * 4 }) as u64;
-                    self.st.ready_est = sent + speed_ticks + EST_MARGIN;
+                    if pending_now {
+                        // 已完成待放置：下一 tick 就能放，不再等生产完成估算
+                        //（估算按 1× 写死，全局 2× 下会白等一整段）。
+                        self.st.ready_est = obs.tick;
+                    } else {
+                        let powered = obs.economy.power_supply >= obs.economy.power_demand;
+                        let speed_ticks = (if powered { cost } else { cost * 4 }) as u64;
+                        self.st.ready_est = sent + speed_ticks + EST_MARGIN;
+                    }
                 } else if obs.tick >= self.st.next_action {
                     // 视为被拒（建造厂在建/资金不足）→ 重新探测。
                     self.st.sent_at = None;
@@ -238,7 +245,10 @@ impl OfficialBot {
                     // 兜底重来（弱 AI：可能重复入队，可接受）。
                     self.st = BuildStage::fresh();
                     self.st.next_action = obs.tick + PROBE_EVERY;
-                } else if obs.tick >= self.st.ready_est && obs.tick >= self.st.next_action {
+                } else if (obs.pending_placement.iter().any(|i| *i == item)
+                    || obs.tick >= self.st.ready_est)
+                    && obs.tick >= self.st.next_action
+                {
                     let at = self.next_cell(self.base_anchor(obs));
                     out.push(self.cmd(obs.tick, CommandKind::Place { item, at }));
                     self.st.place_attempts += 1;
@@ -311,7 +321,14 @@ impl OfficialBot {
             Some((target, cell)) => {
                 self.last_enemy = Some(cell);
                 let army_len = army.len();
-                let changed = self.push_target != Some(target) || self.push_army_len != army_len;
+                // 目标还活着且队容没变 → 不重发（保留原目标，避免每 tick 换最近目标
+                // 的抖动；射程内路过的敌人由引擎「顺手还击」处理）。
+                let target_alive = self.push_target == Some(target)
+                    || self
+                        .push_target
+                        .map(|t| obs.entities.iter().any(|e| e.id == t))
+                        .unwrap_or(false);
+                let changed = !target_alive || self.push_army_len != army_len;
                 if (changed || obs.tick >= self.next_push) && !army.is_empty() {
                     out.push(self.cmd(
                         obs.tick,

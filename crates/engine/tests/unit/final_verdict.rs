@@ -40,6 +40,7 @@ const FIRST_TOML: &str = include_str!("../../../../data/factions/first.toml");
 const MCV: ItemId = 1;
 const CONYARD: ItemId = 2;
 const INFANTRY: ItemId = 8;
+const VEHICLE: ItemId = 9;
 
 fn rules() -> Ruleset {
     Ruleset::from_toml(FIRST_TOML).expect("data/factions/first.toml 应可加载")
@@ -104,6 +105,13 @@ fn conyard(id: EntityId, owner: PlayerId, gx: i64, gy: i64, hp: i64) -> Entity {
 /// 步兵（非建造手段；可带交战目标——tick 中间击杀建造厂的驱动源）。
 fn infantry(id: EntityId, owner: PlayerId, gx: i64, gy: i64, target: Option<EntityId>) -> Entity {
     let mut e = ent(id, owner, INFANTRY, gx, gy, 125, None);
+    e.attack_target = target;
+    e
+}
+
+/// 战车（射程 5；用于「互灭但互相够不着」的终局夹具）。
+fn vehicle(id: EntityId, owner: PlayerId, gx: i64, gy: i64, target: Option<EntityId>) -> Entity {
+    let mut e = ent(id, owner, VEHICLE, gx, gy, 300, None);
     e.attack_target = target;
     e
 }
@@ -244,15 +252,16 @@ fn test_same_tick_a_rout_b_disconnect_draw() {
 ///（互灭与跨类双败同口径：双方 `draw` + 各自 reason）。
 #[test]
 fn test_both_side_rout_same_tick_draw() {
-    // 双方各剩一座血量 1 的建造厂 + 一名步兵，互相瞄准对方建造厂——同一 tick ②
-    // 互灭 → 同一评估点双方 rout 齐套 → 平局。
+    // 双方各剩一座血量 1 的建造厂 + 一个远程单位，互相瞄准对方建造厂；两个
+    // 单位彼此距离 6 > 各自射程（战车 5 / 步兵 4），不会先打对方（新语义：
+    // 有序攻击优先打射程内的近敌）——同一 tick ② 互灭 → 同一评估点平局。
     let w = world(
         0,
         vec![
             conyard(1, 0, 2, 2, 1),
-            infantry(2, 0, 7, 2, Some(3)),
+            vehicle(2, 0, 7, 2, Some(3)),
             conyard(3, 1, 10, 2, 1),
-            infantry(4, 1, 5, 2, Some(1)),
+            infantry(4, 1, 1, 2, Some(1)),
         ],
         (0, 0),
     );

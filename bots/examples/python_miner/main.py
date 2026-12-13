@@ -193,7 +193,34 @@ def decode_observation(obj, hs):
         "power_supply": strict_int(eco["power_supply"], "economy.power_supply"),
         "power_demand": strict_int(eco["power_demand"], "economy.power_demand"),
     }
-    return {"tick": tick, "you": you, "entities": entities, "economy": economy}
+    # 己方生产队列 / 完成未放置建筑：Build 确认与 Place 时机的权威来源。
+    # （曾经漏解码这两个字段 → 永远确认不了 Build、也永远看不到 pending，
+    #   建房链会卡死并留下一个不可摧毁的「已完成未放置」条目。）
+    production = []
+    for i, q in enumerate(obj.get("production", []) or []):
+        for name in ("item", "category", "progress", "total"):
+            if name not in q:
+                raise ValueError("production[%d] 缺字段: %s" % (i, name))
+        production.append(
+            {
+                "item": strict_int(q["item"], "production[%d].item" % i),
+                "category": q["category"],
+                "progress": strict_int(q["progress"], "production[%d].progress" % i),
+                "total": strict_int(q["total"], "production[%d].total" % i),
+            }
+        )
+    pending = [
+        strict_int(v, "pending_placement[%d]" % i)
+        for i, v in enumerate(obj.get("pending_placement", []) or [])
+    ]
+    return {
+        "tick": tick,
+        "you": you,
+        "entities": entities,
+        "economy": economy,
+        "production": production,
+        "pending_placement": pending,
+    }
 
 
 # 指令 kind 构造（serde 外部标签枚举线格式，逐一对表 crates/protocol::CommandKind）。
@@ -330,13 +357,18 @@ class MinerBot:
                 )
                 if seen:
                     self.confirmed = True
-                    powered = obs["economy"]["power_supply"] >= obs["economy"]["power_demand"]
-                    speed = cost if powered else cost * 4
-                    self.ready_est = self.sent_at + speed + EST_MARGIN
+                    if item in obs.get("pending_placement", []):
+                        self.ready_est = 0  # 已完成待放置：立即放（不等 1× 估算）
+                    else:
+                        powered = obs["economy"]["power_supply"] >= obs["economy"]["power_demand"]
+                        speed = cost if powered else cost * 4
+                        self.ready_est = self.sent_at + speed + EST_MARGIN
                 elif tick >= self.next_action:
                     self.sent_at = None  # 视为被拒（前置未就绪/资金不足），重探
                     self.next_action = tick + PROBE_EVERY
             else:
+                if item in obs.get("pending_placement", []):
+                    self.ready_est = 0
                 if self.place_attempts >= PLACE_MAX:
                     self.sent_at = None
                     self.confirmed = False
@@ -349,7 +381,12 @@ class MinerBot:
                     self.next_action = tick + PLACE_EVERY
 
         # ③ Train 矿车（车厂产载具类）→ 载具攒队。
-        if tick >= self.next_train:
+        # 队列非空时不再下单：一次只造一个，避免把资金排空 / 排出一长串。
+        vehicle_busy = any(
+            str(q.get("category", "")).lower() == "vehicle"
+            for q in obs.get("production", [])
+        )
+        if tick >= self.next_train and not vehicle_busy:
             if (
                 self._count(obs, WAR_FACTORY) > 0
                 and self._count(obs, MINER) < MINER_TARGET
@@ -518,6 +555,18 @@ def selftest():
         raise AssertionError("缺字段的握手必须拒绝")
 
     # ⑤ 观察解码 + 手写 scale 换算（coord_scale=512 来自上一步握手）。
+    obs = decode_observation(
+        decode_line(
+            '{"tick":7,"you":1,"entities":[],"economy":'
+            '{"funds":123,"power_supply":100,"power_demand":60},'
+            '"production":[{"item":3,"category":"building","progress":500,"total":600000}],'
+            '"pending_placement":[4]}'
+        ),
+        hs,
+    )
+    assert obs["production"][0]["item"] == 3
+    assert obs["production"][0]["progress"] == 500
+    assert obs["pending_placement"] == [4], "必须保留 pending_placement（Place 时机）"
     obs = decode_observation(
         decode_line(
             '{"tick":7,"you":1,"entities":[{"id":9,"owner":1,"kind":5,"pos_x":1024,"pos_y":-512,"hp":1000}],'

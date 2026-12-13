@@ -23,10 +23,10 @@
 //!
 //! 节奏账（vehicle：damage 30 / range 5 / cooldown 30、speed 205 ≈ 0.2 格/tick）：
 //! 移动 ~60 tick 到集结位（距 MCV 锚点切比雪夫 6 = 射程外 1 格）；**守备自动索敌**
-//! 在到达后随即接火（`range + 3` 内最近的敌方），tick 120 的脚本 `Attack` 只是
-//! 显式接管；五车 150/轮 × 7 轮 = 1050 ≥ MCV 1000 hp → ~tick 335 击毁 →
-//! **本 tick 末 rout**（唯一评估点）。期间双方互有战损（进攻方一支阵亡、其余带伤；
-//! 防守方两支带伤）——战损沉淀证据。
+//! 在到达后随即接火（射程内最近的敌方），tick 120 的脚本 `Attack` 只是显式接管；
+//! 进攻方会先打射程内的防守战车，清掉近敌后继续推进；五车火力 → MCV 击毁 →
+//! **本 tick 末 rout**（唯一评估点）。期间双方互有战损（进攻方至少一支带伤/阵亡；
+//! 防守方至少一支带伤/阵亡）——战损沉淀证据。
 //!
 //! 纪律：测试禁 `HashMap`/墙钟——容器一律 `BTree*`，时间只用逻辑 tick。
 
@@ -158,6 +158,17 @@ fn run_battle(
     (engine, hashes)
 }
 
+/// 席位 1 全场实体总血量（含 MCV / 防守战车；用于「首次掉血」判定）。
+fn p1_hp_total(engine: &Engine) -> i64 {
+    engine
+        .world()
+        .entities
+        .values()
+        .filter(|e| e.owner == 1)
+        .map(|e| e.hp)
+        .sum()
+}
+
 fn log_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("engine_battle_cases_{name}_{}.jsonl", std::process::id()))
 }
@@ -204,16 +215,16 @@ fn test_full_combat_rout_endgame_scenario() {
                 .submit(s, PlayerCommand { player: p, seq: seq[p as usize], tick: t, kind })
                 .expect("脚本指令应入队");
         }
-        let hp_before = engine.world().entities.get(&P1_MCV).map(|e| e.hp);
+        let p1_hp_before = p1_hp_total(&engine);
+        let mcv_before = engine.world().entities.get(&P1_MCV).map(|e| e.hp);
         engine.step();
-        // 交战/受伤：敌方 MCV 首次掉血（满血 MCV_HP 起）。
-        if let Some(hp) = engine.world().entities.get(&P1_MCV).map(|e| e.hp) {
-            if hp_before == Some(MCV_HP) && hp < MCV_HP {
-                first_damage_tick = Some(t);
-            }
+        // 交战/受伤：席位 1 任一实体首次掉血（新语义：进攻方会先打射程内的
+        // 防守战车，不再无视近敌直扑 MCV）。
+        if first_damage_tick.is_none() && p1_hp_total(&engine) < p1_hp_before {
+            first_damage_tick = Some(t);
         }
         // 击毁对方建造手段 → 本 tick 末 rout（唯一评估点纪律）。
-        if hp_before.is_some() && engine.world().entities.get(&P1_MCV).is_none() {
+        if mcv_before.is_some() && engine.world().entities.get(&P1_MCV).is_none() {
             mcv_killed_tick = Some(t);
             let end = engine.end_state().expect("击毁建造手段后本 tick 末应 rout 终局");
             assert_eq!(end.outcome, Outcome::Winner(0), "击溃 = 败方负、胜方席位 0");
@@ -280,8 +291,8 @@ fn test_full_combat_rout_endgame_scenario() {
         "交战：五车齐攻 + 防守方还击指令全落账（规范序 = (player, seq)）"
     );
 
-    // 战损沉淀：**守备自动索敌**让双方一接触就互相开火——进攻方至少一支带伤或阵亡，
-    // 防守方两支带伤（旧版「只有脚本 Attack 才交战」已废止）。
+    // 战损沉淀：**守备自动索敌 + 有序攻击先打近敌**让双方一接触就互相开火——
+    // 进攻方至少一支带伤或阵亡，防守方至少一支带伤/阵亡。
     let mut attacker_loss = 0;
     for id in [0u64, 1, 2, 3, 4] {
         match engine.world().entities.get(&id) {
@@ -291,14 +302,17 @@ fn test_full_combat_rout_endgame_scenario() {
         }
     }
     assert!(attacker_loss >= 1, "进攻方必须有战损（守备自动索敌还击）");
+    // 新语义：进攻方会先打射程内的防守战车（而不是穿过它们直扑 MCV），
+    // 防守方因此至少被打伤/击毁一支。
+    let mut defender_loss = 0;
     for id in P1_DEFENDERS {
-        let e = &engine.world().entities[&id];
-        assert!(
-            e.hp > 0 && e.hp < VEHICLE_HP,
-            "防守方 id {id} 应带伤（还击 + 反被攻击：hp = {}）",
-            e.hp
-        );
+        match engine.world().entities.get(&id) {
+            Some(e) if e.hp < VEHICLE_HP => defender_loss += 1,
+            None => defender_loss += 1,
+            _ => {}
+        }
     }
+    assert!(defender_loss >= 1, "防守方必须有战损（被近距还击优先攻击）");
 
     // 击溃口径：败方无任何建造手段、胜方建造手段无恙（非平局）。
     assert!(

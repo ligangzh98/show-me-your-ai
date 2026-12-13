@@ -211,6 +211,47 @@ fn test_death_cleans_attack_references() {
     assert_eq!(e.move_target, None, "目标丢失必须解除追击");
 }
 
+/// 同时结算：双方同一 tick 互相击毁时都死（先死者的还击也生效，不产生先手优势）。
+#[test]
+fn test_simultaneous_fire_both_sides_die() {
+    let r = rules();
+    // killer 射程 5 / 伤害 1000 / 冷却 1，两辆互相瞄准，初始冷却 0 → 同 tick 各打一发。
+    let mut w = world(vec![ent(1, 0, KILLER, 1, 1, 100), ent(2, 1, KILLER, 3, 1, 100)]);
+    w.entities.get_mut(&1).unwrap().attack_target = Some(2);
+    w.entities.get_mut(&2).unwrap().attack_target = Some(1);
+    tick_combat(&mut w, &r);
+    assert!(
+        !w.entities.contains_key(&1) && !w.entities.contains_key(&2),
+        "同 tick 互射：双方都该死（旧顺序结算会留下低 id 一方）"
+    );
+}
+
+/// 有序攻击的「顺手还击」：追远处目标时，射程内出现路过的敌军 → 先站桩打它，
+/// 原攻击目标保持；近敌走开/死亡后继续追原目标（否则两军会互相穿过、只拆建筑）。
+#[test]
+fn test_ordered_attack_fires_on_nearby_enemy_and_keeps_target() {
+    let r = rules();
+    // gunner 在 (1,1)，原目标 duck 在 (7,7)（远），路过 duck 在 (2,1)（射程 2 内）。
+    let mut w = world(vec![
+        ent(1, 0, GUNNER, 1, 1, 100),
+        ent(2, 1, DUCK, 7, 7, 1000),
+        ent(3, 1, DUCK, 2, 1, 1000),
+    ]);
+    w.entities.get_mut(&1).unwrap().attack_target = Some(2);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&3].hp, 998, "先打射程内的路过敌军（3 × 750‰ → 2）");
+    assert_eq!(w.entities[&2].hp, 1000, "原目标不挨打（够不着）");
+    assert_eq!(w.entities[&1].attack_target, Some(2), "原攻击目标保持不变");
+    assert_eq!(w.entities[&1].move_target, None, "近敌在射程内 → 站桩，不追击");
+
+    // 近敌消失 → 继续追原目标。
+    w.entities.remove(&3);
+    w.entities.get_mut(&1).unwrap().attack_cooldown = 0;
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&1].attack_target, Some(2));
+    assert!(w.entities[&1].move_target.is_some(), "无近敌时继续追原目标");
+}
+
 /// 守备自动索敌：空闲（无移动指令）且有武器的单位，自动锁定**射程内**最近的
 /// 敌方实体并在同 tick 开火；**不追击**——目标在射程外时完全不理会（也不移动）。
 #[test]
@@ -324,7 +365,8 @@ fn test_multi_unit_attack_spreads_slots_outside_target_footprint() {
 #[test]
 fn test_kill_production_building_refunds_queue_through_tick_combat() {
     let r = rules();
-    let mut w = world(vec![ent(1, 0, BARRACKS, 0, 0, 800), ent(2, 0, KILLER, 1, 0, 100)]);
+    // 兵营属席位 0（退款对象）；杀手属席位 1（敌方），避免用友军伤害走捷径。
+    let mut w = world(vec![ent(1, 0, BARRACKS, 0, 0, 800), ent(2, 1, KILLER, 1, 0, 100)]);
     w.entities.get_mut(&2).unwrap().attack_target = Some(1);
 
     // 真链路入队（渐进扣款：入队不扣）→ 5 tick 生产推进（全速 2000‰/tick）。
@@ -392,8 +434,8 @@ fn test_attack_command_engages_chases_and_fires() {
 /// 规约（决议 ①）：`Stop`/`Move` 清攻击目标（`Attack` 设、其余单位类指令清——
 /// 与 `move_target` 并列的权威字段口径）。
 ///
-/// 注意**守备自动索敌**：`Stop` 之后若敌人仍在「射程+3」内，同 tick 会被自动
-/// 重新锁定（停火 ≠ 不还击）。本用例把敌人放在索敌半径之外（距离 7 > 5），
+/// 注意**守备自动索敌**：`Stop` 之后若敌人仍在**射程内**，同 tick 会被自动
+/// 重新锁定（停火 ≠ 不还击）。本用例把敌人放在射程之外（距离 7 > 5），
 /// 才能验证「显式目标被清掉」这一契约本身。
 #[test]
 fn test_stop_and_move_clear_attack_target() {

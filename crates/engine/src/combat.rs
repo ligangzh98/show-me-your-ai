@@ -13,8 +13,12 @@
 //!   [`crate::state::Entity::auto_attack`]——这类目标**只原地开火、绝不追击**，
 //!   目标走出射程就放弃（否则每来一波敌人驻军就被拖走一段，站位越跑越远）。
 //!   显式 `Move`/`Stop`/`Mine` 会清攻击目标（接管）；**显式 `Attack` 永远优先**。
-//! - **交战循环（v1 极简）**：有攻击目标的实体按 `EntityId` 升序结算（顺序写死
-//!   ——同 tick 内先死者的还击打不出）：目标死亡/丢失 → 清目标（连同追击
+//! - **有序攻击也会打「眼前的敌人」**：`Attack` 的目标仍在（追击/集火），但只要射程内
+//!   出现**任何**敌人（目标或路过的敌军），就先原地开火（目标保持、不换目标）；
+//!   打完/走开再继续追原目标。否则两支军队会互相穿过、只拆建筑，完全不交战。
+//! - **交战循环（v1 极简、同时结算）**：有攻击目标的实体按 `EntityId` 升序
+//!   **收集本 tick 的射击**（目标/冷却/走位），随后统一扣血——先死者的还击也打得
+//!   出，消除「低 `EntityId`/低席位先开火」的先后手优势：目标死亡/丢失 → 清目标（连同追击
 //!   [`crate::state::Entity::move_target`]，防悬空）；射程内 → 站桩开火
 //!   （清追击移动目标），冷却到点打一发；射程外 → **追击**——把
 //!   [`crate::state::Entity::move_target`] 重设为目标的**外围槽位**（见下），
@@ -106,14 +110,67 @@ pub fn tick_combat(world: &mut WorldState, rules: &Ruleset) {
         .filter(|e| e.attack_target.is_some())
         .map(|e| e.id)
         .collect();
+    // 先按 EntityId 升序收集全部射击（规划阶段），再统一扣血——同时结算，
+    // 先被击毁的单位本 tick 的还击仍然生效（不产生席位/ id 先手优势）。
+    let mut shots: Vec<(EntityId, i64)> = Vec::new();
     for id in ids {
-        engage(world, rules, id);
+        if let Some((target, dmg)) = engage(world, rules, id) {
+            shots.push((target, dmg));
+        }
+    }
+    for (target, dmg) in shots {
+        apply_damage(world, rules, target, dmg);
     }
 }
 
+/// 射程内最近的可打目标（切比雪夫格距；等距取最小 `EntityId`，确定性）。
+///
+/// 包含**所有敌方实体** + 当前 `ordered` 目标（即使目标是友军，显式友伤口径不变）。
+/// `ordered` 是「同一目标优先」的提示：等距时先选当前攻击目标，避免两军交错
+/// 时每 tick 在等距目标间抖动。**不修改任何状态**——有序攻击的「顺手还击」用它。
+fn nearest_target_in_range(
+    world: &WorldState,
+    rules: &Ruleset,
+    shooter: EntityId,
+    from: protocol::GridPos,
+    range: i64,
+    ordered: EntityId,
+) -> Option<(EntityId, i64)> {
+    let owner = world.entities.get(&shooter)?.owner;
+    let mut best: Option<(i64, u8, EntityId, i64)> = None;
+    for e in world.entities.values() {
+        if e.id == shooter || (e.owner == owner && e.id != ordered) {
+            continue;
+        }
+        let c = cell_at(e.pos_x, e.pos_y);
+        let dist = (i64::from(from.x) - i64::from(c.x))
+            .abs()
+            .max((i64::from(from.y) - i64::from(c.y)).abs());
+        if dist > range {
+            continue;
+        }
+        let is_ordered = u8::from(e.id != ordered);
+        let better = match best {
+            None => true,
+            Some((bd, bo, bid, _)) => {
+                (dist, is_ordered, e.id) < (bd, bo, bid)
+            }
+        };
+        if better {
+            let armor = rules
+                .items
+                .get(&e.kind)
+                .map(|d| d.armor_permille)
+                .unwrap_or(DEFAULT_ARMOR_PERMILLE);
+            best = Some((dist, is_ordered, e.id, armor));
+        }
+    }
+    best.map(|(_, _, id, armor)| (id, armor))
+}
+
 /// 守备自动索敌（每 tick 在 [`tick_combat`] 开头、按 `EntityId` 升序）：
-/// 只处理「有武器 + 无攻击目标 + 无移动指令」的实体；锁定最近敌方实体。
-/// 不到射程内会由 [`engage`] 的追击逻辑走过去（复用外围槽位分配）。
+/// 只处理「有武器 + 无攻击目标 + 无移动指令」的实体；锁定射程内最近敌方实体。
+/// 射程外不锁定（守备单位不追击，见 [`engage`] 的 out-of-range 分支）。
 fn acquire_targets(world: &mut WorldState, rules: &Ruleset) {
     // 目标快照（id, owner, 格）：BTreeMap 自然序，tie-break 用最小 id。
     let targets: Vec<(EntityId, PlayerId, protocol::GridPos)> = world
@@ -165,58 +222,58 @@ fn acquire_targets(world: &mut WorldState, rules: &Ruleset) {
 }
 
 /// 单实体交战步进（模块契约的单实体展开；实体/目标已亡 → 零效果）。
-fn engage(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
+fn engage(world: &mut WorldState, rules: &Ruleset, id: EntityId) -> Option<(EntityId, i64)> {
     // 取交战快照（目标/冷却/武器/位置）。无武器/条目缺失 = 不能交战（v1：清目标）。
     let (target_id, mut cooldown, weapon, ax, ay) = {
-        let Some(e) = world.entities.get(&id) else { return };
-        let Some(target) = e.attack_target else { return };
+        let Some(e) = world.entities.get(&id) else { return None };
+        let Some(target) = e.attack_target else { return None };
         let Some(def) = rules.items.get(&e.kind) else {
             clear_engagement(world, id);
-            return;
+            return None;
         };
         let Some(weapon) = def.weapon.clone() else {
             clear_engagement(world, id);
-            return;
+            return None;
         };
         (target, e.attack_cooldown, weapon, e.pos_x, e.pos_y)
     };
     // 目标死亡/丢失 → 解除交战（清攻击目标与追击移动目标）。
     let Some(target) = world.entities.get(&target_id) else {
         clear_engagement(world, id);
-        return;
+        return None;
     };
     let (tx, ty) = (target.pos_x, target.pos_y);
-    let armor = rules
-        .items
-        .get(&target.kind)
-        .map(|d| d.armor_permille)
-        .unwrap_or(DEFAULT_ARMOR_PERMILLE);
 
     // 冷却逐 tick 递减（交战中才计；脱离交战冻结）。
     cooldown = cooldown.saturating_sub(1);
 
-    // 射程判定（v1：双方取格切比雪夫距离，见模块文档）。
+    // **射程内最近的敌人**（可以是 ordered target，也可以是路过的敌军）：
+    // 先站桩打眼前的，原攻击目标保持不变；打不着了再继续追击原目标。
     let ac = cell_at(ax, ay);
-    let tc = cell_at(tx, ty);
-    let dist = (i64::from(ac.x) - i64::from(tc.x))
-        .abs()
-        .max((i64::from(ac.y) - i64::from(tc.y)).abs());
-    if dist <= weapon.range {
-        // 射程内：站桩开火（清追击移动目标）；冷却到点打一发。
+    if let Some((opp, opp_armor)) =
+        nearest_target_in_range(world, rules, id, ac, weapon.range, target_id)
+    {
         hold(world, id);
+        let mut shot = None;
         if cooldown == 0 {
-            let dmg = damage_after_armor(weapon.damage, armor);
-            apply_damage(world, rules, target_id, dmg);
+            shot = Some((opp, damage_after_armor(weapon.damage, opp_armor)));
             cooldown = weapon.cooldown_ticks;
         }
-    } else if world.entities.get(&id).map(|e| e.auto_attack).unwrap_or(false) {
+        if let Some(e) = world.entities.get_mut(&id) {
+            e.attack_cooldown = cooldown;
+        }
+        return shot;
+    }
+
+    let tc = cell_at(tx, ty);
+    if world.entities.get(&id).map(|e| e.auto_attack).unwrap_or(false) {
         // 守备自动索敌：目标走出射程 → **放弃目标、原地不动**（不追击）。
         // 下一 tick 目标若重新进入射程，会自动再锁定并开火。
         clear_engagement(world, id);
         if let Some(e) = world.entities.get_mut(&id) {
             e.attack_cooldown = cooldown;
         }
-        return;
+        return None;
     } else {
         // 射程外（有序攻击）：追击——走到**目标外围的槽位**（按 entity id 分配、避占），
         // 而不是所有人挤到目标锚点格（多单位围上去会重叠成一坨）。
@@ -231,6 +288,7 @@ fn engage(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
     if let Some(e) = world.entities.get_mut(&id) {
         e.attack_cooldown = cooldown;
     }
+    None
 }
 
 /// 解除交战：清攻击目标 + 追击移动目标（新腿/到达口径清 leg 进度）。
