@@ -445,6 +445,44 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         .map_err(|e| format!("启动 tcp_host 失败: {e}"))?;
     children.push(host);
 
+    // 作为席位 1 连接（同一条公开握手；重试直到宿主监听就绪）。
+    let hs = Handshake {
+        engine_version: ENGINE_VERSION.to_string(),
+        ruleset_hash: rules.hash(),
+        map_hash: map.hash(),
+        coord_scale: COORD_SCALE as u32,
+        hp_scale: HP_SCALE as u32,
+        money_scale: MONEY_SCALE as u32,
+        tick_hz: rules.tick_hz,
+        slot: 1,
+        role: Role::Player,
+    };
+    let mut last = String::new();
+    let mut conn = None;
+    for _ in 0..150 {
+        if let Some(st) = children.iter_mut().find_map(|c| match c.try_wait() {
+            Ok(Some(s)) => Some(s),
+            _ => None,
+        }) {
+            kill_children(&mut children);
+            return Err(format!("子进程提前退出（{st}）"));
+        }
+        match connect(&addr, &hs) {
+            Ok(c) => {
+                conn = Some(c);
+                break;
+            }
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let Some(conn) = conn else {
+        kill_children(&mut children);
+        return Err(format!("连接宿主失败: {last}"));
+    };
+
+    // **先连上宿主再拉对手**：96×96 大图宿主启动更慢，若同时拉起对手，对手
+    // 可能比宿主先监听而连接被拒（一次性进程直接退出）。
     match launch.opponent {
         menu::Opponent::OfficialAi => {
             let bin = resolve_bin("official").ok_or_else(|| {
@@ -492,41 +530,14 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         }
     }
 
-    // 作为席位 1 连接（同一条公开握手；重试直到宿主监听就绪）。
-    let hs = Handshake {
-        engine_version: ENGINE_VERSION.to_string(),
-        ruleset_hash: rules.hash(),
-        map_hash: map.hash(),
-        coord_scale: COORD_SCALE as u32,
-        hp_scale: HP_SCALE as u32,
-        money_scale: MONEY_SCALE as u32,
-        tick_hz: rules.tick_hz,
-        slot: 1,
-        role: Role::Player,
-    };
-    let mut last = String::new();
-    let mut conn = None;
-    for _ in 0..150 {
-        if let Some(st) = children.iter_mut().find_map(|c| match c.try_wait() {
-            Ok(Some(s)) => Some(s),
-            _ => None,
-        }) {
-            kill_children(&mut children);
-            return Err(format!("子进程提前退出（{st}）"));
-        }
-        match connect(&addr, &hs) {
-            Ok(c) => {
-                conn = Some(c);
-                break;
-            }
-            Err(e) => last = e.to_string(),
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    let Some(conn) = conn else {
+
+    if let Some(st) = children.iter_mut().skip(1).find_map(|c| match c.try_wait() {
+        Ok(Some(st)) => Some(st),
+        _ => None,
+    }) {
         kill_children(&mut children);
-        return Err(format!("连接宿主失败: {last}"));
-    };
+        return Err(format!("对手 Bot 启动失败（{st}）"));
+    }
     trace(&format!("开局: TCP 已连接 {addr}（席位 1，{map_arg}）"));
 
     let mut net = spawn_io(conn);
