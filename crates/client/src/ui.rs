@@ -1,13 +1,12 @@
 //! UI chrome（RA 风格）：右侧竖栏（雷达 / 三页签 / 图标网格 / 电力 / 资金）、
-//! 左下选中面板、底部消息条。
+//! 左下选中面板、底部消息条、上下文光标徽标。
 //!
 //! # 语义契约（零模拟逻辑）
 //!
 //! - 所有数值来自 [`protocol::Observation`]：`economy`（己方）/`spectator_economy`
 //!   （旁观全场）/`production`（权威队列进度）/`entities`（图标可用性、选中）。
-//! - **图标 = 同一份几何缩略渲染**（[`crate::art`]），与场上建筑同源；
-//!   没有第二套图标资产。
-//! - 页签切换只改客户端 `active_tab`（渲染状态），不发指令。
+//! - **图标 = 同一份几何缩略渲染**（[`crate::art`]），与场上建筑同源。
+//! - 文案全部走 [`crate::l10n`]：有 CJK 字体即中文，否则英文（不显示豆腐块）。
 
 use macroquad::prelude::*;
 
@@ -16,6 +15,7 @@ use engine::MapData;
 use protocol::{Observation, PlayerId, ProductionCategory};
 
 use crate::art;
+use crate::l10n::{self, Lang};
 
 pub const SIDEBAR_W: f32 = 236.0;
 pub const RADAR: f32 = 168.0;
@@ -34,8 +34,7 @@ const TEXT: u32 = 0xc8d2dc;
 const TEXT_DIM: u32 = 0x8a97a6;
 const ACCENT: u32 = 0xd8b23a;
 
-/// 面板（凸起/凹陷两种）。
-pub fn panel(x: f32, y: f32, w: f32, h: f32, fill: u32, inset: bool) {
+fn panel(x: f32, y: f32, w: f32, h: f32, fill: u32, inset: bool) {
     draw_rectangle(x, y, w, h, c(fill));
     if inset {
         draw_line(x, y, x + w, y, 1.0, c(EDGE_DARK));
@@ -59,7 +58,6 @@ fn bar(x: f32, y: f32, w: f32, h: f32, frac: f32, col: Color) {
     }
 }
 
-/// 图标：用同一份几何在 `size` 见方内缩略渲染。
 fn draw_icon(kind: u32, rules: &Ruleset, seat: PlayerId, x: f32, y: f32, size: f32) {
     let def = rules.items.get(&kind);
     let mesh = if def.map(|d| d.category != ItemCategory::Building).unwrap_or(false) {
@@ -90,10 +88,7 @@ fn category_of(def: &engine::ruleset::ItemDef) -> usize {
     }
 }
 
-fn progress_for(
-    obs: Option<&Observation>,
-    category: usize,
-) -> Option<(u32, u64, u64)> {
+fn progress_for(obs: Option<&Observation>, category: usize) -> Option<(u32, u64, u64)> {
     let obs = obs?;
     let want = match category {
         0 => ProductionCategory::Building,
@@ -106,7 +101,7 @@ fn progress_for(
         .map(|q| (q.item, q.progress, q.total))
 }
 
-/// 画右侧竖栏。`active_tab` 由输入层维护。
+/// 画右侧竖栏。
 pub fn draw_sidebar(
     obs: Option<&Observation>,
     rules: &Ruleset,
@@ -115,6 +110,8 @@ pub fn draw_sidebar(
     viewer: PlayerId,
     spectator: bool,
     active_tab: usize,
+    lang: Lang,
+    font: Option<&Font>,
 ) {
     let sw = screen_width();
     let sh = screen_height();
@@ -126,7 +123,6 @@ pub fn draw_sidebar(
     let ry = 12.0;
     panel(rx - 4.0, ry - 4.0, RADAR + 8.0, RADAR + 8.0, PANEL_DARK, true);
     draw_rectangle(rx, ry, RADAR, RADAR, c(0x121a14));
-    // 地形底（按地图格采样；协议不下发地图，客户端本地画）
     let kx = RADAR / map.w as f32;
     let ky = RADAR / map.h as f32;
     for gy in 0..map.h {
@@ -144,8 +140,7 @@ pub fn draw_sidebar(
             draw_rectangle(rx + gx as f32 * kx, ry + gy as f32 * ky, kx + 0.6, ky + 0.6, col);
         }
     }
-    // 视口框（相机四角反投影取包围盒）
-    let (vx0, vy0, vx1, vy1) = cam.view_world_rect((screen_width(), screen_height()));
+    let (vx0, vy0, vx1, vy1) = cam.view_world_rect((sw, sh));
     draw_rectangle_lines(
         rx + vx0.clamp(0.0, map.w as f32) * kx,
         ry + vy0.clamp(0.0, map.h as f32) * ky,
@@ -155,16 +150,11 @@ pub fn draw_sidebar(
         Color::new(0.9, 0.93, 0.96, 0.85),
     );
     if let Some(obs) = obs {
-        // 实体点（协议无聚合数据：客户端自己画）
-        let max_x = obs.entities.iter().map(|e| e.pos_x).max().unwrap_or(1).max(1) as f32;
-        let max_y = obs.entities.iter().map(|e| e.pos_y).max().unwrap_or(1).max(1) as f32;
-        let range = max_x.max(max_y) / protocol::COORD_SCALE as f32 + 8.0;
-        let k = RADAR / range;
         for e in &obs.entities {
             let gx = e.pos_x as f32 / protocol::COORD_SCALE as f32;
             let gy = e.pos_y as f32 / protocol::COORD_SCALE as f32;
             let col = art::c(art::FACTION[e.owner as usize % 4][2]);
-            draw_rectangle(rx + gx * k - 2.0, ry + gy * k - 2.0, 4.0, 4.0, col);
+            draw_rectangle(rx + gx * kx - 2.0, ry + gy * ky - 2.0, 4.0, 4.0, col);
         }
     }
     draw_rectangle_lines(rx, ry, RADAR, RADAR, 1.0, c(0x5a6470));
@@ -172,11 +162,12 @@ pub fn draw_sidebar(
     // 页签
     let ty = ry + RADAR + 12.0;
     let tw = (SIDEBAR_W - 16.0) / 3.0;
-    for (i, label) in ["BUILD", "DEF", "UNIT"].iter().enumerate() {
+    let labels = [l10n::ui(lang, "build"), l10n::ui(lang, "def"), l10n::ui(lang, "unit")];
+    for (i, label) in labels.iter().enumerate() {
         let tx = x + 8.0 + i as f32 * tw;
         let active = i == active_tab;
         panel(tx, ty, tw - 2.0, 24.0, if active { 0x2a323c } else { PANEL }, !active);
-        draw_text(label, tx + 8.0, ty + 17.0, 15.0, c(if active { TEXT } else { TEXT_DIM }));
+        l10n::text(font, label, tx + 8.0, ty + 17.0, 15.0, c(if active { TEXT } else { TEXT_DIM }));
         if active {
             draw_line(tx + 2.0, ty + 23.0, tx + tw - 4.0, ty + 23.0, 2.0, c(ACCENT));
         }
@@ -192,10 +183,12 @@ pub fn draw_sidebar(
             produced.push(p);
         }
     }
+    let mut shown = 0usize;
     for (kind, def) in rules.items.iter() {
         if category_of(def) != active_tab {
             continue;
         }
+        shown += 1;
         let col = (idx % 3) as f32;
         let row = (idx / 3) as f32;
         if row >= 4.0 {
@@ -205,13 +198,31 @@ pub fn draw_sidebar(
         let cy = gy0 + row * (CELL + GAP);
         panel(cx, cy, CELL, CELL, 0x1c2126, true);
         draw_icon(*kind, rules, viewer, cx, cy, CELL);
-        draw_rectangle(cx + 1.0, cy + CELL - 17.0, CELL - 2.0, 16.0, c(0x14181c));
-        draw_text(&format!("{}", def.cost), cx + 4.0, cy + CELL - 4.0, 12.0, c(ACCENT));
+        // 名字（左）+ 造价（右）
+        let name = l10n::item_short(lang, def);
+        let cost = format!("{}", def.cost);
+        let nm = l10n::measure(font, name, 11.0);
+        let cm = l10n::measure(font, &cost, 11.0);
+        draw_rectangle(cx + 1.0, cy + CELL - 30.0, CELL - 2.0, 29.0, c(0x14181c));
+        l10n::text(font, name, cx + 3.0, cy + CELL - 18.0, 11.0, c(TEXT));
+        l10n::text(font, &cost, cx + CELL - cm.width - 3.0, cy + CELL - 18.0, 11.0, c(ACCENT));
+        let _ = nm;
         if let Some((_item, prog, total)) = produced.iter().find(|(i, _, _)| *i == *kind) {
             let frac = if *total == 0 { 0.0 } else { *prog as f32 / *total as f32 };
-            bar(cx + 4.0, cy + CELL - 22.0, CELL - 28.0, 4.0, frac, c(0x5ac86e));
+            bar(cx + 3.0, cy + CELL - 8.0, CELL - 6.0, 4.0, frac, c(0x5ac86e));
         }
         idx += 1;
+    }
+
+    if shown == 0 {
+        l10n::text(
+            font,
+            if lang.zh() { "本类暂无条目" } else { "nothing in this tab yet" },
+            gx0 + 4.0,
+            gy0 + 24.0,
+            14.0,
+            c(TEXT_DIM),
+        );
     }
 
     // 电力 + 资金
@@ -227,23 +238,23 @@ pub fn draw_sidebar(
         }
     });
     let (funds, supply, demand) = eco.unwrap_or((0, 0, 0));
-    draw_text("POWER", x + 12.0, py + 12.0, 13.0, c(TEXT_DIM));
+    l10n::text(font, l10n::ui(lang, "power"), x + 12.0, py + 12.0, 13.0, c(TEXT_DIM));
     let frac = if demand <= 0 { 1.0 } else { (supply as f32 / demand as f32).clamp(0.0, 1.0) };
     let pcol = if supply >= demand { c(0x78c878) } else { c(0xd86a6a) };
     bar(x + 12.0, py + 18.0, SIDEBAR_W - 24.0, 10.0, frac, pcol);
-    draw_text(
-        &format!("{supply} / {demand}"),
-        x + 12.0,
-        py + 42.0,
-        12.0,
-        c(TEXT_DIM),
-    );
-    draw_text("CREDITS", x + 12.0, py + 62.0, 13.0, c(TEXT_DIM));
-    draw_text(&format!("{funds}"), x + 12.0, py + 84.0, 22.0, c(ACCENT));
+    l10n::text(font, &format!("{supply} / {demand}"), x + 12.0, py + 42.0, 12.0, c(TEXT_DIM));
+    l10n::text(font, l10n::ui(lang, "credits"), x + 12.0, py + 62.0, 13.0, c(TEXT_DIM));
+    l10n::text(font, &format!("{funds}"), x + 12.0, py + 84.0, 22.0, c(ACCENT));
 }
 
-/// 左下选中面板（单选时显示头像 + 名称 + 血条）。
-pub fn draw_selection_panel(obs: Option<&Observation>, rules: &Ruleset, selection: &[u64]) {
+/// 左下选中面板。
+pub fn draw_selection_panel(
+    obs: Option<&Observation>,
+    rules: &Ruleset,
+    selection: &[u64],
+    lang: Lang,
+    font: Option<&Font>,
+) {
     if selection.is_empty() {
         return;
     }
@@ -257,41 +268,87 @@ pub fn draw_selection_panel(obs: Option<&Observation>, rules: &Ruleset, selectio
     let Some(def) = rules.items.get(&e.kind) else { return };
     panel(px + 8.0, py + 8.0, 76.0, 76.0, PANEL_DARK, true);
     draw_icon(e.kind, rules, e.owner, px + 10.0, py + 10.0, 72.0);
-    let is_unit = def.category != ItemCategory::Building;
-    draw_text(
-        if is_unit { "UNIT" } else { "STRUCTURE" },
-        px + 94.0,
-        py + 22.0,
-        15.0,
-        c(TEXT),
-    );
+    l10n::text(font, l10n::item_name(lang, def), px + 94.0, py + 22.0, 15.0, c(TEXT));
     let frac = (e.hp as f32 / def.hp.max(1) as f32).clamp(0.0, 1.0);
     bar(px + 94.0, py + 32.0, 186.0, 10.0, frac, c(0x5ac86e));
-    draw_text(
-        &format!("HP {} / {}", e.hp, def.hp.max(1)),
+    l10n::text(
+        font,
+        &format!("{} {} / {}", l10n::ui(lang, "hp"), e.hp, def.hp.max(1)),
         px + 94.0,
         py + 56.0,
         12.0,
         c(TEXT_DIM),
     );
     if selection.len() > 1 {
-        draw_text(&format!("+{} MORE", selection.len() - 1), px + 94.0, py + 74.0, 12.0, c(TEXT_DIM));
+        l10n::text(
+            font,
+            &format!("+{} {}", selection.len() - 1, l10n::ui(lang, "more")),
+            px + 94.0,
+            py + 74.0,
+            12.0,
+            c(TEXT_DIM),
+        );
     }
 }
 
-/// 底部消息条（EVA 文本；旁观/玩家通用）。
-pub fn draw_message_bar(text: &str) {
+/// 底部消息条（EVA 文本）。
+pub fn draw_message_bar(text: &str, lang: Lang, font: Option<&Font>) {
     let sw = screen_width();
     let sh = screen_height();
     let w = sw - SIDEBAR_W - 24.0;
     panel(12.0, sh - 42.0, w, 30.0, 0x0e1114, true);
-    draw_text(if text.is_empty() { "READY" } else { text }, 20.0, sh - 21.0, 15.0, c(0xa8d8b0));
+    let shown = l10n::translate_status(lang, text);
+    let shown = if shown.is_empty() { l10n::ui(lang, "ready") } else { &shown };
+    l10n::text(font, shown, 20.0, sh - 21.0, 15.0, c(0xa8d8b0));
 }
 
+/// 上下文光标徽标（ASCII 字形，任何字体都有）。
+pub fn draw_cursor_hint(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::input::UiState) {
+    let (mx, my) = mouse_position();
+    if mx <= 0.5 && my <= 0.5 {
+        return;
+    }
+    let mut enemy = false;
+    let mut own = false;
+    if let Some(obs) = obs {
+        let at = crate::input::screen_to_grid(&ui.camera, (screen_width(), screen_height()), mx, my);
+        for e in &obs.entities {
+            let def = rules.items.get(&e.kind);
+            let (fw, fh) = def
+                .map(|d| (d.footprint.0 as f32, d.footprint.1 as f32))
+                .unwrap_or((1.0, 1.0));
+            let gx = e.pos_x as f32 / protocol::COORD_SCALE as f32;
+            let gy = e.pos_y as f32 / protocol::COORD_SCALE as f32;
+            if (at.x as f32) >= gx
+                && (at.x as f32) < gx + fw
+                && (at.y as f32) >= gy
+                && (at.y as f32) < gy + fh
+            {
+                if e.owner == ui.slot {
+                    own = true;
+                } else {
+                    enemy = true;
+                }
+            }
+        }
+    }
+    let placing = ui.placing.is_some();
+    let (col, glyph) = if enemy && !ui.spectator && !placing {
+        (Color::new(0.95, 0.3, 0.3, 0.95), "X")
+    } else if placing {
+        (Color::new(0.95, 0.85, 0.25, 0.95), "+")
+    } else if own {
+        (Color::new(0.9, 0.95, 1.0, 0.9), ">")
+    } else {
+        (Color::new(0.85, 0.9, 0.95, 0.75), "o")
+    };
+    let (x, y) = (mx + 14.0, my + 20.0);
+    draw_rectangle(x - 5.0, y - 11.0, 18.0, 16.0, Color::new(0.0, 0.0, 0.0, 0.55));
+    draw_text(glyph, x, y, 15.0, col);
+}
 
 // ---- 命中测试（输入层用；与绘制共用同一套布局常量）----------------------
 
-/// 页签三块矩形。
 pub fn tab_rects() -> [(f32, f32, f32, f32); 3] {
     let x = screen_width() - SIDEBAR_W;
     let ty = 12.0 + RADAR + 12.0;
@@ -303,13 +360,11 @@ pub fn tab_rects() -> [(f32, f32, f32, f32); 3] {
     ]
 }
 
-/// 雷达矩形。
 pub fn radar_rect() -> (f32, f32, f32, f32) {
     let x = screen_width() - SIDEBAR_W;
     (x + (SIDEBAR_W - RADAR) / 2.0, 12.0, RADAR, RADAR)
 }
 
-/// 当前页签下的图标格（与 `draw_sidebar` 同一布局）。
 pub fn icon_rects(rules: &Ruleset, active_tab: usize) -> Vec<(u32, (f32, f32, f32, f32))> {
     let x = screen_width() - SIDEBAR_W;
     let gy0 = 12.0 + RADAR + 12.0 + 32.0;
@@ -324,53 +379,8 @@ pub fn icon_rects(rules: &Ruleset, active_tab: usize) -> Vec<(u32, (f32, f32, f3
         if row >= 4.0 {
             break;
         }
-        out.push((
-            *kind,
-            (x + 10.0 + col * (CELL + GAP), gy0 + row * (CELL + GAP), CELL, CELL),
-        ));
+        out.push((*kind, (x + 10.0 + col * (CELL + GAP), gy0 + row * (CELL + GAP), CELL, CELL)));
         idx += 1;
     }
     out
-}
-
-/// 上下文光标徽标（画在指针右下角；RA 靠这个表达"当前能在干什么"）。
-pub fn draw_cursor_hint(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::input::UiState) {
-    let (mx, my) = mouse_position();
-    if mx <= 0.5 && my <= 0.5 {
-        return;
-    }
-    // 悬停敌我判定
-    let mut enemy = false;
-    let mut own = false;
-    if let Some(obs) = obs {
-        let at = crate::input::screen_to_grid(&ui.camera, (screen_width(), screen_height()), mx, my);
-        for e in &obs.entities {
-            let def = rules.items.get(&e.kind);
-            let (fw, fh) = def
-                .map(|d| (d.footprint.0 as f32, d.footprint.1 as f32))
-                .unwrap_or((1.0, 1.0));
-            let gx = e.pos_x as f32 / protocol::COORD_SCALE as f32;
-            let gy = e.pos_y as f32 / protocol::COORD_SCALE as f32;
-            if (at.x as f32) >= gx && (at.x as f32) < gx + fw && (at.y as f32) >= gy && (at.y as f32) < gy + fh {
-                if e.owner == ui.slot {
-                    own = true;
-                } else {
-                    enemy = true;
-                }
-            }
-        }
-    }
-    let placing_bad = ui.placing.is_some();
-    let (col, glyph) = if std::ptr::eq(&ui.slot, &ui.slot) && enemy && !ui.spectator {
-        (Color::new(0.95, 0.3, 0.3, 0.95), "X")
-    } else if placing_bad {
-        (Color::new(0.95, 0.85, 0.25, 0.95), "+")
-    } else if own {
-        (Color::new(0.9, 0.95, 1.0, 0.9), ">")
-    } else {
-        (Color::new(0.85, 0.9, 0.95, 0.75), "o")
-    };
-    let (x, y) = (mx + 14.0, my + 20.0);
-    draw_rectangle(x - 5.0, y - 11.0, 18.0, 16.0, Color::new(0.0, 0.0, 0.0, 0.55));
-    draw_text(glyph, x, y, 15.0, col);
 }

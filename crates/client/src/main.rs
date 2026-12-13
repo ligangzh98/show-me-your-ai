@@ -18,6 +18,7 @@
 mod art;
 mod audio;
 mod input;
+mod l10n;
 mod render;
 mod ui;
 
@@ -377,6 +378,13 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
     );
     let mut facings = Facings::default();
     let sfx = audio::Audio::load().await;
+    let cjk_font = l10n::load_cjk_font().await;
+    let lang = l10n::Lang::pick(cjk_font.is_some());
+    trace(&format!(
+        "语言: {}（CJK 字体 {}）",
+        if lang.zh() { "中文" } else { "English" },
+        if cjk_font.is_some() { "已加载" } else { "未找到" }
+    ));
     let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     let mut prev: std::collections::BTreeMap<u64, (u8, i64, bool)> = std::collections::BTreeMap::new();
     let mut last_damage_sfx = Instant::now() - std::time::Duration::from_secs(10);
@@ -657,17 +665,19 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
             rules: &rules,
             ui: &ui,
             facings: &facings,
+            lang,
+            font: cjk_font.as_ref(),
             end: end_guard.as_ref(),
             closed: net.closed.load(Ordering::SeqCst),
         };
         if let Some(dir) = &cfg.shot_dir {
             for s in &fired {
                 if let Some((_, name)) = SHOT_STEPS.iter().find(|(i, _)| i == s) {
-                    render_shot(dir, name, &scene);
+                    render_shot(dir, name, &scene, lang, cjk_font.as_ref());
                 }
             }
             if !shot_banner_done && scene.end.is_some() {
-                render_shot(dir, "shot_banner", &scene);
+                render_shot(dir, "shot_banner", &scene, lang, cjk_font.as_ref());
                 shot_banner_done = true;
             }
         }
@@ -680,9 +690,11 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
             ui.slot,
             ui.spectator,
             ui.active_tab,
+            lang,
+            cjk_font.as_ref(),
         );
-        ui::draw_selection_panel(scene.obs, scene.rules, &ui.selection);
-        ui::draw_message_bar(&ui.status);
+        ui::draw_selection_panel(scene.obs, scene.rules, &ui.selection, lang, cjk_font.as_ref());
+        ui::draw_message_bar(&ui.status, lang, cjk_font.as_ref());
         ui::draw_cursor_hint(scene.obs, scene.rules, scene.ui);
 
         if cfg.demo && demo_next >= DEMO_TIMELINE.len() {
@@ -751,7 +763,7 @@ const SHOT_STEPS: [(usize, &str); 5] = [
 ];
 
 /// 关键画面渲染到离屏 RT → 存 BMP（`--shot-dir` 冒烟取证；同一套绘制调用）。
-fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene) {
+fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene, lang: l10n::Lang, cjk_font: Option<&Font>) {
     let (w, h) = (screen_width() as u32, screen_height() as u32);
     let rt = macroquad::texture::render_target(w, h);
     let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, w as f32, h as f32));
@@ -766,9 +778,11 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene) {
         scene.ui.slot,
         scene.ui.spectator,
         scene.ui.active_tab,
+        lang,
+        cjk_font,
     );
-    ui::draw_selection_panel(scene.obs, scene.rules, &scene.ui.selection);
-    ui::draw_message_bar(&scene.ui.status);
+    ui::draw_selection_panel(scene.obs, scene.rules, &scene.ui.selection, lang, cjk_font);
+    ui::draw_message_bar(&scene.ui.status, lang, cjk_font);
     ui::draw_cursor_hint(scene.obs, scene.rules, scene.ui);
     set_default_camera();
     let img = rt.texture.get_texture_data();

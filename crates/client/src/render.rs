@@ -15,11 +15,12 @@
 
 use macroquad::prelude::*;
 
-use engine::ruleset::{ItemCategory, ItemDef, Ruleset};
+use engine::ruleset::{ItemCategory, Ruleset};
 use engine::{EndState, MapData, Outcome, Verdict};
 use protocol::{EntityView, Observation, PlayerId};
 
 use crate::art;
+use crate::l10n;
 use crate::input::{menu_rows, placement_ok, screen_to_grid, UiState};
 
 /// 一帧画面所需的全部只读数据。
@@ -38,6 +39,10 @@ pub struct Scene<'a> {
     pub closed: bool,
     /// 单位朝向（渲染用，从位移推导；不进权威状态）。
     pub facings: &'a crate::input::Facings,
+    /// 语言（中文/英文；由 CJK 字体是否加载决定）。
+    pub lang: crate::l10n::Lang,
+    /// CJK 字体（无则用内置 ASCII 字体）。
+    pub font: Option<&'a Font>,
 }
 
 fn owner_color(owner: PlayerId, me: PlayerId, spectator: bool) -> Color {
@@ -62,31 +67,6 @@ fn owner_color(owner: PlayerId, me: PlayerId, spectator: bool) -> Color {
     }
 }
 
-/// 实体短标签（ASCII，macroquad 内置字体无 CJK）——**由规则表能力字段派生**，
-/// 不依赖条目 id 顺序（id 是数据表序，不是协议契约）。
-fn kind_tag(def: &ItemDef) -> &'static str {
-    if def.can_deploy && def.produces_conyard {
-        "MCV"
-    } else if def.is_conyard {
-        "CY"
-    } else if def.is_refinery {
-        "REF"
-    } else if def.mine_ore.is_some() {
-        "MIN"
-    } else if def.produces == Some(ItemCategory::Infantry) {
-        "BRK"
-    } else if def.produces == Some(ItemCategory::Vehicle) {
-        "FAC"
-    } else if def.power > 0 {
-        "PWR"
-    } else if def.category == ItemCategory::Infantry {
-        "INF"
-    } else if def.category == ItemCategory::Vehicle {
-        "VEH"
-    } else {
-        "BLD"
-    }
-}
 
 /// 绘制一帧。
 pub fn draw(scene: &Scene) {
@@ -275,17 +255,17 @@ fn draw_entities(scene: &Scene) {
     }) {
         if let Some(def) = rules.items.get(&it.kind) {
             let text = format!(
-                "{}  hp {}/{}  seat {}  id {}",
-                kind_tag(def),
+                "{}  {} {}/{}  席位 {}",
+                l10n::item_name(scene.lang, def),
+                l10n::ui(scene.lang, "hp"),
                 it.hp,
                 def.hp.max(1),
-                it.owner,
-                it.id
+                it.owner
             );
-            let dim = measure_text(&text, None, 16, 1.0);
+            let dim = l10n::measure(scene.font, &text, 16.0);
             let (tx, ty) = (ui.cursor.0 + 16.0, ui.cursor.1 + 22.0);
             draw_rectangle(tx - 6.0, ty - 15.0, dim.width + 12.0, 22.0, Color::new(0.0, 0.0, 0.0, 0.78));
-            draw_text(&text, tx, ty, 16.0, WHITE);
+            l10n::text(scene.font, &text, tx, ty, 16.0, WHITE);
         }
     }
 }
@@ -353,14 +333,18 @@ fn draw_menu(scene: &Scene) {
         panel_h,
         Color::new(0.0, 0.0, 0.0, 0.60),
     );
-    draw_text("[B] BUILD MENU (click item)", crate::input::MENU_X + 4.0, crate::input::MENU_Y - 6.0, 18.0, GRAY);
+    // 标题（先画在面板内，避免被上方元素压住）
+    l10n::text(
+        scene.font,
+        l10n::ui(scene.lang, "build_hint"),
+        crate::input::MENU_X + 6.0,
+        crate::input::MENU_Y - 4.0,
+        16.0,
+        Color::new(0.75, 0.8, 0.85, 1.0),
+    );
     for (item, rect) in rows {
         let Some(def) = rules.items.get(&item) else { continue };
-        let name = match def.category {
-            ItemCategory::Building => "BUILD",
-            ItemCategory::Infantry => "TRAIN-INF",
-            ItemCategory::Vehicle => "TRAIN-VEH",
-        };
+        let name = l10n::item_name(scene.lang, def);
         let has_producer = obs
             .map(|o| {
                 o.entities.iter().any(|e| {
@@ -385,8 +369,9 @@ fn draw_menu(scene: &Scene) {
             draw_rectangle(rect.0, rect.1, rect.2, rect.3, Color::new(0.25, 0.55, 1.00, 0.35));
         }
         draw_rectangle_lines(rect.0, rect.1, rect.2, rect.3, 1.0, Color::new(1.0, 1.0, 1.0, 0.25));
-        draw_text(
-            &format!("{name}  {item}  ${}", def.cost),
+        l10n::text(
+            scene.font,
+            &format!("{name}  ${}", def.cost),
             rect.0 + 8.0,
             rect.1 + 24.0,
             20.0,
