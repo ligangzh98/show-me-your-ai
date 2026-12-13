@@ -26,7 +26,7 @@ from .iso import HH, HW
 
 Outline = (20, 23, 26)
 Z_SCALE = 64.0  # 1 格高度 → 像素（单位略夸张，便于辨识）
-LIGHT: tuple[float, float, float] = (-0.50, -0.50, 0.71)
+LIGHT: tuple[float, float, float] = (0.52, 0.30, 0.80)
 
 Poly2 = list[tuple[float, float]]
 
@@ -102,7 +102,7 @@ def _faces(mesh: Mesh, deg: float):
 
 def _level(normal) -> int:
     lam = normal[0] * LIGHT[0] + normal[1] * LIGHT[1] + normal[2] * LIGHT[2]
-    return 2 if lam > 0.42 else (1 if lam > 0.02 else 0)
+    return 2 if lam > 0.62 else (1 if lam > 0.34 else 0)
 
 
 def _colors(mat: str, seat: int):
@@ -110,11 +110,15 @@ def _colors(mat: str, seat: int):
         r = P.FACTION_RAMPS.get(seat % 4, P.FACTION_RAMPS[0])
         return [r[0], r[1], r[2]]
     if mat == "metal":
-        return [P.METAL[0], P.METAL[2], P.METAL[3]]
+        return [P.METAL[0], P.METAL[1], P.METAL[3]]
     if mat == "bright":
-        return [P.METAL[1], P.METAL[3], tuple(min(255, c + 45) for c in P.METAL[3])]
+        return list(P.BRIGHT)
     if mat == "dark":
-        return [P.METAL[0], P.METAL[0], P.METAL[1]]
+        return [P.DARK[0], P.DARK[0], P.DARK[1]]
+    if mat == "black":
+        return [P.BLACK[0], P.BLACK[0], P.BLACK[1]]
+    if mat == "glass":
+        return list(P.GLASS)
     if mat == "ore":
         return [P.ORE[0], P.ORE[1], P.ORE[2]]
     return [P.CONCRETE[0], P.CONCRETE[2], P.CONCRETE[3]]
@@ -188,6 +192,10 @@ def tank_mesh(frame: int = 0) -> Mesh:
     m.add_box((0.70, -0.028, 0.37), (1.32, 0.028, 0.41), "bright")       # 炮管
     m.add_box((1.26, -0.05, 0.355), (1.34, 0.05, 0.425), "metal")        # 炮口制退器
     m.add_box((0.33, 0.11, 0.47), (0.36, 0.14, 0.86), "dark")            # 天线
+    m.add_box((0.865, -0.17, 0.17), (0.925, -0.07, 0.23), "bright")       # 左车灯
+    m.add_box((0.865, 0.07, 0.17), (0.925, 0.17, 0.23), "bright")         # 右车灯
+    m.add_box((0.04, -0.12, 0.30), (0.16, 0.12, 0.37), "metal")           # 尾舱杂物箱
+    m.add_box((0.37, -0.05, 0.47), (0.45, 0.05, 0.50), "metal")           # 炮塔顶舱盖
     return m
 
 

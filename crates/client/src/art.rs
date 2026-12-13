@@ -27,8 +27,11 @@ pub const HH: f32 = 16.0;
 pub const Z_SCALE: f32 = 64.0;
 /// 描边色。
 pub const OUTLINE: Color = Color::new(0.078, 0.09, 0.102, 1.0);
-/// 固定光向（左上偏上），与 Python 侧一致。
-const LIGHT: [f32; 3] = [-0.50, -0.50, 0.71];
+/// 固定光向（从摄像机一侧打来的左上前光）：等轴视角下可见的是 +x / +y 两个
+/// 竖面，光必须带正分量，否则可见立面全部落在最暗档（旧值就是 [-0.5,-0.5]，
+/// 导致建筑/单位整体发黑）。顶面最亮、+x 立面次之、+y 立面最暗，构成经典
+/// 90 年代等轴精灵的三档立体感。
+const LIGHT: [f32; 3] = [0.52, 0.30, 0.80];
 
 // ---- 调色板（与 tools/art/palette.py 对应）-------------------------------
 
@@ -48,18 +51,30 @@ pub const WATER: [u32; 3] = [0x1d3a4a, 0x2a5a70, 0x3d7d96];
 pub const SAND: [u32; 4] = [0x6d5b3c, 0x7f6b46, 0x917c53, 0xa18d63];
 /// 丘陵（更深、偏橄榄）：起伏地带。
 pub const HILL: [u32; 4] = [0x1d2319, 0x262f20, 0x313c28, 0x3d4a31];
-pub const WALL: [u32; 4] = [0x3b3a2e, 0x51503f, 0x686752, 0x82816a];
-pub const ROOF: [u32; 4] = [0x2c2d26, 0x40412f, 0x565742, 0x6d6e56];
-pub const METAL: [u32; 4] = [0x2a2e33, 0x414751, 0x5b6470, 0x78838f];
-pub const CONCRETE: [u32; 4] = [0x3a3a36, 0x52524c, 0x6b6b63, 0x87877d];
-pub const UI_ACCENT: u32 = 0xd8b23a;
+/// 墙体：暖砂 / 橄榄混凝土（RA1/2 的土黄厂房，不是冷灰）。
+pub const WALL: [u32; 4] = [0x6a6350, 0x877e66, 0xa49a7d, 0xc1b596];
+/// 屋顶：偏绿的深灰，压住墙体亮度、读出顶面。
+pub const ROOF: [u32; 4] = [0x474a3e, 0x5f6353, 0x787d68, 0x939880];
+/// 金属：冷钢色（履带、炮管、栏杆、塔架）。
+pub const METAL: [u32; 4] = [0x4b5561, 0x66727f, 0x8493a2, 0xa6b4c2];
+/// 混凝土：地坪、底座。
+pub const CONCRETE: [u32; 4] = [0x5d5c53, 0x78776c, 0x929183, 0xadab9c];
+/// 凹陷 / 阴影结构（窗洞、门缝、排气口）：比墙体暗但不再是死黑。
+pub const DARK: [u32; 2] = [0x333a42, 0x47505a];
+/// 高光金属（炮口、护栏顶、反光片）。
+pub const BRIGHT: [u32; 3] = [0x9fabb8, 0xc8d2dc, 0xe6edf3];
+/// 近黑（舱口、瞄具、轮胎缝）。
+pub const BLACK: [u32; 2] = [0x23282d, 0x333a40];
+/// 亮着的窗玻璃（暖黄，给厂房一点「有人」的生气）。
+pub const GLASS: [u32; 3] = [0xd8a24e, 0xf0c06a, 0xffe0a0];
+pub const UI_ACCENT: u32 = 0xe0bb46;
 
-/// 阵营 ramp（暗/中/亮）。
+/// 阵营 ramp（暗/中/亮）——整体提亮，远看也认得出阵营。
 pub const FACTION: [[u32; 3]; 4] = [
-    [0x1b3f6b, 0x2f6fae, 0x5aa0d8],
-    [0x6b1b1b, 0xae2f2f, 0xd85a5a],
-    [0x1b5a2a, 0x2f9a45, 0x5ad86a],
-    [0x6b5a1b, 0xae9a2f, 0xd8c85a],
+    [0x1f4d7a, 0x3d82c4, 0x7db9ec],
+    [0x7a2620, 0xc14b3c, 0xef8e78],
+    [0x25603a, 0x4ea463, 0x94d09a],
+    [0x77621f, 0xc0a63e, 0xecd679],
 ];
 
 /// 材质：三阶色由调色板 + 光照档位选出。
@@ -73,6 +88,7 @@ pub enum Mat {
     Bright,
     Faction,
     Hazard,
+    Glass,
     Black,
 }
 
@@ -82,19 +98,14 @@ impl Mat {
         match self {
             Mat::Wall => c(WALL[[0, 2, 3][l]]),
             Mat::Roof => c(ROOF[[0, 2, 3][l]]),
-            Mat::Metal => c(METAL[[0, 2, 3][l]]),
-            Mat::Concrete => c(CONCRETE[[0, 2, 3][l]]),
-            Mat::Dark => c(if l == 2 { METAL[1] } else { METAL[0] }),
-            Mat::Bright => c(if l == 0 {
-                METAL[1]
-            } else if l == 1 {
-                METAL[3]
-            } else {
-                0x9aa4b0
-            }),
+            Mat::Metal => c(METAL[[0, 1, 3][l]]),
+            Mat::Concrete => c(CONCRETE[[0, 1, 3][l]]),
+            Mat::Dark => c(DARK[if l == 2 { 1 } else { 0 }]),
+            Mat::Bright => c(BRIGHT[l]),
             Mat::Faction => c(FACTION[(seat as usize) % 4][l]),
             Mat::Hazard => c(UI_ACCENT),
-            Mat::Black => c(if l == 2 { METAL[1] } else { METAL[0] }),
+            Mat::Glass => c(GLASS[l]),
+            Mat::Black => c(BLACK[if l == 2 { 1 } else { 0 }]),
         }
     }
 }
@@ -278,7 +289,97 @@ fn window_row(m: &mut Mesh, x0: f32, x1: f32, y: f32, z: f32, n: usize, w: f32) 
     for i in 0..n {
         let wx = x0 + i as f32 * gap + gap * 0.20;
         m.add_box([wx, y, z - 0.075], [wx + w + 0.035, y + 0.02, z + 0.075], Mat::Dark);
-        m.add_box([wx + 0.018, y + 0.02, z - 0.055], [wx + w + 0.017, y + 0.035, z + 0.055], Mat::Bright);
+        // 亮着灯的窗格（暖黄）+ 上沿高光，夜里/暗色地图上也能读出立面。
+        m.add_box([wx + 0.018, y + 0.02, z - 0.055], [wx + w + 0.017, y + 0.030, z + 0.055], Mat::Glass);
+        m.add_box([wx + 0.018, y + 0.02, z + 0.030], [wx + w + 0.017, y + 0.035, z + 0.055], Mat::Bright);
+    }
+}
+
+/// 沿 **+x 立面**（等轴视角的右侧墙）排一列亮窗；参数意义同 [`window_row`]。
+fn window_row_x(m: &mut Mesh, x: f32, y0: f32, y1: f32, z: f32, n: usize, w: f32) {
+    let gap = (y1 - y0) / n as f32;
+    for i in 0..n {
+        let wy = y0 + i as f32 * gap + gap * 0.20;
+        m.add_box([x, wy, z - 0.075], [x + 0.02, wy + w + 0.035, z + 0.075], Mat::Dark);
+        m.add_box([x + 0.02, wy + 0.018, z - 0.055], [x + 0.035, wy + w + 0.017, z + 0.055], Mat::Glass);
+        m.add_box([x + 0.02, wy + 0.018, z + 0.030], [x + 0.035, wy + w + 0.017, z + 0.055], Mat::Bright);
+    }
+}
+
+/// 四角壁柱：让厂房不再是「一个光板盒子」，转角有结构感。
+fn corner_columns(m: &mut Mesh, base: &[(f32, f32)], z0: f32, z1: f32) {
+    let (cx, cy) = centroid(base);
+    for (x, y) in base {
+        let dx = (x - cx).signum();
+        let dy = (y - cy).signum();
+        let (px, py) = (x + dx * 0.02, y + dy * 0.02);
+        m.add_box(
+            [px - 0.055, py - 0.055, z0],
+            [px + 0.055, py + 0.055, z1],
+            Mat::Metal,
+        );
+    }
+}
+
+fn id_plate(m: &mut Mesh, x: f32, y: f32, z: f32) {
+    m.add_box([x, y, z], [x + 0.26, y + 0.02, z + 0.10], Mat::Bright);
+    for i in 0..3 {
+        m.add_box(
+            [x + 0.04 + i as f32 * 0.07, y + 0.02, z + 0.035],
+            [x + 0.072 + i as f32 * 0.07, y + 0.03, z + 0.075],
+            Mat::Black,
+        );
+    }
+}
+
+/// 沿墙面走的亮色管道（转角处有接头块）。
+fn pipe(m: &mut Mesh, pts: &[(f32, f32)], z: f32, r: f32) {
+    for w in pts.windows(2) {
+        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+        m.add_box(
+            [x0.min(x1) - r, y0.min(y1) - r, z - r],
+            [x0.max(x1) + r, y0.max(y1) + r, z + r],
+            Mat::Bright,
+        );
+    }
+    for &(x, y) in pts {
+        m.add_box(
+            [x - r * 1.3, y - r * 1.3, z - r * 1.3],
+            [x + r * 1.3, y + r * 1.3, z + r * 1.3],
+            Mat::Metal,
+        );
+    }
+}
+
+/// 墙上的检修爬梯（两根立杆 + 横档）。
+fn ladder(m: &mut Mesh, x: f32, y: f32, z0: f32, z1: f32) {
+    m.add_box([x, y, z0], [x + 0.028, y + 0.11, z1], Mat::Metal);
+    m.add_box([x + 0.085, y, z0], [x + 0.113, y + 0.11, z1], Mat::Metal);
+    let mut z = z0 + 0.04;
+    while z < z1 - 0.02 {
+        m.add_box([x, y + 0.02, z], [x + 0.113, y + 0.09, z + 0.014], Mat::Bright);
+        z += 0.07;
+    }
+}
+
+/// 板缝铆钉：沿基座轮廓一圈小亮钉，给大面墙一点颗粒感。
+fn rivets(m: &mut Mesh, poly: &[(f32, f32)], z: f32) {
+    let n = poly.len();
+    for i in 0..n {
+        let (x0, y0) = poly[i];
+        let (x1, y1) = poly[(i + 1) % n];
+        let seg = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+        let k = ((seg / 0.30) as usize).max(2);
+        for j in 0..k {
+            let t = (j as f32 + 0.5) / k as f32;
+            let x = x0 + (x1 - x0) * t;
+            let y = y0 + (y1 - y0) * t;
+            m.add_box(
+                [x - 0.016, y - 0.016, z],
+                [x + 0.016, y + 0.016, z + 0.018],
+                Mat::Bright,
+            );
+        }
     }
 }
 
@@ -312,6 +413,7 @@ pub fn conyard() -> Mesh {
     let (rx0, ry0) = slab[3];
     let (rx1, ry1) = slab[2];
     railing(&mut m, rx0, ry0, rx1, ry1, 0.65);
+    corner_columns(&mut m, &base, 0.06, 0.55);
     let l2 = rect(0.75, 0.75, 2.25, 2.25);
     beveled(&mut m, &l2, 0.65, 0.95, Mat::Wall, 0.045);
     trim_band(&mut m, &l2, 0.905, 0.035, 0.015);
@@ -332,6 +434,11 @@ pub fn conyard() -> Mesh {
     hazard(&mut m, 0.95, 2.79, 1.75, 2.84, 0.42, 0.50, 8);
     window_row(&mut m, 0.40, 0.90, 2.79, 0.34, 2, 0.14);
     window_row(&mut m, 1.85, 2.50, 2.79, 0.34, 2, 0.16);
+    window_row_x(&mut m, 2.79, 0.42, 2.28, 0.34, 3, 0.18);
+    id_plate(&mut m, 0.35, 2.79, 0.20);
+    pipe(&mut m, &[(2.79, 0.55), (2.79, 1.35), (2.40, 1.75)], 0.50, 0.032);
+    ladder(&mut m, 0.30, 1.85, 0.055, 0.60);
+    rivets(&mut m, &base, 0.585);
     m
 }
 
@@ -360,7 +467,11 @@ pub fn power_plant() -> Mesh {
         );
     }
     window_row(&mut m, 0.30, 1.00, 1.79, 0.28, 2, 0.20);
+    window_row_x(&mut m, 1.84, 0.30, 0.95, 0.28, 2, 0.20);
     hazard(&mut m, 1.30, 1.79, 1.74, 1.84, 0.10, 0.18, 4);
+    pipe(&mut m, &[(0.20, 1.72), (1.15, 1.72)], 0.30, 0.032);
+    id_plate(&mut m, 0.28, 1.79, 0.14);
+    rivets(&mut m, &base, 0.405);
     m
 }
 
@@ -370,6 +481,7 @@ pub fn refinery() -> Mesh {
     plinth(&mut m, &base, 0.055, 0.08);
     beveled(&mut m, &base, 0.055, 0.48, Mat::Wall, 0.07);
     trim_band(&mut m, &base, 0.435, 0.045, 0.015);
+    corner_columns(&mut m, &base, 0.06, 0.44);
     let slab = roof_slab(&mut m, &base, 0.48, 0.05, 0.06);
     railing(&mut m, slab[3].0, slab[3].1, slab[2].0, slab[2].1, 0.525);
     for cx in [0.85, 1.72] {
@@ -386,6 +498,12 @@ pub fn refinery() -> Mesh {
     door_frame(&mut m, 2.02, 2.62, 1.70, 0.055, 0.32);
     hazard(&mut m, 2.02, 1.70, 2.62, 1.76, 0.32, 0.40, 6);
     window_row(&mut m, 0.35, 1.50, 1.79, 0.26, 3, 0.20);
+    window_row_x(&mut m, 2.84, 0.30, 1.22, 0.26, 2, 0.22);
+    id_plate(&mut m, 0.26, 1.79, 0.12);
+    ladder(&mut m, 0.26, 0.50, 0.055, 0.48);
+    rivets(&mut m, &base, 0.465);
+    pipe(&mut m, &[(1.12, 1.0), (1.45, 1.0)], 0.94, 0.032);
+    pipe(&mut m, &[(1.72, 1.27), (1.72, 1.60), (2.15, 1.60)], 0.84, 0.032);
     m
 }
 
@@ -400,6 +518,7 @@ pub fn barracks() -> Mesh {
     vent(&mut m, 0.95, 0.85, 0.54, 0.20);
     dish(&mut m, 1.45, 0.75, 0.54);
     window_row(&mut m, 0.42, 1.30, 1.74, 0.28, 3, 0.16);
+    window_row_x(&mut m, 1.84, 0.35, 1.15, 0.28, 2, 0.18);
     m.add_box([0.70, 1.70, 0.055], [1.32, 1.75, 0.38], Mat::Metal);
     for i in 0..5 {
         m.add_box(
@@ -412,6 +531,8 @@ pub fn barracks() -> Mesh {
     hazard(&mut m, 0.66, 1.78, 1.36, 1.83, 0.42, 0.48, 6);
     m.add_box([1.58, 0.32, 0.50], [1.64, 0.38, 1.05], Mat::Dark);
     m.add_box([1.63, 0.33, 0.95], [1.98, 0.38, 1.07], Mat::Faction);
+    id_plate(&mut m, 0.26, 1.74, 0.30);
+    rivets(&mut m, &base, 0.485);
     m
 }
 
@@ -449,6 +570,12 @@ pub fn war_factory() -> Mesh {
     m.add_prism(&ngon(2.45, 2.45, 0.10, 8), 0.76, 1.02, Mat::Metal);
     m.add_prism(&ngon(2.45, 2.45, 0.11, 8), 1.00, 1.04, Mat::Hazard);
     window_row(&mut m, 0.45, 2.55, 2.71, 0.30, 5, 0.18);
+    window_row_x(&mut m, 2.79, 0.40, 1.02, 0.30, 2, 0.20);
+    window_row_x(&mut m, 2.79, 1.72, 2.48, 0.30, 2, 0.20);
+    pipe(&mut m, &[(2.70, 0.50), (2.70, 1.00), (2.35, 1.00)], 0.48, 0.032);
+    ladder(&mut m, 0.30, 1.55, 0.055, 0.76);
+    id_plate(&mut m, 0.32, 2.71, 0.62);
+    rivets(&mut m, &base, 0.740);
     m
 }
 
@@ -494,6 +621,11 @@ pub fn tank(frame: u8) -> Mesh {
     m.add_box([0.70, -0.028, 0.37], [1.32, 0.028, 0.41], Mat::Bright);
     m.add_box([1.26, -0.05, 0.355], [1.34, 0.05, 0.425], Mat::Metal);
     m.add_box([0.33, 0.11, 0.47], [0.36, 0.14, 0.86], Mat::Dark);
+    // 车头灯（两只）+ 尾舱杂物箱 + 炮塔顶舱盖：小尺寸但把车从「盒子」读成载具。
+    m.add_box([0.865, -0.17, 0.17], [0.925, -0.07, 0.23], Mat::Bright);
+    m.add_box([0.865, 0.07, 0.17], [0.925, 0.17, 0.23], Mat::Bright);
+    m.add_box([0.04, -0.12, 0.30], [0.16, 0.12, 0.37], Mat::Metal);
+    m.add_box([0.37, -0.05, 0.47], [0.45, 0.05, 0.50], Mat::Metal);
     m
 }
 
@@ -513,6 +645,9 @@ pub fn harvester(frame: u8) -> Mesh {
     m.add_box([0.10, -0.16, 0.44], [0.28, 0.02, 0.50], Mat::Dark);
     m.add_prism(&rect(0.34, -0.26, 0.95, 0.26), 0.14, 0.46, Mat::Metal);
     m.add_prism(&rect(0.38, -0.22, 0.92, 0.22), 0.46, 0.64, Mat::Hazard);
+    // 驾驶室前窗（暖玻璃）+ 货斗上沿亮条
+    m.add_box([0.335, -0.17, 0.29], [0.35, 0.07, 0.40], Mat::Glass);
+    m.add_box([0.38, -0.225, 0.63], [0.92, 0.225, 0.66], Mat::Bright);
     m
 }
 
@@ -523,7 +658,9 @@ pub fn infantry(frame: u8) -> Mesh {
     m.add_prism(&ngon(0.5, 0.5, 0.11, 6), 0.0, 0.16, Mat::Dark);
     m.add_prism(&rect(0.42, 0.42, 0.58, 0.58), 0.14 + bob, 0.34 + bob, Mat::Faction);
     m.add_box([0.44, 0.44, 0.34 + bob], [0.56, 0.56, 0.42 + bob], Mat::Metal);
-    m.add_box([0.56, 0.48, 0.30 + bob], [0.78, 0.52, 0.34 + bob], Mat::Dark);
+    m.add_box([0.455, 0.455, 0.42 + bob], [0.545, 0.545, 0.445 + bob], Mat::Bright);
+    m.add_box([0.40, 0.46, 0.20 + bob], [0.42, 0.54, 0.34 + bob], Mat::Metal);
+    m.add_box([0.56, 0.48, 0.30 + bob], [0.80, 0.52, 0.335 + bob], Mat::Bright);
     m
 }
 
@@ -600,9 +737,9 @@ pub fn depth_key(gx: f32, gy: f32, fw: f32, fh: f32) -> f32 {
 
 fn level(normal: [f32; 3]) -> usize {
     let lam = normal[0] * LIGHT[0] + normal[1] * LIGHT[1] + normal[2] * LIGHT[2];
-    if lam > 0.42 {
+    if lam > 0.62 {
         2
-    } else if lam > 0.02 {
+    } else if lam > 0.34 {
         1
     } else {
         0

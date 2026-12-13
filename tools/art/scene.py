@@ -145,6 +145,25 @@ def window_row(m: Mesh, x0: float, x1: float, y: float, z: float, n: int = 4, w:
         m.add_box((wx + 0.018, y + 0.02, z - 0.055), (wx + w + 0.017, y + 0.035, z + 0.055), "bright")
 
 
+def window_row_x(m: Mesh, x: float, y0: float, y1: float, z: float, n: int = 3, w: float = 0.16) -> None:
+    gap = (y1 - y0) / n
+    for i in range(n):
+        wy = y0 + i * gap + gap * 0.20
+        m.add_box((x, wy, z - 0.075), (x + 0.02, wy + w + 0.035, z + 0.075), "dark")
+        m.add_box((x + 0.02, wy + 0.018, z - 0.055), (x + 0.035, wy + w + 0.017, z + 0.055), "glass")
+        m.add_box((x + 0.02, wy + 0.018, z + 0.030), (x + 0.035, wy + w + 0.017, z + 0.055), "bright")
+
+
+def corner_columns(m: Mesh, base, z0: float, z1: float) -> None:
+    cx = sum(x for x, _ in base) / len(base)
+    cy = sum(y for _, y in base) / len(base)
+    for x, y in base:
+        dx = 1 if x > cx else -1
+        dy = 1 if y > cy else -1
+        px, py = x + dx * 0.02, y + dy * 0.02
+        m.add_box((px - 0.055, py - 0.055, z0), (px + 0.055, py + 0.055, z1), "metal")
+
+
 def door_frame(m: Mesh, x0: float, x1: float, y: float, z0: float, z1: float) -> None:
     m.add_box((x0 - 0.04, y, z0), (x0, y + 0.04, z1 + 0.05), "metal")
     m.add_box((x1, y, z0), (x1 + 0.04, y + 0.04, z1 + 0.05), "metal")
@@ -210,6 +229,7 @@ def conyard() -> Mesh:
     plinth(m, base)
     beveled(m, base, 0.055, 0.60, "wall")
     trim_band(m, base, 0.555)
+    corner_columns(m, base, 0.06, 0.55)
     slab = roof_slab(m, base, 0.60, "roof", 0.05)
     railing(m, slab[3][0], slab[3][1], slab[2][0], slab[2][1], 0.65)
     # 二层
@@ -233,6 +253,7 @@ def conyard() -> Mesh:
     hazard(m, 0.95, 2.79, 1.75, 2.84, 0.42, 0.50, 8)
     window_row(m, 0.4, 0.9, 2.79, 0.34, 2, 0.14)
     window_row(m, 1.85, 2.5, 2.79, 0.34, 2, 0.16)
+    window_row_x(m, 2.79, 0.42, 2.28, 0.34, 3, 0.18)
     id_plate(m, 0.35, 2.79, 0.20)
     pipe(m, [(2.79, 0.55), (2.79, 1.35), (2.4, 1.75)], 0.5)
     ladder(m, 0.30, 1.85, 0.055, 0.60)
@@ -263,6 +284,7 @@ def power_plant() -> Mesh:
     for i in range(3):
         m.add_box((1.27 + i * 0.14, 1.22, 0.70), (1.31 + i * 0.14, 1.26, 0.85), "bright")
     window_row(m, 0.3, 1.0, 1.79, 0.28, 2, 0.20)
+    window_row_x(m, 1.84, 0.30, 0.95, 0.28, 2, 0.20)
     pipe(m, [(0.2, 1.72), (1.15, 1.72)], 0.30)
     hazard(m, 1.30, 1.79, 1.74, 1.84, 0.10, 0.18, 4)
     id_plate(m, 0.28, 1.79, 0.14)
@@ -276,6 +298,7 @@ def refinery() -> Mesh:
     plinth(m, base)
     beveled(m, base, 0.055, 0.48, "wall")
     trim_band(m, base, 0.435)
+    corner_columns(m, base, 0.06, 0.44)
     slab = roof_slab(m, base, 0.48, "roof", 0.05)
     railing(m, slab[3][0], slab[3][1], slab[2][0], slab[2][1], 0.525)
     for cx in (0.85, 1.72):
@@ -294,6 +317,7 @@ def refinery() -> Mesh:
     door_frame(m, 2.02, 2.62, 1.70, 0.055, 0.32)
     hazard(m, 2.02, 1.70, 2.62, 1.76, 0.32, 0.40, 6)
     window_row(m, 0.35, 1.5, 1.79, 0.26, 3, 0.20)
+    window_row_x(m, 2.84, 0.30, 1.22, 0.26, 2, 0.22)
     id_plate(m, 0.26, 1.79, 0.12)
     ladder(m, 0.26, 0.5, 0.055, 0.48)
     rivets(m, base, 0.465)
@@ -306,11 +330,13 @@ def barracks() -> Mesh:
     plinth(m, base)
     beveled(m, base, 0.055, 0.50, "wall")
     trim_band(m, base, 0.455)
+    corner_columns(m, base, 0.06, 0.46)
     slab = roof_slab(m, base, 0.50, "roof", 0.045)
     vent(m, 0.42, 0.85, 0.54, 0.20, 0.20)
     vent(m, 0.95, 0.85, 0.54, 0.20, 0.20)
     dish(m, 1.45, 0.75, 0.54)
     window_row(m, 0.42, 1.30, 1.74, 0.28, 3, 0.16)
+    window_row_x(m, 1.84, 0.35, 1.15, 0.28, 2, 0.18)
     m.add_box((0.70, 1.70, 0.055), (1.32, 1.75, 0.38), "metal")
     for i in range(5):
         m.add_box((0.72, 1.75, 0.07 + i * 0.058), (1.30, 1.78, 0.10 + i * 0.058), "dark")
@@ -331,6 +357,7 @@ def war_factory() -> Mesh:
     plinth(m, base)
     beveled(m, base, 0.055, 0.76, "wall", 0.08)
     trim_band(m, base, 0.715)
+    corner_columns(m, base, 0.06, 0.72)
     slab = roof_slab(m, base, 0.76, "roof", 0.09)
     # 屋顶：天窗 + 通风 + 吊车轨 + 围栏
     for i in range(3):
@@ -357,6 +384,8 @@ def war_factory() -> Mesh:
     m.add_prism(ngon(2.45, 2.45, 0.10, 8), 0.76, 1.02, "metal")
     m.add_prism(ngon(2.45, 2.45, 0.11, 8), 1.00, 1.04, "hazard")
     window_row(m, 0.45, 2.55, 2.71, 0.30, 5, 0.18)
+    window_row_x(m, 2.79, 0.40, 1.02, 0.30, 2, 0.20)
+    window_row_x(m, 2.79, 1.72, 2.48, 0.30, 2, 0.20)
     id_plate(m, 0.32, 2.71, 0.62)
     rivets(m, base, 0.74)
     return m

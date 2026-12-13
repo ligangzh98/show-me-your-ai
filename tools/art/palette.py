@@ -31,13 +31,18 @@ ORE: list[RGB] = [hexc(c) for c in ("#8a6a1e", "#b08a25", "#d4ae3a")]
 WATER: list[RGB] = [hexc(c) for c in ("#1d3a4a", "#2a5a70", "#3d7d96")]
 
 # --- 建筑/单位中性涂装（运行时被阵营 ramp 替换）---------------------------------
-METAL: list[RGB] = [hexc(c) for c in ("#2a2e33", "#414751", "#5b6470", "#78838f")]
-CONCRETE: list[RGB] = [hexc(c) for c in ("#3a3a36", "#52524c", "#6b6b63", "#87877d")]
+METAL: list[RGB] = [hexc(c) for c in ("#4b5561", "#66727f", "#8493a2", "#a6b4c2")]
+CONCRETE: list[RGB] = [hexc(c) for c in ("#5d5c53", "#78776c", "#929183", "#adab9c")]
 
 # --- 建筑墙体 / 屋顶（橄榄暖色；RA1 的建筑偏土黄，不是冷灰）----------------------
-WALL: list[RGB] = [hexc(c) for c in ("#3b3a2e", "#51503f", "#686752", "#82816a")]
-ROOF: list[RGB] = [hexc(c) for c in ("#2c2d26", "#40412f", "#565742", "#6d6e56")]
+WALL: list[RGB] = [hexc(c) for c in ("#6a6350", "#877e66", "#a49a7d", "#c1b596")]
+ROOF: list[RGB] = [hexc(c) for c in ("#474a3e", "#5f6353", "#787d68", "#939880")]
 RUST: list[RGB] = [hexc(c) for c in ("#5a3f2a", "#7a5636", "#9a6d42")]
+# --- 细节（凹陷 / 高光 / 亮窗）-------------------------------------------------
+DARK: list[RGB] = [hexc(c) for c in ("#333a42", "#47505a")]
+BRIGHT: list[RGB] = [hexc(c) for c in ("#9fabb8", "#c8d2dc", "#e6edf3")]
+BLACK: list[RGB] = [hexc(c) for c in ("#23282d", "#333a40")]
+GLASS: list[RGB] = [hexc(c) for c in ("#d8a24e", "#f0c06a", "#ffe0a0")]
 
 # --- UI ------------------------------------------------------------------------
 UI: dict[str, RGB] = {
@@ -47,24 +52,25 @@ UI: dict[str, RGB] = {
     "edge_light": hexc("#3d4a58"),
     "text": hexc("#c8d2dc"),
     "text_dim": hexc("#8a97a6"),
-    "accent": hexc("#d8b23a"),
+    "accent": hexc("#e0bb46"),
     "ok": hexc("#7ad07a"),
     "bad": hexc("#d86a6a"),
 }
 
 # --- 阵营 ramp（暗/中/亮）------------------------------------------------------
 FACTION_RAMPS: dict[int, list[RGB]] = {
-    0: [hexc(c) for c in ("#1b3f6b", "#2f6fae", "#5aa0d8")],  # 蓝
-    1: [hexc(c) for c in ("#6b1b1b", "#ae2f2f", "#d85a5a")],  # 红
-    2: [hexc(c) for c in ("#1b5a2a", "#2f9a45", "#5ad86a")],  # 绿
-    3: [hexc(c) for c in ("#6b5a1b", "#ae9a2f", "#d8c85a")],  # 黄
+    0: [hexc(c) for c in ("#1f4d7a", "#3d82c4", "#7db9ec")],  # 蓝
+    1: [hexc(c) for c in ("#7a2620", "#c14b3c", "#ef8e78")],  # 红
+    2: [hexc(c) for c in ("#25603a", "#4ea463", "#94d09a")],  # 绿
+    3: [hexc(c) for c in ("#77621f", "#c0a63e", "#ecd679")],  # 黄
 }
 
 
 def master_palette() -> list[RGB]:
     """主盘（量化目标）。顺序稳定 = 量化结果可复现。"""
     out: list[RGB] = []
-    for group in (GRASS, DIRT, ROCK, ORE, WATER, METAL, CONCRETE, WALL, ROOF, RUST):
+    for group in (GRASS, DIRT, ROCK, ORE, WATER, METAL, CONCRETE, WALL, ROOF, RUST,
+                  DARK, BRIGHT, BLACK, GLASS):
         out.extend(group)
     out.extend(UI.values())
     for ramp in FACTION_RAMPS.values():
