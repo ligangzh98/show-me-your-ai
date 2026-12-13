@@ -88,6 +88,30 @@ fn category_of(def: &engine::ruleset::ItemDef) -> usize {
     }
 }
 
+/// 电力状态（供/需 → 条形比例、颜色、状态文案）：RA2 的**绿/黄/红**三档。
+///
+/// - `demand == 0`：无负载（灰，条形满）
+/// - `supply < demand`：**缺电**（红，条形 = 供需比，会闪框）
+/// - `supply < 1.25 × demand`：**电力紧张**（黄，条形满）
+/// - 其余：**电力充足**（绿，条形满 + 需求刻度）
+pub fn power_status(supply: i64, demand: i64, zh: bool) -> (f32, u32, &'static str) {
+    let (frac, col, zh_txt, en_txt) = if demand <= 0 {
+        (1.0, 0x5a6470, "无负载", "IDLE")
+    } else if supply < demand {
+        (
+            (supply.max(0) as f32 / demand as f32).clamp(0.0, 1.0),
+            0xd84a4a,
+            "缺电",
+            "LOW POWER",
+        )
+    } else if i128::from(supply) * 4 < i128::from(demand) * 5 {
+        (1.0, 0xd8b23a, "电力紧张", "TIGHT")
+    } else {
+        (1.0, 0x78c878, "电力充足", "OK")
+    };
+    (frac, col, if zh { zh_txt } else { en_txt })
+}
+
 /// 该条目现在能不能下单（渲染层预判；引擎仍权威）。
 /// 返回 `(可下单, 不可下单原因)`。
 pub fn can_enqueue(
@@ -350,10 +374,28 @@ pub fn draw_sidebar(
     });
     let (funds, supply, demand) = eco.unwrap_or((0, 0, 0));
     l10n::text(font, l10n::ui(lang, "power"), x + 12.0, py + 12.0, 13.0, c(TEXT_DIM));
-    let frac = if demand <= 0 { 1.0 } else { (supply as f32 / demand as f32).clamp(0.0, 1.0) };
-    let pcol = if supply >= demand { c(0x78c878) } else { c(0xd86a6a) };
-    bar(x + 12.0, py + 18.0, SIDEBAR_W - 24.0, 10.0, frac, pcol);
+    let (frac, pcol_hex, status) = power_status(supply, demand, lang.zh());
+    let (bw, by) = (SIDEBAR_W - 24.0, py + 18.0);
+    bar(x + 12.0, by, bw, 10.0, frac, c(pcol_hex));
+    // 供给有余量时画一条「需求刻度」：条形 = 满供给，刻度左侧 = 已用负载。
+    if supply > 0 && demand > 0 && supply > demand {
+        let nx = x + 12.0 + bw * (demand as f32 / supply as f32);
+        draw_line(nx, by, nx, by + 10.0, 2.0, c(0x0c0e10));
+    }
+    // 缺电：条形闪红框（RA2 的「power low」手感）。
+    if demand > 0 && supply < demand && ((get_time() * 2.0) as i64) % 2 == 0 {
+        draw_rectangle_lines(x + 11.0, by - 1.0, bw + 2.0, 12.0, 2.0, c(0xe06a6a));
+    }
     l10n::text(font, &format!("{supply} / {demand}"), x + 12.0, py + 42.0, 12.0, c(TEXT_DIM));
+    let dim = l10n::measure(font, status, 12.0);
+    l10n::text(
+        font,
+        status,
+        x + SIDEBAR_W - 12.0 - dim.width,
+        py + 42.0,
+        12.0,
+        c(pcol_hex),
+    );
     l10n::text(font, l10n::ui(lang, "credits"), x + 12.0, py + 62.0, 13.0, c(TEXT_DIM));
     l10n::text(font, &format!("{funds}"), x + 12.0, py + 84.0, 22.0, c(ACCENT));
 }
@@ -1014,6 +1056,26 @@ mod tests {
             end_state: None,
             delta: None,
         }
+    }
+
+    /// 电力三档（绿/黄/红）：缺电红 + 比例、紧张黄、充足绿；无负载灰。
+    #[test]
+    fn test_power_status_thresholds() {
+        // 无负载：灰、满条。
+        assert_eq!(power_status(100, 0, true), (1.0, 0x5a6470, "无负载"));
+        // 缺电：红、条形 = 供需比（60/120 = 0.5）。
+        let (frac, col, label) = power_status(60, 120, true);
+        assert_eq!(col, 0xd84a4a);
+        assert_eq!(label, "缺电");
+        assert!((frac - 0.5).abs() < 1e-6, "缺电条形 = supply/demand");
+        // 够用但 < 125%：黄（100/100、100/90）。
+        assert_eq!(power_status(100, 100, true), (1.0, 0xd8b23a, "电力紧张"));
+        assert_eq!(power_status(100, 90, true), (1.0, 0xd8b23a, "电力紧张"));
+        // ≥ 125%：绿（100/80 恰好 125% 算充足；200/100 富余）。
+        assert_eq!(power_status(100, 80, true), (1.0, 0x78c878, "电力充足"));
+        assert_eq!(power_status(200, 100, true), (1.0, 0x78c878, "电力充足"));
+        // 英文文案。
+        assert_eq!(power_status(60, 120, false), (0.5, 0xd84a4a, "LOW POWER"));
     }
 
     /// 回归：MCV 刚部署（建造厂**在建** 100 tick ≈ 5s）时，建造图标必须置灰并
