@@ -196,6 +196,9 @@ fn draw_ground(scene: &Scene) {
     let cy1 = (vy1.ceil() as i32 + 2).min(map.h as i32);
     let (mw, mh) = (map.w as i32, map.h as i32);
 
+    // 地图外 = 深色海洋：避免视口贴边时大片纯黑，看起来像「地形没补全」。
+    draw_rectangle(0.0, 0.0, sw, sh, art::c(0x0e1a20));
+
     // ---- 连续地形网格（半格步长；顶点共享 → 无接缝） ----
     {
         let step = 0.5f32;
