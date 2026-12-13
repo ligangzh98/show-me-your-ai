@@ -108,6 +108,7 @@ dependencies = [
  "bot_sdk",
  "engine",
  "macroquad",
+ "objc-rs",
  "protocol",
 ]
 

@@ -11,3 +11,9 @@ bot_sdk = { path = "../bot_sdk" }
 engine = { path = "../engine" }
 protocol = { path = "../protocol" }
 macroquad = { version = "0.4", features = ["audio"] }
+
+# macOS：查询本窗口是否在前台、指针是否还在窗口内。
+# （miniquad 的 show_mouse(false) 是 **全局** 隐藏系统光标，
+#  不知道指针有没有离开窗口，需要这层兜底。）
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = { version = "0.2", package = "objc-rs" }

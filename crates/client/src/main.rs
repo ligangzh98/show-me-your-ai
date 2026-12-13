@@ -199,6 +199,60 @@ fn trace(msg: &str) {
     println!("[client] {msg}");
 }
 
+/// 自绘光标的前提：**窗口是前台 app 且指针在窗口内容区内**。
+/// 否则必须把系统光标还回去——miniquad 的 `show_mouse(false)` 是全局
+/// `NSCursor hide`，不管指针在哪都会把系统光标藏掉（连别的 app 都看不见）。
+#[cfg(target_os = "macos")]
+fn pointer_in_window() -> bool {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    #[repr(C)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    unsafe {
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return true;
+        }
+        let active: bool = msg_send![app, isActive];
+        if !active {
+            return false; // 用户在别的 app（或尚未点回本窗口）
+        }
+        let win: *mut Object = msg_send![app, keyWindow];
+        if win.is_null() {
+            return false;
+        }
+        let frame: CGRect = msg_send![win, frame];
+        let loc: CGPoint = msg_send![class!(NSEvent), mouseLocation]; // 屏幕坐标（原点左下）
+        loc.x >= frame.origin.x
+            && loc.x < frame.origin.x + frame.size.width
+            && loc.y >= frame.origin.y
+            && loc.y < frame.origin.y + frame.size.height
+    }
+}
+
+/// 非 macOS：没有全局隐藏系统光标的问题，按指针是否在窗口内判断即可。
+#[cfg(not(target_os = "macos"))]
+fn pointer_in_window() -> bool {
+    let (x, y) = mouse_position();
+    let (w, h) = (screen_width(), screen_height());
+    x >= 0.0 && y >= 0.0 && x < w && y < h
+}
+
 /// 工作目录兜底：双击/从别处启动时也能找到 `data/` 与同目录二进制
 /// （从可执行文件路径向上找 `data/maps`）。
 fn ensure_project_root() {
@@ -675,8 +729,11 @@ async fn run(
     let mut demo_next: usize = 0;
 
     loop {
-        // 系统光标隐藏：所有光标都是自绘的（RA 风格指针/靶心，见 ui::draw_custom_cursor）
-        show_mouse(false);
+        // 光标：只在「窗口前台 + 指针在窗内 + 没有模态面板」时隐藏系统光标并自绘；
+        // 其余情况（设置面板 / 指针移出窗口 / 切去别的 app）**还回系统光标**，
+        // 否则全局隐藏会让别的软件都没有鼠标指针。
+        let custom_cursor = !ui.settings_open && pointer_in_window();
+        show_mouse(!custom_cursor);
         // F2 = 设置面板开关（游戏速度）。
         if is_key_pressed(KeyCode::F2) {
             ui.settings_open = !ui.settings_open;
@@ -1047,7 +1104,7 @@ async fn run(
         let key_dy =
             (is_key_down(KeyCode::Down) as i32 - is_key_down(KeyCode::Up) as i32) as f32;
         // 设置面板打开时不滚屏（避免在弹窗上误触）；侧栏右缘那条窄边仍可滚。
-        let (edge_dx, edge_dy) = if ui.settings_open {
+        let (edge_dx, edge_dy) = if ui.settings_open || !pointer_in_window() {
             (0.0, 0.0)
         } else {
             let (mx, my) = mouse_position();
@@ -1111,7 +1168,10 @@ async fn run(
             lang,
             cjk_font.as_ref(),
         );
-        ui::draw_custom_cursor(scene.obs, scene.rules, scene.ui);
+        // 用「画这一帧时」的状态再判一次：本帧刚按 Esc 开面板也能立刻还回系统光标
+        if !ui.settings_open && pointer_in_window() {
+            ui::draw_custom_cursor(scene.obs, scene.rules, scene.ui);
+        }
 
         if cfg.demo && demo_next >= DEMO_TIMELINE.len() {
             let (last_at, _) = DEMO_TIMELINE[DEMO_TIMELINE.len() - 1];
