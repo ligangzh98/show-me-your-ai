@@ -34,6 +34,11 @@ WATER: list[RGB] = [hexc(c) for c in ("#1d3a4a", "#2a5a70", "#3d7d96")]
 METAL: list[RGB] = [hexc(c) for c in ("#2a2e33", "#414751", "#5b6470", "#78838f")]
 CONCRETE: list[RGB] = [hexc(c) for c in ("#3a3a36", "#52524c", "#6b6b63", "#87877d")]
 
+# --- 建筑墙体 / 屋顶（橄榄暖色；RA1 的建筑偏土黄，不是冷灰）----------------------
+WALL: list[RGB] = [hexc(c) for c in ("#3b3a2e", "#51503f", "#686752", "#82816a")]
+ROOF: list[RGB] = [hexc(c) for c in ("#2c2d26", "#40412f", "#565742", "#6d6e56")]
+RUST: list[RGB] = [hexc(c) for c in ("#5a3f2a", "#7a5636", "#9a6d42")]
+
 # --- UI ------------------------------------------------------------------------
 UI: dict[str, RGB] = {
     "panel_bg": hexc("#0d0f12"),
@@ -59,7 +64,7 @@ FACTION_RAMPS: dict[int, list[RGB]] = {
 def master_palette() -> list[RGB]:
     """主盘（量化目标）。顺序稳定 = 量化结果可复现。"""
     out: list[RGB] = []
-    for group in (GRASS, DIRT, ROCK, ORE, WATER, METAL, CONCRETE):
+    for group in (GRASS, DIRT, ROCK, ORE, WATER, METAL, CONCRETE, WALL, ROOF, RUST):
         out.extend(group)
     out.extend(UI.values())
     for ramp in FACTION_RAMPS.values():
@@ -114,7 +119,8 @@ def info() -> PaletteInfo:
         groups={
             "grass": len(GRASS), "dirt": len(DIRT), "rock": len(ROCK),
             "ore": len(ORE), "water": len(WATER), "metal": len(METAL),
-            "concrete": len(CONCRETE), "ui": len(UI),
+            "concrete": len(CONCRETE), "wall": len(WALL), "roof": len(ROOF),
+            "rust": len(RUST), "ui": len(UI),
             "factions": sum(len(r) for r in FACTION_RAMPS.values()),
         },
     )
