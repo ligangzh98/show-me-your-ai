@@ -931,8 +931,13 @@ async fn run(
                     .collect();
                 if let Some((item, _)) = hits.first().copied() {
                     let (ok, why) = ui::can_enqueue(last_obs.as_ref(), &rules, ui.slot, item);
-                    if ok || ui::icon_rects(&rules, ui.active_tab).is_empty() {
-                        let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, ore: &ore_now, rules: &rules, screen };
+                    let ready = last_obs
+                        .as_ref()
+                        .map(|o| o.pending_placement.contains(&item))
+                        .unwrap_or(false);
+                    if ok || ready || ui::icon_rects(&rules, ui.active_tab).is_empty() {
+                        let pend: Vec<u32> = last_obs.as_ref().map(|o| o.pending_placement.clone()).unwrap_or_default();
+            let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, ore: &ore_now, pending: &pend, rules: &rules, screen };
                         for cmd in ui.pick_item(&view, item) {
                             if let Some(a) = sfx.as_ref() {
                                 a.sfx(&a.click);
@@ -956,7 +961,8 @@ async fn run(
                 .into_iter()
                 .find(|(_, r)| inside(*r));
             if let Some((item, _)) = hit {
-                let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, ore: &ore_now, rules: &rules, screen };
+                let pend: Vec<u32> = last_obs.as_ref().map(|o| o.pending_placement.clone()).unwrap_or_default();
+            let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, ore: &ore_now, pending: &pend, rules: &rules, screen };
                 for cmd in ui.cancel_item(&view, item) {
                     if let Some(a) = sfx.as_ref() {
                         a.sfx(&a.click);
@@ -981,10 +987,12 @@ async fn run(
             fired.push(demo_next);
             demo_next += 1;
         }
+        let pend: Vec<u32> = last_obs.as_ref().map(|o| o.pending_placement.clone()).unwrap_or_default();
         let view = View {
             entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]),
             map: &map,
             ore: &ore_now,
+            pending: &pend,
             rules: &rules,
             screen,
         };

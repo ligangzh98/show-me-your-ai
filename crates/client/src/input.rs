@@ -351,6 +351,8 @@ pub struct View<'a> {
     /// **当前矿脉剩余储量**（行主序，来自观察面；采过的矿格会变 0）。
     /// 用于「点矿 → 派矿车去采」的判定（不能把矿车派去已采空的格）。
     pub ore: &'a [u32],
+    /// 已完工待放置的建筑（权威 `Observation::pending_placement`）。
+    pub pending: &'a [ItemId],
     /// 本地装载的规则表（占地/部署能力等显示口径）。
     pub rules: &'a Ruleset,
     /// 屏幕尺寸（宽, 高）。
@@ -437,6 +439,8 @@ pub struct UiState {
     pub speed_permille: u64,
     /// 设置面板里「退出游戏」是否已进入二次确认（防误触）。
     pub quit_armed: bool,
+    /// 玩家主动取消的待放置条目：`sync` 不再自动重开预览（否则取消立刻被撤销）。
+    pub place_dismissed: Option<ItemId>,
     /// 设置面板页签（0 = 游戏 / 1 = 音频）。
     pub settings_page: usize,
     /// 音频通道开关（设置 → 音频；默认开总音效与 EVA，**建造音默认关**）。
@@ -468,6 +472,7 @@ impl UiState {
             settings_open: false,
             speed_permille: 1000,
             quit_armed: false,
+            place_dismissed: None,
             settings_page: 0,
             audio_master: true,
             audio_eva: true,
@@ -524,12 +529,21 @@ impl UiState {
         // - 正在放置的条目已不在 pending（放置成功/被取消）→ 退出预览
         if self.placing.is_none() {
             if let Some(&item) = pending.first() {
-                self.placing = Some(item);
-                self.status = "建筑完工：左键选择位置放置（Esc 取消）".into();
+                // 玩家取消过（右键/Esc）→ 不再自动重开预览；点图标可重新进入。
+                if self.place_dismissed != Some(item) {
+                    self.placing = Some(item);
+                    self.status = "建筑完工：左键选择位置放置（右键/Esc 取消）".into();
+                }
             }
         } else if let Some(cur) = self.placing {
             if !pending.contains(&cur) {
                 self.placing = None;
+            }
+        }
+        // 待放置条目消失（已放置/不存在）→ 解除取消记账。
+        if let Some(d) = self.place_dismissed {
+            if !pending.contains(&d) {
+                self.place_dismissed = None;
             }
         }
     }
@@ -587,7 +601,8 @@ impl UiState {
             }
             Ev::Key(_) => Vec::new(),
             Ev::Esc => {
-                if self.placing.take().is_some() {
+                if let Some(item) = self.placing.take() {
+                    self.place_dismissed = Some(item);
                     self.status = "placement cancelled".into();
                 } else if self.menu_open {
                     self.menu_open = false;
@@ -834,8 +849,9 @@ impl UiState {
     }
 
     fn on_right(&mut self, _view: &View) -> Vec<PlayerCommand> {
-        if self.placing.take().is_some() {
-            self.status = "已取消放置".into();
+        if let Some(item) = self.placing.take() {
+            self.place_dismissed = Some(item);
+            self.status = "已取消放置（点建造栏图标可重新进入）".into();
             return Vec::new();
         }
         if self.menu_open {
@@ -871,11 +887,19 @@ impl UiState {
         let Some(def) = view.rules.items.get(&item) else { return Vec::new() };
         match def.category {
             ItemCategory::Building => {
+                // 已完工待放置 → 点图标 = **重新进入放置预览**（绿色方格）。
+                if view.pending.contains(&item) {
+                    self.menu_open = false;
+                    self.placing = Some(item);
+                    self.place_dismissed = None;
+                    self.status = "左键选择位置放置（右键/Esc 取消）".into();
+                    return Vec::new();
+                }
                 // Build → 只入生产队列。**放置模式由权威 `pending_placement` 驱动**：
                 // 完工后 `sync` 自动进入预览，再点地图才发 `Place`（RA 的流程）。
                 self.menu_open = false;
                 if self.placing.is_some() {
-                    self.status = "先放置已完工建筑（Esc 取消）".into();
+                    self.status = "先放置已完工建筑（右键/Esc 取消）".into();
                     return Vec::new();
                 }
                 self.status = format!("建造 {item}（${}）：完工后选择位置", def.cost);
@@ -1012,8 +1036,17 @@ mod tests {
         UiState::new(0, spectator, Camera { x: 2.0, y: 2.0, zoom: 16.0 })
     }
 
+    fn view_p<'a>(
+        map: &'a MapData,
+        rules: &'a Ruleset,
+        ents: &'a [EntityView],
+        pending: &'a [ItemId],
+    ) -> View<'a> {
+        View { entities: ents, map, ore: &map.ore, pending, rules, screen: (1280.0, 720.0) }
+    }
+
     fn view<'a>(map: &'a MapData, rules: &'a Ruleset, ents: &'a [EntityView]) -> View<'a> {
-        View { entities: ents, map, ore: &map.ore, rules, screen: (1280.0, 720.0) }
+        View { entities: ents, map, ore: &map.ore, pending: &[], rules, screen: (1280.0, 720.0) }
     }
 
     /// 设置游戏速度：玩家发一条 `SetSpeed`（seq 递增）；旁观只读不发。
@@ -1237,6 +1270,38 @@ mod tests {
             "第二条 = 坦克 Move：{:?}",
             out[1].kind
         );
+    }
+
+    /// 放置预览：右键/Esc 取消后不再被 `sync` 自动重开；点「可放置」图标可重新进入。
+    #[test]
+    fn test_place_cancel_and_reenter_from_icon() {
+        let (m, r) = (map(), rules());
+        let ents = vec![ent(1, 0, 3, 0, 0)];
+        let pending = [2u32]; // item 2 = 建筑（fixtures）
+        let v = view_p(&m, &r, &ents, &pending);
+        let mut u = ui(false);
+
+        u.sync(1, &ents, &pending, &r);
+        assert_eq!(u.placing, Some(2), "完工自动进入预览");
+
+        // 右键点一下（不拖动）→ 取消放置
+        let _ = u.on_event(Ev::Down { x: 600.0, y: 300.0, right: true }, &v);
+        let _ = u.on_event(Ev::Up { x: 601.0, y: 301.0, right: true }, &v);
+        assert_eq!(u.placing, None, "右键取消放置");
+
+        u.sync(2, &ents, &pending, &r);
+        assert_eq!(u.placing, None, "取消后 sync 不得自动重开（否则取消立刻被撤销）");
+
+        // 点「可放置」图标 → 重新进入预览（绿色方格）
+        let out = u.pick_item(&v, 2);
+        assert!(out.is_empty(), "重新进入预览不发指令");
+        assert_eq!(u.placing, Some(2), "点图标恢复放置模式");
+
+        // Esc 取消同理，并且记账后 sync 仍不重开。
+        let _ = u.on_event(Ev::Esc, &v);
+        assert_eq!(u.placing, None, "Esc 取消放置");
+        u.sync(3, &ents, &pending, &r);
+        assert_eq!(u.placing, None, "Esc 取消后也不自动重开");
     }
 
     /// Esc 语义：先取消（放置 → 菜单 → 选中），**没东西可取消时打开设置面板**
