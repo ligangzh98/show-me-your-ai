@@ -183,6 +183,28 @@ pub fn pick_at<'a>(
     })
 }
 
+/// 边缘滚屏方向：指针贴边（`EDGE_BAND` 像素内）返回 `(-1|0|1, -1|0|1)`。
+/// `+x` = 相机向右（露出右侧地图），`+y` = 相机向下。
+pub fn edge_scroll(mx: f32, my: f32, screen: (f32, f32)) -> (f32, f32) {
+    let (w, h) = screen;
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    if mx <= EDGE_BAND {
+        dx = -1.0;
+    } else if mx >= w - EDGE_BAND {
+        dx = 1.0;
+    }
+    if my <= EDGE_BAND {
+        dy = -1.0;
+    } else if my >= h - EDGE_BAND {
+        dy = 1.0;
+    }
+    (dx, dy)
+}
+
+/// 边缘滚屏触发带宽（像素）。
+pub const EDGE_BAND: f32 = 8.0;
+
 /// 等轴下的**屏幕空间**框选：实体在屏幕上的包围盒与拖拽矩形相交 → 选中。
 ///
 /// 为什么不用「四角反投影取世界包围盒」：等轴 2:1 投影把屏幕矩形映射成世界里的
@@ -297,6 +319,9 @@ pub fn menu_rows(rules: &Ruleset) -> Vec<(ItemId, (f32, f32, f32, f32))> {
         .collect()
 }
 
+/// 右键拖动判定阈值（像素）：超过即视为「拖地图」，抬起不触发取消。
+const RIGHT_DRAG_THRESHOLD: f32 = 5.0;
+
 fn hit(rect: (f32, f32, f32, f32), px: f32, py: f32) -> bool {
     px >= rect.0 && px < rect.0 + rect.2 && py >= rect.1 && py < rect.1 + rect.3
 }
@@ -363,6 +388,10 @@ pub struct UiState {
     pub cursor: (f32, f32),
     /// 框选拖拽锚点。
     pub drag_from: Option<(f32, f32)>,
+    /// 右键拖拽锚点（RA2 右键拖动 = 平移地图；按下即记，抬起判定点/拖）。
+    pub right_drag_from: Option<(f32, f32)>,
+    /// 右键是否已越过阈值（= 拖拽，抬起时不当作「取消选中」）。
+    pub right_dragging: bool,
     /// 当前选择集（EntityId 升序）。
     pub selection: Vec<EntityId>,
     /// 编队（0 未用，1..9）。
@@ -395,6 +424,8 @@ impl UiState {
             camera,
             cursor: (0.0, 0.0),
             drag_from: None,
+            right_drag_from: None,
+            right_dragging: false,
             selection: Vec::new(),
             groups: Default::default(),
             menu_open: false,
@@ -479,7 +510,21 @@ impl UiState {
     pub fn on_event(&mut self, ev: Ev, view: &View) -> Vec<PlayerCommand> {
         match ev {
             Ev::Move(x, y) => {
+                let (px, py) = self.cursor;
                 self.cursor = (x, y);
+                if let Some((sx, sy)) = self.right_drag_from {
+                    if !self.right_dragging
+                        && ((x - sx).abs() > RIGHT_DRAG_THRESHOLD
+                            || (y - sy).abs() > RIGHT_DRAG_THRESHOLD)
+                    {
+                        self.right_dragging = true;
+                    }
+                    if self.right_dragging {
+                        // 地图跟手：向右拖 → 视图左移（像抓住地面拖动）
+                        self.camera.pan_screen(-(x - px), -(y - py));
+                        self.camera.clamp_to_map(view.map.w, view.map.h, view.screen);
+                    }
+                }
                 Vec::new()
             }
             Ev::Wheel(d) => {
@@ -489,7 +534,7 @@ impl UiState {
             }
             Ev::Down { x, y, right } => self.on_down(view, x, y, right),
             Ev::Up { x, y, right: false } => self.on_up(view, x, y),
-            Ev::Up { .. } => Vec::new(),
+            Ev::Up { x, y, right: true } => self.on_right_up(view, x, y),
             Ev::Key('b') => {
                 if self.spectator {
                     self.status = "SPECTATOR (read-only): command input disabled".into();
@@ -559,12 +604,16 @@ impl UiState {
             self.camera.clamp_to_map(view.map.w, view.map.h, view.screen);
             return Vec::new();
         }
+        // 右键先记锚点：抬起时若没拖动才当作「取消选中/退出放置」。
+        // （旁观只读，但**平移地图**仍允许——相机不是指令。）
+        if right {
+            self.right_drag_from = Some((x, y));
+            self.right_dragging = false;
+            return Vec::new();
+        }
         if self.spectator {
             self.status = "SPECTATOR (read-only): command input disabled".into();
             return Vec::new();
-        }
-        if right {
-            return self.on_right(view);
         }
         // 建造菜单点条目。
         if self.menu_open {
@@ -693,6 +742,22 @@ impl UiState {
             i64::from(c.x) >= ex && i64::from(c.x) < ex + ew
                 && i64::from(c.y) >= ey && i64::from(c.y) < ey + eh
         })
+    }
+
+    /// 右键抬起：拖动过 = 只是平移地图；没拖动 = 原有的「取消」语义。
+    fn on_right_up(&mut self, view: &View, x: f32, y: f32) -> Vec<PlayerCommand> {
+        let Some((sx, sy)) = self.right_drag_from.take() else {
+            return Vec::new();
+        };
+        let dragged = self.right_dragging
+            || (x - sx).abs() > RIGHT_DRAG_THRESHOLD
+            || (y - sy).abs() > RIGHT_DRAG_THRESHOLD;
+        self.right_dragging = false;
+        self.cursor = (x, y);
+        if dragged {
+            return Vec::new();
+        }
+        self.on_right(view)
     }
 
     fn on_right(&mut self, _view: &View) -> Vec<PlayerCommand> {
@@ -1000,10 +1065,68 @@ mod tests {
         }
         assert_ne!(targets[0], targets[1], "两个目标格必须不同（不叠在一起）");
 
-        // 右键 = 取消选中（不再下移动令）。
+        // 右键「点一下」（按下即抬起、无拖动）= 取消选中（不再下移动令）。
         let out = u.on_event(Ev::Down { x: 640.0, y: 360.0, right: true }, &v);
-        assert!(out.is_empty(), "右键不下令");
-        assert!(u.selection.is_empty(), "右键清除选中");
+        assert!(out.is_empty(), "右键按下不下令");
+        assert_eq!(u.selection, vec![1, 2], "按下右键**不**立即取消（要等抬起判定）");
+        let out = u.on_event(Ev::Up { x: 641.0, y: 361.0, right: true }, &v);
+        assert!(out.is_empty(), "右键抬起不下令");
+        assert!(u.selection.is_empty(), "未拖动 = 点一下 → 清除选中");
+    }
+
+    /// 右键拖动 = 平移地图（RA2 手感）：拖动过程中相机移动、抬起**不**取消选中。
+    #[test]
+    fn test_right_drag_pans_camera_without_clearing_selection() {
+        let (m, r) = (map(), rules());
+        let ents = vec![ent(1, 0, 1, 1, 1)];
+        let mut u = ui(false);
+        let v = view(&m, &r, &ents);
+        u.selection = vec![1];
+        let (cx0, cy0) = (u.camera.x, u.camera.y);
+
+        let _ = u.on_event(Ev::Down { x: 600.0, y: 300.0, right: true }, &v);
+        assert_eq!(u.selection, vec![1], "按下右键不清选中");
+        // 第一次移动（还没过阈值）→ 不过早判定为拖动。
+        let _ = u.on_event(Ev::Move(602.0, 301.0), &v);
+        assert!(!u.right_dragging, "2px 移动仍在点击容差内");
+        // 越过阈值 → 拖动生效，相机随鼠标反向平移（地图跟手）。
+        let _ = u.on_event(Ev::Move(700.0, 320.0), &v);
+        assert!(u.right_dragging, "越过阈值 = 拖动");
+        assert!(
+            (u.camera.x - cx0).abs() + (u.camera.y - cy0).abs() > 0.5,
+            "拖动必须移动相机"
+        );
+        let out = u.on_event(Ev::Up { x: 700.0, y: 320.0, right: true }, &v);
+        assert!(out.is_empty(), "拖动抬起不下令");
+        assert_eq!(u.selection, vec![1], "拖动抬起不取消选中");
+    }
+
+    /// 相机平移符号约定：`pan_screen(+dx)` = 相机向右 → 画面内容左移。
+    /// （方向键/边缘滚屏都靠这条约定，写死防回退。）
+    #[test]
+    fn test_pan_screen_sign_convention() {
+        let mut c = Camera { x: 5.0, y: 5.0, zoom: 64.0 };
+        let before = c.world_to_screen((1280.0, 720.0), 5.0, 5.0);
+        c.pan_screen(100.0, 0.0);
+        let after = c.world_to_screen((1280.0, 720.0), 5.0, 5.0);
+        assert!(after.0 < before.0, "相机右移 → 屏幕内容左移");
+        let mut d = Camera { x: 5.0, y: 5.0, zoom: 64.0 };
+        let b2 = d.world_to_screen((1280.0, 720.0), 5.0, 5.0);
+        d.pan_screen(0.0, 100.0);
+        let a2 = d.world_to_screen((1280.0, 720.0), 5.0, 5.0);
+        assert!(a2.1 < b2.1, "相机下移 → 屏幕内容上移");
+    }
+
+    /// 屏幕边缘滚屏方向：四边 + 中心（纯函数，渲染层据此平移相机）。
+    #[test]
+    fn test_edge_scroll_directions() {
+        let screen = (1280.0, 720.0);
+        assert_eq!(edge_scroll(2.0, 360.0, screen), (-1.0, 0.0), "左缘 → 相机向左");
+        assert_eq!(edge_scroll(1279.0, 360.0, screen), (1.0, 0.0), "右缘 → 相机向右");
+        assert_eq!(edge_scroll(640.0, 1.0, screen), (0.0, -1.0), "上缘 → 相机向上");
+        assert_eq!(edge_scroll(640.0, 719.0, screen), (0.0, 1.0), "下缘 → 相机向下");
+        assert_eq!(edge_scroll(640.0, 360.0, screen), (0.0, 0.0), "中心不滚");
+        assert_eq!(edge_scroll(8.0, 8.0, screen), (-1.0, -1.0), "左上角 = 双轴");
     }
 
     /// D = 部署选中 MCV（单实体 Deploy）；B 菜单点条目 = Build/Train；F10 = Resign；

@@ -992,14 +992,26 @@ async fn run(
             }
         }
 
-        // 3. 方向键平移（相机；旁观也允许）。
-        let speed = 0.45 * 24.0 / ui.camera.zoom.max(1.0);
-        let (dx, dy) = (
-            (is_key_down(KeyCode::Right) as i32 - is_key_down(KeyCode::Left) as i32) as f32,
-            (is_key_down(KeyCode::Down) as i32 - is_key_down(KeyCode::Up) as i32) as f32,
-        );
-        if dx != 0.0 || dy != 0.0 {
-            ui.camera.pan_screen(-dx * speed * 24.0, -dy * speed * 24.0);
+        // 3. 相机平移：方向键 + **屏幕边缘滚屏**（RA2 手感；旁观也允许）。
+        //    帧率无关（按 60fps 归一）；`pan_screen(+)` = 相机朝该方向移动。
+        let frame = (get_frame_time() * 60.0).clamp(0.0, 3.0);
+        let speed = 0.45 * 24.0 / ui.camera.zoom.max(1.0) * 24.0 * frame;
+        let key_dx =
+            (is_key_down(KeyCode::Right) as i32 - is_key_down(KeyCode::Left) as i32) as f32;
+        let key_dy =
+            (is_key_down(KeyCode::Down) as i32 - is_key_down(KeyCode::Up) as i32) as f32;
+        // 设置面板打开时不滚屏（避免在弹窗上误触）；侧栏右缘那条窄边仍可滚。
+        let (edge_dx, edge_dy) = if ui.settings_open {
+            (0.0, 0.0)
+        } else {
+            let (mx, my) = mouse_position();
+            input::edge_scroll(mx, my, screen)
+        };
+        let (pan_x, pan_y) = (key_dx + edge_dx, key_dy + edge_dy);
+        if pan_x != 0.0 || pan_y != 0.0 {
+            // 边缘滚屏比键盘稍快一点（RA2 的贴边手感）
+            let k = if edge_dx != 0.0 || edge_dy != 0.0 { 1.35 } else { 1.0 };
+            ui.camera.pan_screen(pan_x * speed * k, pan_y * speed * k);
         }
         ui.camera.clamp_to_map(map.w, map.h, screen);
 
