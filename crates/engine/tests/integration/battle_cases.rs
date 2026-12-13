@@ -22,10 +22,11 @@
 //!   交战/还击源）。
 //!
 //! 节奏账（vehicle：damage 30 / range 5 / cooldown 30、speed 205 ≈ 0.2 格/tick）：
-//! 移动 ~60 tick 到集结位（距 MCV 锚点切比雪夫 6 = 射程外 1 格）；tick 120 起
-//! 双向交战、~125 起每 30 tick 各一轮：五车 150/轮 × 7 轮 = 1050 ≥ MCV 1000 hp →
-//! ~tick 335 击毁 → **本 tick 末 rout**（唯一评估点）。防守方同期 7 轮 × 30 = 210
-//! < 进攻方 id 0/1 的 300 hp → **带伤存活**（受伤沉淀证据）。
+//! 移动 ~60 tick 到集结位（距 MCV 锚点切比雪夫 6 = 射程外 1 格）；**守备自动索敌**
+//! 在到达后随即接火（`range + 3` 内最近的敌方），tick 120 的脚本 `Attack` 只是
+//! 显式接管；五车 150/轮 × 7 轮 = 1050 ≥ MCV 1000 hp → ~tick 335 击毁 →
+//! **本 tick 末 rout**（唯一评估点）。期间双方互有战损（进攻方一支阵亡、其余带伤；
+//! 防守方两支带伤）——战损沉淀证据。
 //!
 //! 纪律：测试禁 `HashMap`/墙钟——容器一律 `BTree*`，时间只用逻辑 tick。
 
@@ -279,12 +280,22 @@ fn test_full_combat_rout_endgame_scenario() {
         "交战：五车齐攻 + 防守方还击指令全落账（规范序 = (player, seq)）"
     );
 
-    // 受伤沉淀：防守方还击让进攻方 id 0/1 带伤存活（0 < hp < 满血）。
-    for id in [0u64, 1] {
+    // 战损沉淀：**守备自动索敌**让双方一接触就互相开火——进攻方至少一支带伤或阵亡，
+    // 防守方两支带伤（旧版「只有脚本 Attack 才交战」已废止）。
+    let mut attacker_loss = 0;
+    for id in [0u64, 1, 2, 3, 4] {
+        match engine.world().entities.get(&id) {
+            Some(e) if e.hp < VEHICLE_HP => attacker_loss += 1,
+            None => attacker_loss += 1,
+            _ => {}
+        }
+    }
+    assert!(attacker_loss >= 1, "进攻方必须有战损（守备自动索敌还击）");
+    for id in P1_DEFENDERS {
         let e = &engine.world().entities[&id];
         assert!(
             e.hp > 0 && e.hp < VEHICLE_HP,
-            "进攻方 id {id} 应带伤存活（受伤沉淀：hp = {} < {VEHICLE_HP}）",
+            "防守方 id {id} 应带伤（还击 + 反被攻击：hp = {}）",
             e.hp
         );
     }

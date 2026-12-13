@@ -7,8 +7,12 @@
 //!   [`crate::move_::step_movement`]（[`crate::engine::Engine::step`] 相位注释
 //!   同口径）——① 设的攻击目标**同 tick** 起追击/开火，与 `Move` 同 tick 起步
 //!   同口径。
-//! - **交战触发**：只有显式 `Attack` 指令（[`crate::state::Entity::attack_target`]）
-//!   交战；**自动索敌/巡逻留后续任务**（v1 只有显式指令交战）。
+//! - **交战触发**：显式 `Attack` 指令设置攻击目标；此外**守备自动索敌**：
+//!   有武器、没有攻击目标、也没有移动指令（`move_target == None`）的实体，每 tick
+//!   自动锁定 `range + AUTO_ACQUIRE_MARGIN`（切比雪夫格）内**最近**的敌方实体
+//!   （等距取最小 `EntityId`，确定性）——基地被袭时驻军会自动还击。
+//!   显式 `Move`/`Stop` 会清攻击目标（接管）；**显式 `Attack` 永远优先**（已有目标
+//!   不覆盖）。巡逻/警戒半径（leash）留后续任务。
 //! - **交战循环（v1 极简）**：有攻击目标的实体按 `EntityId` 升序结算（顺序写死
 //!   ——同 tick 内先死者的还击打不出）：目标死亡/丢失 → 清目标（连同追击
 //!   [`crate::state::Entity::move_target`]，防悬空）；射程内 → 站桩开火
@@ -41,7 +45,7 @@
 //!   自动采集与战斗的行为互斥（`Attack` 不触发矿车接管）留后续任务。
 //! - 权威数值禁浮点；无 `HashMap`/墙钟。
 
-use protocol::{EntityId, Fixed};
+use protocol::{EntityId, Fixed, PlayerId};
 
 use crate::move_::cell_at;
 use crate::ruleset::{Ruleset, DEFAULT_ARMOR_PERMILLE};
@@ -93,7 +97,9 @@ pub fn apply_damage(world: &mut WorldState, rules: &Ruleset, id: EntityId, dmg: 
 /// 逐 tick 战斗结算（模拟步进阶段调用、**先于** [`crate::move_::step_movement`]；
 /// 语义契约见模块文档）。
 pub fn tick_combat(world: &mut WorldState, rules: &Ruleset) {
-    // 按 EntityId 升序（BTreeMap 键序）逐实体结算——顺序写死。
+    // ① 守备自动索敌（只给「空闲且有武器」的实体挂目标；显式目标不覆盖）。
+    acquire_targets(world, rules);
+    // ② 按 EntityId 升序（BTreeMap 键序）逐实体结算——顺序写死。
     let ids: Vec<EntityId> = world
         .entities
         .values()
@@ -102,6 +108,59 @@ pub fn tick_combat(world: &mut WorldState, rules: &Ruleset) {
         .collect();
     for id in ids {
         engage(world, rules, id);
+    }
+}
+
+/// 守备自动索敌的额外半径（格）：在武器射程之外再多看几格，
+/// 让「敌人贴着射程边缘打建筑」时驻军也会扑上去（RA2 的防御手感）。
+const AUTO_ACQUIRE_MARGIN: i64 = 3;
+
+/// 守备自动索敌（每 tick 在 [`tick_combat`] 开头、按 `EntityId` 升序）：
+/// 只处理「有武器 + 无攻击目标 + 无移动指令」的实体；锁定最近敌方实体。
+/// 不到射程内会由 [`engage`] 的追击逻辑走过去（复用外围槽位分配）。
+fn acquire_targets(world: &mut WorldState, rules: &Ruleset) {
+    // 目标快照（id, owner, 格）：BTreeMap 自然序，tie-break 用最小 id。
+    let targets: Vec<(EntityId, PlayerId, protocol::GridPos)> = world
+        .entities
+        .values()
+        .map(|e| (e.id, e.owner, crate::move_::cell_at(e.pos_x, e.pos_y)))
+        .collect();
+    let ids: Vec<EntityId> = world.entities.keys().copied().collect();
+    for id in ids {
+        let Some(e) = world.entities.get(&id) else { continue };
+        if e.attack_target.is_some() || e.move_target.is_some() {
+            continue;
+        }
+        let Some(weapon) = rules.items.get(&e.kind).and_then(|d| d.weapon.as_ref()) else {
+            continue;
+        };
+        let ac = crate::move_::cell_at(e.pos_x, e.pos_y);
+        let radius = weapon.range + AUTO_ACQUIRE_MARGIN;
+        let mut best: Option<(i64, EntityId)> = None;
+        for (tid, owner, tc) in &targets {
+            if *owner == e.owner {
+                continue;
+            }
+            let tid = *tid;
+            let dist = (i64::from(ac.x) - i64::from(tc.x))
+                .abs()
+                .max((i64::from(ac.y) - i64::from(tc.y)).abs());
+            if dist > radius {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((bd, bid)) => dist < bd || (dist == bd && tid < bid),
+            };
+            if better {
+                best = Some((dist, tid));
+            }
+        }
+        if let Some((_, tid)) = best {
+            if let Some(e) = world.entities.get_mut(&id) {
+                e.attack_target = Some(tid);
+            }
+        }
     }
 }
 

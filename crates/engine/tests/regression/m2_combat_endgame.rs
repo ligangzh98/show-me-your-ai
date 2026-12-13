@@ -153,12 +153,22 @@ fn test_m2_replay_combat_log() {
         "击溃终局：败方 reason == Rout"
     );
 
-    // 受伤：对局中真实出现伤害结算（进攻方 id 0/1 带伤存活：0 < hp < 满血）。
-    for id in [0u64, 1] {
+    // 战损：对局中真实出现伤害结算（守备自动索敌让双方一接触就交火）。
+    // 进攻方至少一支带伤或阵亡；防守方两支带伤。
+    let mut attacker_loss = 0;
+    for id in [0u64, 1, 2, 3, 4] {
+        match engine_a.world().entities.get(&id) {
+            Some(e) if e.hp < VEHICLE_HP => attacker_loss += 1,
+            None => attacker_loss += 1,
+            _ => {}
+        }
+    }
+    assert!(attacker_loss >= 1, "对战日志必须含战损（守备自动索敌还击）");
+    for id in [7u64, 8] {
         let e = &engine_a.world().entities[&id];
         assert!(
             e.hp > 0 && e.hp < VEHICLE_HP,
-            "对战日志必须含受伤（单位 id {id} 带伤存活：hp = {} < {VEHICLE_HP}）",
+            "防守方 id {id} 应带伤（hp = {} < {VEHICLE_HP}）",
             e.hp
         );
     }

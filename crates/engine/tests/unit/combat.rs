@@ -208,6 +208,57 @@ fn test_death_cleans_attack_references() {
     assert_eq!(e.move_target, None, "目标丢失必须解除追击");
 }
 
+/// 守备自动索敌：空闲（无移动指令）且有武器的单位，自动锁定
+/// `射程 + 3` 内最近的敌方实体，并在同 tick 开火（基地被袭时驻军会还击）。
+#[test]
+fn test_idle_unit_auto_acquires_and_fires() {
+    let r = rules();
+    // gunner 射程 2；敌方 sitting_duck（无武器）在切比雪夫距离 2。
+    let mut w = world(vec![ent(1, 0, 1, 1, 1, 100), ent(2, 1, 2, 3, 1, 1000)]);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&1].attack_target, Some(2), "空闲守军自动索敌");
+    assert!(w.entities[&2].hp < 1000, "进入射程即同 tick 开火（hp={}）", w.entities[&2].hp);
+
+    // 距离 = 射程 + 3 的边界仍可索敌；再远 1 格不索敌。
+    let mut w = world(vec![ent(1, 0, 1, 1, 1, 100), ent(2, 1, 2, 1, 6, 1000)]);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&1].attack_target, Some(2), "射程+3 边界内可索敌");
+    let mut w = world(vec![ent(1, 0, 1, 1, 1, 100), ent(2, 1, 2, 1, 7, 1000)]);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&1].attack_target, None, "超出索敌半径不锁定");
+}
+
+/// 自动索敌的边界：**移动指令优先**（不打断玩家走路）、**显式目标不被覆盖**、
+/// 等距取最小 id（确定性）。
+#[test]
+fn test_auto_acquire_respects_orders_and_tie_break() {
+    let r = rules();
+    // 有移动指令 → 不自动索敌。
+    let mut w = world(vec![ent(1, 0, 1, 1, 1, 100), ent(2, 1, 2, 3, 1, 1000)]);
+    w.entities.get_mut(&1).unwrap().move_target = Some(GridPos { x: 0, y: 7 });
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&1].attack_target, None, "移动中的单位不被自动索敌打断");
+
+    // 已有显式攻击目标 → 不覆盖。
+    let mut w = world(vec![
+        ent(1, 0, 1, 1, 1, 100),
+        ent(2, 1, 2, 3, 1, 1000),
+        ent(3, 1, 2, 2, 2, 1000),
+    ]);
+    w.entities.get_mut(&1).unwrap().attack_target = Some(3);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&1].attack_target, Some(3), "显式 Attack 永远优先");
+
+    // 等距两个敌人 → 取较小 id（2 而非 3）。
+    let mut w = world(vec![
+        ent(1, 0, 1, 2, 2, 100),
+        ent(3, 1, 2, 3, 2, 1000),
+        ent(2, 1, 2, 2, 3, 1000),
+    ]);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&1].attack_target, Some(2), "等距取最小 EntityId");
+}
+
 /// 围攻：多个单位打同一目标 → 各自领**不同**的外围槽位，且不站进目标占地。
 #[test]
 fn test_multi_unit_attack_spreads_slots_outside_target_footprint() {
@@ -326,31 +377,38 @@ fn test_attack_command_engages_chases_and_fires() {
 
 /// 规约（决议 ①）：`Stop`/`Move` 清攻击目标（`Attack` 设、其余单位类指令清——
 /// 与 `move_target` 并列的权威字段口径）。
+///
+/// 注意**守备自动索敌**：`Stop` 之后若敌人仍在「射程+3」内，同 tick 会被自动
+/// 重新锁定（停火 ≠ 不还击）。本用例把敌人放在索敌半径之外（距离 7 > 5），
+/// 才能验证「显式目标被清掉」这一契约本身。
 #[test]
 fn test_stop_and_move_clear_attack_target() {
-    let mut e = engine(7);
+    let r = rules();
+    let w = world(vec![ent(1, 0, 1, 0, 0, 100), ent(2, 1, 2, 7, 7, 1000)]);
+    let mut e = Engine::new_with_world(EngineConfig::default(), w, map(), r)
+        .expect("预置世界应可开局");
     let seat = Session::human_player(0);
     e.attach_session(seat.clone());
     let cmd = |seq, kind| PlayerCommand { player: 0, seq, tick: 0, kind };
 
-    e.submit(&seat, cmd(1, CommandKind::Attack { units: vec![0], target: 1 })).expect("应入队");
+    e.submit(&seat, cmd(1, CommandKind::Attack { units: vec![1], target: 2 })).expect("应入队");
     e.step();
-    assert_eq!(e.world().entities[&0].attack_target, Some(1), "Attack 设攻击目标");
+    assert_eq!(e.world().entities[&1].attack_target, Some(2), "Attack 设攻击目标");
 
-    e.submit(&seat, cmd(2, CommandKind::Stop { units: vec![0] })).expect("应入队");
+    e.submit(&seat, cmd(2, CommandKind::Stop { units: vec![1] })).expect("应入队");
     e.step();
-    assert_eq!(e.world().entities[&0].attack_target, None, "Stop 清攻击目标");
-    assert_eq!(e.world().entities[&0].move_target, None, "Stop 清移动目标");
+    assert_eq!(e.world().entities[&1].attack_target, None, "Stop 清攻击目标（敌在索敌半径外）");
+    assert_eq!(e.world().entities[&1].move_target, None, "Stop 清移动目标");
 
-    e.submit(&seat, cmd(3, CommandKind::Attack { units: vec![0], target: 1 })).expect("应入队");
+    e.submit(&seat, cmd(3, CommandKind::Attack { units: vec![1], target: 2 })).expect("应入队");
     e.step();
-    assert_eq!(e.world().entities[&0].attack_target, Some(1), "再次 Attack 重新设目标");
+    assert_eq!(e.world().entities[&1].attack_target, Some(2), "再次 Attack 重新设目标");
 
-    e.submit(&seat, cmd(4, CommandKind::Move { units: vec![0], to: GridPos { x: 6, y: 6 } }))
+    e.submit(&seat, cmd(4, CommandKind::Move { units: vec![1], to: GridPos { x: 6, y: 6 } }))
         .expect("应入队");
     e.step();
-    assert_eq!(e.world().entities[&0].attack_target, None, "Move 清攻击目标");
-    assert_eq!(e.world().entities[&0].move_target, Some(GridPos { x: 6, y: 6 }), "Move 设移动目标");
+    assert_eq!(e.world().entities[&1].attack_target, None, "Move 清攻击目标");
+    assert_eq!(e.world().entities[&1].move_target, Some(GridPos { x: 6, y: 6 }), "Move 设移动目标");
 }
 
 /// 规约（决议 ②，Task 8 审查 Minor 顺带补上）：`from_toml` 校验战斗字段非负
