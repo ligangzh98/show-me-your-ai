@@ -245,24 +245,22 @@ fn draw_ground(scene: &Scene) {
             let n = value_noise(cx as f32 * 0.055, cy as f32 * 0.055, 7) * 0.75
                 + value_noise(cx as f32 * 0.13, cy as f32 * 0.13, 19) * 0.25;
 
-            // 地物（矿/水/岩）：**亚像素平滑移动**（配合 4× MSAA 抗锯齿）。
-            // 之前整像素对齐会让大块矿田按 1px 步进，视觉上像在「涨缩」。
-            let diamond = |color: Color| {
-                let (gx, gy) = (cx as f32, cy as f32);
-                let p0 = iso.project((sw, sh), gx, gy, 0.0);
-                let p1 = iso.project((sw, sh), gx + 1.0, gy, 0.0);
-                let p2 = iso.project((sw, sh), gx + 1.0, gy + 1.0, 0.0);
-                let p3 = iso.project((sw, sh), gx, gy + 1.0, 0.0);
-                draw_triangle(Vec2::new(p0.0, p0.1), Vec2::new(p1.0, p1.1), Vec2::new(p2.0, p2.1), color);
-                draw_triangle(Vec2::new(p0.0, p0.1), Vec2::new(p2.0, p2.1), Vec2::new(p3.0, p3.1), color);
-                p0
+            // 地物（矿/水/岩）用**重叠圆斑**画，而不是菱形格子：
+            // 相邻格中心距 < 半径 → 圆斑连成一片、边界自然圆滑，没有格子棱角，
+            // 也不会出现整片"硬边格子"在拖动时被判读成涨缩。
+            let k = ui.camera.zoom / 64.0;
+            let blob = |color: Color, radius_cells: f32| {
+                let (cxp, cyp) = iso.project((sw, sh), cx as f32 + 0.5, cy as f32 + 0.5, 0.0);
+                draw_circle(cxp, cyp, radius_cells * 64.0 * k, color);
+                (cxp, cyp)
             };
 
             if remain > 0 {
                 let init = map.ore.get(idx).copied().unwrap_or(remain).max(1);
                 let frac = (remain as f32 / init as f32).clamp(0.0, 1.0);
                 let k = if frac > 0.5 { 2 } else { 1 };
-                let p0 = diamond(art::c(art::ORE[k]));
+                let (p0x, p0y) = blob(art::c(art::ORE[k]), 0.62);
+                let p0 = (p0x, p0y);
                 // 矿脉颗粒：**每格随机位置**的散点（不再用固定 4 点阵——规则点阵
                 // 在平移时会产生摩尔纹，看起来像矿田在「涨缩」）。
                 // 颗数按剩余比例递减（越采越秃，采空即消失）。
@@ -278,12 +276,12 @@ fn draw_ground(scene: &Scene) {
                 }
             } else if map.walk[idx] == 0 {
                 if border <= 3 {
-                    diamond(art::c(if n > 0.5 { art::WATER[1] } else { art::WATER[0] }));
+                    blob(art::c(if n > 0.5 { art::WATER[1] } else { art::WATER[0] }), 0.78);
                 } else {
-                    diamond(art::c(art::ROCK[0]));
+                    blob(art::c(art::ROCK[0]), 0.78);
                 }
             } else if map.build[idx] == 0 {
-                diamond(art::c(art::WATER[1]));
+                blob(art::c(art::WATER[1]), 0.78);
             } else {
                 let (gx, gy) = (cx as f32, cy as f32);
                 let (p0x, p0y) = iso.project((sw, sh), gx, gy, 0.0);
