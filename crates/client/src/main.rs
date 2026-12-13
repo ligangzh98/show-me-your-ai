@@ -286,7 +286,9 @@ fn spawn_embedded(cfg: &Cfg, map: &MapData, rules: &Ruleset) -> Result<Net, Stri
 
     thread::spawn(move || {
         let tick_len = 1000 / tick_hz;
-        let start = Instant::now();
+        // 动态倍速（与 TCP 宿主同口径）：`SetSpeed` 只改节拍，不改世界状态。
+        let mut speed_now: f64 = 1.0;
+        let mut next_at = Instant::now();
         let mut t: u64 = 0;
         // 开局首帧（tick 0 状态）。
         push_frames(&engine, &my_session, &echo);
@@ -294,6 +296,10 @@ fn spawn_embedded(cfg: &Cfg, map: &MapData, rules: &Ruleset) -> Result<Net, Stri
             engine.inject_now(t * tick_len);
             // UI 指令 → 连接 FIFO → 提交进引擎（会话校验同 TCP 宿主侧）。
             while let Ok(cmd) = cmd_rx.try_recv() {
+                // 游戏速度 = 宿主 pacing 参数（内嵌同口径）：先摘出来再生效。
+                if let protocol::CommandKind::SetSpeed { permille } = &cmd.kind {
+                    speed_now = ((*permille).clamp(250, 5_000) as f64) / 1000.0;
+                }
                 let _ = conn.send(cmd);
             }
             let _ = conn.flush_to(&mut engine);
@@ -325,10 +331,14 @@ fn spawn_embedded(cfg: &Cfg, map: &MapData, rules: &Ruleset) -> Result<Net, Stri
                 continue;
             }
             // 实时节拍（逻辑时钟 = tick * tick_len，引擎不读墙钟）。
-            let target = start + Duration::from_millis(t * tick_len);
+            // 增量排程：改倍速下一 tick 即生效；落后 >0.5s 重新对齐。
+            let step_ms = tick_len as f64 / speed_now.max(0.05);
+            next_at += Duration::from_secs_f64(step_ms / 1000.0);
             let now = Instant::now();
-            if target > now {
-                thread::sleep(target - now);
+            if next_at > now {
+                thread::sleep(next_at - now);
+            } else if now.duration_since(next_at) > Duration::from_millis(500) {
+                next_at = now;
             }
         }
     });

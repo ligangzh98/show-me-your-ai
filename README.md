@@ -1,0 +1,413 @@
+# 类红警 2 · 单机 RTS（Rust 引擎 + 外挂 Bot + 等轴客户端）
+
+一句话：**宿主进程里跑唯一一份确定性权威状态**（20 Hz tick，定点整数），人类客户端和 AI Bot
+都只能「收观察帧、交指令」——客户端**零模拟逻辑**，Bot **不碰引擎内部**。玩法上尽量还原
+《红色警戒 2》：先生产、后放置，渐进扣款、电力调制生产、采矿车自动采矿、击溃裁决。
+
+- 设计真源：[`docs/superpowers/specs/2026-12-12-ra2-like-rts-design.md`](docs/superpowers/specs/2026-12-12-ra2-like-rts-design.md)
+- 会话交接 / 现状：[`docs/AGENT_HANDOFF.md`](docs/AGENT_HANDOFF.md)
+- 测试规约：[`docs/测试规约.md`](docs/测试规约.md)
+- 客户端细节：[`crates/client/README.md`](crates/client/README.md)
+- 像素美术规范：[`docs/art/style-bible.md`](docs/art/style-bible.md)
+
+---
+
+## 目录
+
+1. [快速开始](#1-快速开始)
+2. [总体架构](#2-总体架构)
+3. [Tick 管线](#3-tick-管线)
+4. [Mermaid 时序图](#4-mermaid-时序图)
+5. [模块地图（谁负责什么）](#5-模块地图谁负责什么)
+6. [目录结构](#6-目录结构)
+7. [数据、规则与确定性契约](#7-数据规则与确定性契约)
+8. [扩展指南](#8-扩展指南)
+9. [v1 已知限制](#9-v1-已知限制)
+
+---
+
+## 1. 快速开始
+
+前置：Rust stable（workspace，`resolver = "2"`）、macOS/Linux（窗口用 macroquad）。
+
+```bash
+cargo build --release --workspace
+```
+
+### 1.1 单机对战官方 AI（推荐）
+
+```bash
+# ① 宿主：权威引擎 + 20 Hz 实时节拍（--speed 2 = 2 倍速起步）
+target/release/tcp_host --listen 127.0.0.1:9116 --seats 2 --seed 7 --ticks 24000 \
+  --log out/m.ndjson --map data/maps/duel_64.toml --speed 1 &
+
+# ② 官方 AI（席位 0）
+target/release/official --addr 127.0.0.1:9116 --slot 0 --map data/maps/duel_64.toml &
+
+# ③ 人类客户端（席位 1）
+target/release/client --connect 127.0.0.1:9116 --slot 1 --map data/maps/duel_64.toml
+```
+
+### 1.2 内嵌宿主（自己试玩，对手是 echo 占位 Bot）
+
+```bash
+target/release/client --embedded --map data/maps/duel_64.toml
+```
+
+### 1.3 一键双 Bot 无头对局
+
+```bash
+scripts/run_bot_match.sh      # host + 官方 AI + Python 第三方示例，产物在 out/botmatch
+```
+
+### 1.4 键位
+
+| 操作 | 作用 |
+|---|---|
+| 左键拖拽 | 框选（屏幕空间求交，等轴下所见即所选） |
+| 左键单击 | 点己方 = 选中；点敌方 = Attack；点空地 = Move（多单位自动散开落点） |
+| 右键 | 取消选中（也退出放置模式 / 建造菜单） |
+| 右键侧栏图标 | 取消该类别最后一条生产（退**已付**金额） |
+| `B` | 建造菜单 |
+| `F2` | 设置面板：游戏速度 0.5× / 1× / 1.5× / 2× / 3× |
+| `D` | 部署选中的 MCV |
+| `Esc` | 取消（放置 / 菜单 / 选中 / 设置面板） |
+| `F10` | 投降 |
+| `Ctrl`+`1..9` / `1..9` | 设编队 / 选编队 |
+| 方向键 / 滚轮 / 小地图 | 平移 / 缩放 / 跳转视角 |
+
+> ⚠️ **改协议/规则/日志格式后必须 `cargo build --release --workspace` 再开局**：
+> 宿主与 Bot 握手会比对 `engine_version`、`ruleset_hash`、`map_hash`，不一致直接拒连。
+
+---
+
+## 2. 总体架构
+
+```mermaid
+flowchart LR
+    subgraph HOST["宿主进程 — 唯一权威"]
+        H["tcp_host<br/>席位路由 · 节拍 pacing · 倍速"]
+        E["Engine::step<br/>⓪ 电力 → ① 指令 → ② 模拟 → ③ 裁决"]
+        O["observe<br/>按席位裁剪的观察面"]
+        L[("NDJSON 指令日志<br/>逐 tick 账本 + crc")]
+        H -->|"submit 指令"| E
+        E --> O
+        E -->|"TickRecord"| L
+    end
+
+    A["官方 AI<br/>bots/official"]
+    P["第三方 Bot<br/>bots/examples/python_miner"]
+    C["人类客户端<br/>crates/client（macroquad）"]
+
+    A -->|"PlayerCommand"| H
+    P -->|"PlayerCommand"| H
+    C -->|"PlayerCommand"| H
+    O -->|"Observation"| A
+    O -->|"Observation"| P
+    O -->|"Observation"| C
+```
+
+### 三条铁律
+
+1. **权威单点**：只有 `engine` 持有 `WorldState`。客户端渲染、Bot 决策都只能读
+   `Observation`；任何「本地推演」不许写回（客户端预测只改渲染层）。
+2. **确定性**：状态全是整数（定点缩放见 §7），容器一律 `BTreeMap`/`VecDeque`，
+   逻辑时钟由宿主注入（引擎不读墙钟），每 tick 可算状态哈希 → 可逐 tick 对拍。
+3. **公平观察面**：官方 AI 与第三方 Bot 走**同一条公开协议 + 同一过滤管线**；
+   引擎没有任何「给自家 AI 开后门」的入口（有测试钉住 `tests/third_party_api.rs`）。
+
+---
+
+## 3. Tick 管线
+
+`Engine::step()` 每 tick 固定四段（顺序写死，勿改）：
+
+```mermaid
+flowchart TB
+    S(["Engine::step()（顺序写死）"]) --> P0
+    P0["⓪ 电力结算<br/>按 tick 开始时的实体集合算 supply/demand<br/>决定本 tick 生产速度（断电 250‰ 地板）"]
+    P0 --> P1["① 应用指令<br/>按 player_id → seq 升序生效<br/>上限 256 条/tick（默认），超出记空操作"]
+    P1 --> P2["② 模拟步进<br/>战斗 → 移动 → 矿车采集 → 生产队列 → tick/RNG"]
+    P2 --> P3["③ 终局裁决<br/>唯一评估点：tick 末稳定状态"]
+    P3 --> R["归档 TickRecord + 状态哈希<br/>推观察帧（有界队列：慢消费者丢帧，绝不阻塞 tick）"]
+```
+
+几条容易踩的时序结论：
+
+- **⓪ 先于 ①② 是结构性事实**：因此「放置完成的建筑」从**下一 tick** 起才计入电力供需；
+- **战斗先于移动**：① 里下的 `Attack` 同 tick 就开始追击/开火；
+- **渐进扣款**在 ② 的生产队列里推进：`paid = cost × progress / total`，**断钱即停滞**；
+- **终局只在 ③ 评估**：投降/击溃/断线/超时在同一稳定点上**齐套裁决**，不抢跑。
+
+---
+
+## 4. Mermaid 时序图
+
+### 4.1 启动与握手
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Bot / 客户端
+    participant H as 宿主 tcp_host
+    Note over H: 监听端口，等待 seats 个参赛席位
+    B->>H: TCP 连接
+    B->>H: 握手（engine_version / ruleset_hash / map_hash / 刻度表 / slot / role）
+    H->>H: verify_handshake 逐字段比对（不符 → 拒连）
+    H->>H: 挂载 Session（席位 = 对端声明；撞号/越界拒连）
+    H-->>B: 回握手（宿主权威口径）
+    Note over H,B: 席位齐了 → 开局，推首帧观察（tick 0）
+    loop 每 tick
+        B->>H: 指令批次（seq 严格递增）
+        H-->>B: Observation（按席位裁剪）
+    end
+```
+
+### 4.2 一帧输入 → 指令 → tick → 观察
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 玩家
+    participant C as client · input/ui/render
+    participant H as 宿主
+    participant E as Engine
+    participant B as 对手 Bot
+    U->>C: 框选 / 点地 / 点图标
+    C->>C: input::on_event → PlayerCommand（seq+1）
+    C->>H: NDJSON 一行 {"player","seq","tick","kind"}
+    H->>E: submit（会话校验：席位归属 / 角色 / 宽限）
+    B->>H: 自己的一批指令
+    H->>E: submit
+    H->>E: step() ⓪①②③
+    E-->>H: Observation（按席位裁剪）+ 状态哈希 + TickRecord
+    H->>H: 追加 NDJSON 日志（逐行 crc）
+    H-->>C: Observation
+    H-->>B: Observation
+    C->>C: render（等轴绘制；UI 只读观察）
+```
+
+### 4.3 建造流程（先生产 · 后放置 · 渐进扣款）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 玩家
+    participant C as client
+    participant E as Engine · 生产队列
+    U->>C: 点击「电厂」图标
+    C->>E: Build { item: power_plant }
+    E->>E: 校验：建造厂已完成（在建不算）· 可负担 · 建筑单槽
+    E-->>C: 入队（不扣全款）；观察出现 production 条目
+    loop 每 tick（② 生产队列）
+        E->>E: progress += 本 tick 速度（电力调制）
+        E->>E: paid = cost × progress / total（断钱即停滞）
+        E-->>C: Observation.production → 进度条 + 资金同步下降
+    end
+    E->>E: progress == total → pending_placement
+    E-->>C: Observation.pending_placement → 图标高亮「可放置」
+    U->>C: 在地图上点一格
+    C->>E: Place { item, at }
+    E->>E: can_place（边界 / 地形 / 占地）
+    E-->>C: 新实体出现（下一 tick ⓪ 起计入电力）
+    Note over C,E: MCV 部署后的建造厂有 100 tick 施工期，期间不能当下单前置：客户端置灰并提示
+```
+
+### 4.4 战斗（围攻击杀 → 退款 → 引用清理）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 玩家
+    participant E as Engine
+    U->>E: Attack { units: [...], target }
+    loop 每 tick（② 战斗先于移动）
+        E->>E: 距离 > 射程 → 分配外围槽位（各占一格、不站进目标占地）
+        E->>E: 移动积分推进（Q10 定点，余数逐 tick 结转）
+        E->>E: 距离 ≤ 射程 → 站桩开火（冷却 + 护甲定点结算）
+        E->>E: hp ≤ 0 → on_building_destroyed（退已付）→ 移除实体 → 清引用
+    end
+```
+
+### 4.5 回放（日志 → 逐 tick 复现）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as NDJSON 日志
+    participant R as engine::replay
+    participant E as Engine
+    L->>R: 头部元数据（seed / ruleset_hash / map_hash / tick_hz / 换算表 / LOG_FORMAT）
+    R->>R: 逐字段比对（不符 → VersionMismatch，绝不带病回放）
+    loop 每 tick 行
+        R->>R: crc 校验 + 行序连续性（缺行/截断 → Truncated）
+        R->>E: 重放该 tick 账本 → step()
+        R->>E: 逐 tick 状态哈希比对
+    end
+    R-->>L: 终局一致（含 disconnect 等败因）
+```
+
+> 回放 API 目前由测试驱动（`engine::replay`），暂无独立 CLI。
+
+---
+
+## 5. 模块地图（谁负责什么）
+
+```mermaid
+graph TD
+    protocol["crates/protocol<br/>线格式 · 定点 · 严格整数"]
+    engine["crates/engine<br/>权威模拟 + 宿主"]
+    bot_sdk["crates/bot_sdk<br/>连接层 + echo Bot"]
+    client["crates/client<br/>等轴 UI 薄客户端"]
+    official["bots/official<br/>官方 AI"]
+    engine --> protocol
+    bot_sdk --> engine
+    bot_sdk --> protocol
+    client --> engine
+    client --> bot_sdk
+    client --> protocol
+    official --> bot_sdk
+    official --> protocol
+```
+
+### 5.1 crate 一览
+
+| 模块 | 地位 | 作用 |
+|---|---|---|
+| `crates/protocol` | 契约层（最底层） | NDJSON 线格式、`CommandKind`/`Observation`/`Handshake`、定点 `Fixed`、严格整数（禁浮点、`|v| ≤ 2^53`）、握手校验 |
+| `crates/engine` | **权威核心** | 世界状态、tick 循环、经济/战斗/部署/裁决、状态哈希、指令日志与回放、会话边界、无头宿主与 TCP 宿主 |
+| `crates/bot_sdk` | 接入层 | 真实 TCP 连接（NDJSON 成帧 + 握手）与内存直连（测试主路径）、最小 echo Bot |
+| `crates/client` | 表现层 | macroquad 等轴渲染、输入映射、RA 风格 UI、中文 l10n、EVA 播报与音效（**零模拟逻辑**） |
+| `bots/official` | 参考 AI | 弱但完整的官方 AI：部署 → 造电厂/精炼/兵营/车厂 → 矿车 → 攒兵推线；进程外、走公开协议 |
+| `bots/examples/*` | 第三方样例 | `python_miner`（纯标准库跨语言）、`rust_echo`（最小 Rust Bot） |
+
+### 5.2 engine 内部
+
+| 文件 | 作用 |
+|---|---|
+| `engine.rs` | tick 循环 ⓪①②③、指令派发、`TickRecord`、`Engine::submit`、观察构造调用 |
+| `state.rs` | `WorldState`/`Entity`/`PlayerState`/`QueueEntry`（`paid` 已付）/`DeployState`/`MinerState`/`MoveIntegrator` |
+| `intake.rs` | 指令入队：软上限、硬护栏、`seq` 水位幂等、空操作有界记录、宽限判定 |
+| `session.rs` | 会话身份与角色校验（防冒用/旁观发令）、观察背压队列（容量 4，丢新帧不阻塞） |
+| `observe.rs` | 按席位裁剪观察：实体战况字段 + 己方经济/生产面 + `constructing` 在建进度；旁观上帝视角 |
+| `hash.rs` | 规范编码 + blake3 状态哈希（域 `ra2-world-state-v11`）；改结构必须升域 |
+| `log.rs` | NDJSON 指令日志（头元数据 8 字段 + 逐 tick 账本 + crc）、`replay` 回放与完整性拒绝 |
+| `map.rs` | 地图 TOML、`validate_map`、`can_place`（边界/地形/占地）、初始实体 |
+| `ruleset.rs` | 规则表 TOML、类别/造价/电力/武器/采矿参数、`ruleset_hash` |
+| `move_/` | 整数 A*（正交 1024 / 对角 1448，固定邻居序）+ Q10 移动积分（余数结转） |
+| `combat.rs` | 射程/冷却/伤害定点结算、追击（外围槽位分配）、死亡处置（先退款再移除） |
+| `deploy.rs` | MCV ↔ 建造厂状态机：部署 → 在建（施工进度）→ 完成 / 取消回退 / 被击毁 |
+| `economy/` | `power`（供需与生产速度）、`production`（队列/渐进扣款/放置/退款）、`mining`（矿车自动采集） |
+| `verdict/` | **唯一权威裁决**：击溃谓词 `has_build_means` + 决策表（resign/disconnect/rout/timeout、双败平局、超时计分） |
+| `host.rs` | 无头宿主装配 `run_headless`、`load_data`、`game_meta`、`ENGINE_VERSION` |
+| `tcp_host.rs` | TCP 宿主：握手/席位线程/事件通道/逐 tick 推帧/动态倍速（`SetSpeed`） |
+| `rng.rs` | 确定性 RNG（seed 入状态） |
+| `bin/headless.rs`、`bin/tcp_host.rs` | 只做参数解析的进程入口（装配逻辑在库内，测试测库不测进程） |
+
+### 5.3 client 内部
+
+| 文件 | 作用 |
+|---|---|
+| `main.rs` | 入口与帧循环：取观察 → 输入 → 指令 → 绘制；`--embedded` 内嵌宿主线程；`--demo` 冒烟自检 |
+| `input.rs` | 输入映射（框选/点选/下令/放置/编队/相机）、`UiState`、等轴反投影、指令构造（`seq` 递增） |
+| `render.rs` | 等轴地面/矿脉/实体绘制、深度排序、血条/选中框/放置预览、终局横幅 |
+| `ui.rs` | RA 风格侧栏（雷达/页签/图标/电力/资金）、选中面板、消息条、**自绘光标**、设置面板（游戏速度） |
+| `art.rs` | 程序化几何美术（单位/建筑 3D→等轴几何拼装、调色板、光照、描边），与 `tools/art/*.py` 同参数 |
+| `audio.rs` | EVA 中文播报（VoiceMagic TTS，编译期内嵌）+ 程序化音效；无设备时静音降级 |
+| `l10n.rs` | 中英文文案与字体探测（`GAME_CJK_FONT` → 仓内字体 → 系统字体，缺字体回落英文） |
+
+### 5.4 其它支撑
+
+| 路径 | 作用 |
+|---|---|
+| `data/factions/first.toml` | 第一阵营条目表（MCV/建造厂/电厂/精炼/矿车/兵营/车厂/步兵/坦克） |
+| `data/maps/duel_64.toml` | 64×64 对称双人图（地形三层 + 矿脉 + 初始 MCV） |
+| `assets/audio/eva/*.wav` | EVA 播报音频（TTS 生成，见 `assets/audio/eva/README.md`） |
+| `tools/art/*.py` | 资产管线（软光栅 3D→2D、地形合成、UI 九宫格、音效合成），与 `art.rs` 参数镜像 |
+| `scripts/run_bot_match.sh` | 一键无头双 Bot 对局（host + 官方 AI + Python 示例），失败即非零退出 |
+| `docs/` | 设计真源、测试规约、交接、美术规范 |
+
+---
+
+## 6. 目录结构
+
+```
+.
+├── crates/
+│   ├── protocol/        # 线格式 / 定点 / 严格整数（契约层）
+│   ├── engine/          # 权威模拟 + 宿主（含 bin/headless、bin/tcp_host）
+│   ├── bot_sdk/         # 连接层（TCP + 内存）+ echo Bot（含 bin/echo_bot）
+│   └── client/          # macroquad 等轴客户端（零模拟逻辑）
+├── bots/
+│   ├── official/        # 官方 AI（进程外，公开协议）
+│   └── examples/        # python_miner / rust_echo（第三方接入样例）
+├── data/
+│   ├── factions/first.toml
+│   └── maps/duel_64.toml
+├── assets/audio/eva/    # EVA 播报音频
+├── tools/art/           # 程序化资产管线（Python）
+├── scripts/             # run_bot_match.sh 等
+├── docs/                # 设计真源 / 规约 / 交接 / 美术
+└── out/                 # 对局日志与截图产物（git 忽略）
+```
+
+---
+
+## 7. 数据、规则与确定性契约
+
+### 7.1 定点与刻度
+
+| 量 | 刻度 | 说明 |
+|---|---|---|
+| 坐标 | `COORD_SCALE = 1024` | 1 格 = 1024 定点单位（1/1024 格精度） |
+| 血量 | `HP_SCALE = 256` | 1 HP = 256 定点 |
+| 资金 | `MONEY_SCALE = 1` | 直接整数 |
+| 时间 | `tick_hz = 20` | 1 tick = 50ms（宿主实时节拍；`--speed` / `SetSpeed` 只改墙钟快慢） |
+
+线格式**只允许整数**：浮点字面量（含 `1.0`）与 `|v| > 2^53` 在反序列化阶段直接拒绝，
+Python/JS 对手不会因为双精度丢精度而悄悄失真。
+
+### 7.2 版本门禁（改了就升）
+
+| 门禁 | 位置 | 什么时候必须动 |
+|---|---|---|
+| `protocol` crate 版本 | `crates/protocol/Cargo.toml` | 线格式/枚举字段变更 |
+| `engine` crate 版本（= 握手 `engine_version`） | `crates/engine/Cargo.toml` | 规则语义变更 |
+| 哈希域 `DOMAIN`（`ra2-world-state-v11`） | `crates/engine/src/hash.rs` | 权威状态编码结构变更 |
+| `LOG_FORMAT`（= 2） | `crates/engine/src/log.rs` | 日志行格式变更 |
+| `ruleset`/`map` 哈希 | 由数据表派生 | 改 TOML 数值即变（旧日志自动拒载） |
+
+不匹配时的行为是**拒绝**而不是「尽力兼容」：握手拒连、日志拒载、回放拒跑。
+
+---
+
+## 8. 扩展指南
+
+- **加一张地图**：写 `data/maps/<name>.toml`（`walk`/`build`/`ore` 三层 + `[[initial]]`），
+  用 `--map` 指过去；`validate_map` 会检查初始实体合法性与「每席位 ≤ 1 建造手段」。
+- **加条目**：在 `data/factions/first.toml` 追加 `[[items]]`（`category` 决定生产语义，
+  `produces` 决定它是谁的生产前置，`is_conyard`/`can_deploy` 决定建造手段角色）。
+  改完记得全量重建（`ruleset_hash` 变了）。
+- **写第三方 Bot**：说 NDJSON（每行一个 JSON）、先握手再收观察，
+  `seq` 严格递增；参考 `bots/examples/python_miner`（纯标准库）或 `bots/examples/rust_echo`。
+- **加指令**：`protocol::CommandKind` 加变体 → `engine::hash::put_command` 补编码 →
+  `Engine::step` ① 派发 → 升 protocol/engine 版本 → 补 serde/确定性测试。
+- **改造型/数值**：只改数据表 + `Ruleset` 解析；不要把平衡数值写进代码。
+
+---
+
+## 9. v1 已知限制
+
+- **无单位间碰撞**：多选移动/围攻时由客户端分配不同落点、引擎分配不同攻击槽位，
+  但单位可以互相穿过（推挤/占位属后续机制）。
+- **无雾战**：观察面全图可见（`VisionState` 已预留，第一版恒全图）。
+- **无集结点**：`SetRally` 是协议预留、引擎无效果；新兵直接出现在生产建筑旁。
+- **放置无回执**：`Place` 被拒没有逐指令 ACK，客户端保留放置模式等待重试。
+- **AI 很弱**：官方 AI 只求「能采能造能推」，不做微操与侦查。
+- **音频降级**：无音频设备时静音，不影响模拟。
+- `backend/`、`frontend/` 是空目录（历史残留），与本项目无关。
+
+---
+
+MIT/Apache 未定；这是个人练习项目，玩法致敬 Westwood《命令与征服：红色警戒 2》，
+**不复刻其任何美术资源或名称**。
