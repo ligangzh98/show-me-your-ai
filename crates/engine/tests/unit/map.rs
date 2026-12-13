@@ -58,6 +58,7 @@ fn unit(id: u64, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity {
         attack_target: None,
         attack_cooldown: 0,
         auto_attack: false,
+        repairing: false,
         // 放置校验与部署态/矿车态无关；该 helper 构造的皆为「其它」类实体。
         deploy: None,
         miner: None,

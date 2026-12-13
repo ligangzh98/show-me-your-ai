@@ -400,6 +400,15 @@ pub fn draw_sidebar(
     l10n::text(font, &format!("{funds}"), x + 12.0, py + 84.0, 22.0, c(ACCENT));
 }
 
+/// 选中面板里的「维修 / 出售」按钮矩形（仅建筑显示）。
+pub fn selection_action_rects() -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+    let sh = screen_height();
+    let py = sh - 194.0; // 与 draw_selection_panel 的 py 保持一致
+    let repair = (12.0 + 8.0, py + 100.0, 132.0, 28.0);
+    let sell = (12.0 + 148.0, py + 100.0, 132.0, 28.0);
+    (repair, sell)
+}
+
 /// 左下选中面板。
 pub fn draw_selection_panel(
     obs: Option<&Observation>,
@@ -412,8 +421,8 @@ pub fn draw_selection_panel(
         return;
     }
     let sh = screen_height();
-    let (px, py) = (12.0, sh - 158.0);
-    panel(px, py, 292.0, 96.0, PANEL, false);
+    let (px, py) = (12.0, sh - 194.0);
+    panel(px, py, 292.0, 132.0, PANEL, false);
     let Some(obs) = obs else { return };
     let Some(e) = obs.entities.iter().find(|e| e.id == selection[0]) else {
         return;
@@ -432,6 +441,37 @@ pub fn draw_selection_panel(
         12.0,
         c(TEXT_DIM),
     );
+    // 建筑：维修 / 出售按钮（己方、已完成）
+    let is_building = def.category == ItemCategory::Building;
+    if is_building && e.owner == obs.you {
+        let (rr, sr) = selection_action_rects();
+        let repairing = e.repairing;
+        panel(rr.0, rr.1, rr.2, rr.3, if repairing { 0x2f4030 } else { 0x203026 }, true);
+        draw_rectangle_lines(
+            rr.0, rr.1, rr.2, rr.3, 1.5,
+            Color::new(0.35, 0.78, 0.45, 0.9),
+        );
+        let rlabel = if repairing {
+            if lang.zh() { "取消维修" } else { "STOP REPAIR" }
+        } else if lang.zh() {
+            "维修"
+        } else {
+            "REPAIR"
+        };
+        let rd = l10n::measure(font, rlabel, 14.0);
+        l10n::text(font, rlabel, rr.0 + (rr.2 - rd.width) / 2.0, rr.1 + 19.0, 14.0,
+            c(if repairing { 0x8ae09a } else { TEXT }));
+        panel(sr.0, sr.1, sr.2, sr.3, 0x2a1c1c, true);
+        draw_rectangle_lines(
+            sr.0, sr.1, sr.2, sr.3, 1.5,
+            Color::new(0.78, 0.35, 0.32, 0.9),
+        );
+        let slabel = if lang.zh() { "出售" } else { "SELL" };
+        let sd = l10n::measure(font, slabel, 14.0);
+        l10n::text(font, slabel, sr.0 + (sr.2 - sd.width) / 2.0, sr.1 + 19.0, 14.0,
+            Color::new(0.95, 0.62, 0.55, 0.98));
+    }
+
     if let Some(cv) = e.constructing {
         // 在建（MCV → 建造厂）：进度条 + 百分比（也解释了「刚展开时造不了」）
         let frac = if cv.total == 0 {
@@ -1039,6 +1079,7 @@ mod tests {
             pos_x: 0,
             pos_y: 0,
             hp: 1000,
+            repairing: false,
             constructing,
         }
     }

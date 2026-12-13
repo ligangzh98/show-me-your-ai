@@ -152,6 +152,9 @@ pub struct Entity {
     /// `武器 cooldown_ticks`，交战中（有 [`Self::attack_target`]）每 tick 递减 1、
     /// 归零方可再开火（脱离交战冻结）。
     pub attack_cooldown: u64,
+    /// **维修中**（建筑；权威字段、入状态哈希）：`true` = 每 tick 修复少量 HP
+    /// 并按修复量扣款（资金不足则暂停维修；满血自动结束）。
+    pub repairing: bool,
     /// 攻击目标来自**守备自动索敌**（而非玩家 `Attack` 指令）。
     /// `true` → 只在本方射程内开火，**不追击、不离开原位**；目标走出射程即放弃。
     /// `Attack` 指令设 `false`（有序追击）；`Move`/`Stop`/目标死亡清目标时一并清零。

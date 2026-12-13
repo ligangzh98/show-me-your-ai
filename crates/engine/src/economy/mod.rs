@@ -3,3 +3,4 @@
 pub mod mining;
 pub mod power;
 pub mod production;
+pub mod repair;

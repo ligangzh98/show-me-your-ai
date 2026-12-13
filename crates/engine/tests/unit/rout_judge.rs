@@ -76,6 +76,7 @@ fn ent(
         attack_target: None,
         attack_cooldown: 0,
         auto_attack: false,
+        repairing: false,
         deploy,
         miner: None,
     }

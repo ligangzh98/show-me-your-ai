@@ -123,6 +123,7 @@ fn ent(id: EntityId, owner: PlayerId, kind: ItemId, gx: i64, gy: i64, hp: i64) -
         attack_target: None,
         attack_cooldown: 0,
         auto_attack: false,
+        repairing: false,
         deploy: None,
         miner: None,
     }

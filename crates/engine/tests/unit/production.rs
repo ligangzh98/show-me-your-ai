@@ -92,6 +92,7 @@ fn ent(id: EntityId, owner: PlayerId, kind: ItemId, gx: i64, gy: i64) -> Entity 
         attack_target: None,
         attack_cooldown: 0,
         auto_attack: false,
+        repairing: false,
         deploy: None,
         miner: None,
     }
@@ -133,6 +134,65 @@ fn q(w: &WorldState, player: PlayerId, cat: ItemCategory) -> Vec<QueueEntry> {
 /// 充足档电力（单席位）。
 fn full_power() -> BTreeMap<PlayerId, PowerState> {
     BTreeMap::from([(0, PowerState { supply: 100, demand: 0 })])
+}
+
+// ===========================================================================
+// 建筑维修 / 出售
+// ===========================================================================
+
+/// 维修：每 tick 恢复 max/200 HP 并扣 `cost × heal / max`；断钱暂停；满血自动结束。
+/// 出售：立即移除并退 `cost × hp/max / 2`；他人建筑/非建筑一律拒绝。
+#[test]
+fn test_building_repair_and_sell() {
+    use engine::{apply_repair, apply_sell, tick_repairs};
+
+    let r = rules();
+    let mut w = world(
+        10_000,
+        vec![ent(1, 0, BARRACKS, 0, 0), ent(2, 1, BARRACKS, 4, 0)],
+    );
+    // 兵营 hp = 800；打到 100。
+    w.entities.get_mut(&1).unwrap().hp = 100;
+
+    apply_repair(&mut w, &r, 0, 1, true).expect("己方建筑可维修");
+    assert!(w.entities[&1].repairing, "进入维修状态");
+
+    // 1 tick：heal = 800/200 = 4；pay = 500×4/800 = 2。
+    let f0 = w.players[&0].funds;
+    tick_repairs(&mut w, &r);
+    assert_eq!(w.entities[&1].hp, 104, "每 tick 修复 max/200");
+    assert_eq!(w.players[&0].funds, f0 - 2, "按修复量扣款");
+
+    // 资金不足 → 暂停（不修不扣）。
+    w.players.get_mut(&0).unwrap().funds = 0;
+    tick_repairs(&mut w, &r);
+    assert_eq!(w.entities[&1].hp, 104, "断钱暂停维修");
+
+    // 有钱后继续，直到满血自动结束。
+    w.players.get_mut(&0).unwrap().funds = 100_000;
+    for _ in 0..400 {
+        tick_repairs(&mut w, &r);
+    }
+    assert_eq!(w.entities[&1].hp, 800, "修满");
+    assert!(!w.entities[&1].repairing, "满血自动结束维修");
+
+    // 他人建筑 / 非建筑：拒绝。
+    assert!(apply_repair(&mut w, &r, 0, 2, true).is_err(), "不能维修他人建筑");
+    assert!(apply_sell(&mut w, &r, 0, 2).is_err(), "不能出售他人建筑");
+    w.entities.insert(9, ent(9, 0, INFANTRY, 6, 0));
+    assert!(apply_sell(&mut w, &r, 0, 9).is_err(), "单位不可出售");
+
+    // 出售满血兵营：500 × 800/800 / 2 = 250。
+    let f = w.players[&0].funds;
+    apply_sell(&mut w, &r, 0, 1).expect("己方建筑可出售");
+    assert!(!w.entities.contains_key(&1), "出售即移除实体");
+    assert_eq!(w.players[&0].funds, f + 250, "退款 = 50% 折价");
+
+    // 折价按当前血量：半血兵营只退 125。
+    let mut w2 = world(0, vec![ent(3, 0, BARRACKS, 0, 0)]);
+    w2.entities.get_mut(&3).unwrap().hp = 400;
+    apply_sell(&mut w2, &r, 0, 3).expect("可出售");
+    assert_eq!(w2.players[&0].funds, 125, "半血 = 50% × 50%");
 }
 
 // ===========================================================================

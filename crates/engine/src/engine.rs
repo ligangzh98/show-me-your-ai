@@ -368,6 +368,8 @@ impl Engine {
         crate::deploy::tick_construction(&mut self.world, &self.rules);
         crate::economy::mining::tick_miners(&mut self.world, &self.rules);
         crate::economy::production::tick_production(&mut self.world, &self.rules, &power);
+        // 建筑维修（每 tick 修少量 HP、按修复量扣款；资金不足暂停）。
+        crate::economy::repair::tick_repairs(&mut self.world, &self.rules);
         self.power = Some(power);
         let _ = self.world.rng.next();
         self.world.tick += 1;
@@ -586,6 +588,14 @@ fn apply_command(
                 protocol::ProductionCategory::Vehicle => crate::ruleset::ItemCategory::Vehicle,
             };
             let _ = crate::economy::production::apply_cancel_production(world, rules, player, cat);
+        }
+        CommandKind::Repair { building, on } => {
+            let _ = crate::economy::repair::apply_repair(
+                world, rules, player, *building, *on,
+            );
+        }
+        CommandKind::Sell { building } => {
+            let _ = crate::economy::repair::apply_sell(world, rules, player, *building);
         }
         CommandKind::Place { item, at } => {
             let _ = crate::economy::production::apply_place(

@@ -43,6 +43,7 @@ pub use economy::power::{
 pub use economy::production::{
     apply_enqueue, apply_place, on_building_destroyed, tick_production,
 };
+pub use economy::repair::{apply_repair, apply_sell, tick_repairs};
 pub use engine::{Engine, EngineConfig, InitError, TickRecord};
 pub use hash::hash_state;
 pub use host::{

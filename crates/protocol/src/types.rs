@@ -86,6 +86,18 @@ pub enum CommandKind {
         #[serde(with = "crate::serde_int::strict_int")]
         permille: u64,
     },
+    /// **维修建筑**：`on = true` 开始/继续维修，`false` 取消。
+    /// 每 tick 修复少量 HP 并按修复量扣款（资金不足则暂停）；满血自动结束。
+    Repair {
+        #[serde(with = "crate::serde_int::strict_int")]
+        building: EntityId,
+        on: bool,
+    },
+    /// **出售建筑**：立即移除并按「造价 × 当前血量比例 × 50%」退款。
+    Sell {
+        #[serde(with = "crate::serde_int::strict_int")]
+        building: EntityId,
+    },
     /// 出兵集结点（设计预留）。**协议 v1 未实现**：引擎收到后无世界效果
     /// （不视为违规），M4/debt——勿在 v1 期待其生效。
     SetRally { at: GridPos },
@@ -151,6 +163,9 @@ pub struct EntityView {
     pub pos_y: i64,
     #[serde(with = "crate::serde_int::strict_int")]
     pub hp: i64,
+    /// 是否处于**维修中**（己方建筑；渲染层据此显示状态）。
+    #[serde(default)]
+    pub repairing: bool,
     /// 在建进度：`Some` = **正在施工未被使用**（MCV → 建造厂过渡态）；
     /// `None` = 完成态 / 普通单位。客户端据此禁产并显示施工进度条
     /// （施工中的建造厂**不能**作为生产前置——引擎侧同口径拒绝）。

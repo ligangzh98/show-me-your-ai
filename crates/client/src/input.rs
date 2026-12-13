@@ -492,6 +492,24 @@ impl UiState {
         }
     }
 
+    /// 维修/取消维修己方建筑（`on` = true 开始，false 取消）。
+    pub fn set_repair(&mut self, building: EntityId, on: bool) -> Vec<PlayerCommand> {
+        if self.spectator {
+            return Vec::new();
+        }
+        self.status = if on { "维修中（按修复量扣款）".into() } else { "已取消维修".into() };
+        vec![self.cmd(CommandKind::Repair { building, on })]
+    }
+
+    /// 出售己方建筑（退 50% 折价）。
+    pub fn sell(&mut self, building: EntityId) -> Vec<PlayerCommand> {
+        if self.spectator {
+            return Vec::new();
+        }
+        self.status = "出售建筑（退 50% 折价）".into();
+        vec![self.cmd(CommandKind::Sell { building })]
+    }
+
     /// 设置游戏速度（千分比，1000 = 1×）：只发一条 `SetSpeed`，宿主 pacing 生效。
     /// 旁观席位不发（只读）。
     pub fn set_speed(&mut self, permille: u64) -> Vec<PlayerCommand> {
@@ -1040,6 +1058,7 @@ mod tests {
             pos_x: cx * COORD_SCALE,
             pos_y: cy * COORD_SCALE,
             hp: 100 * 256,
+            repairing: false,
             constructing: None,
         }
     }

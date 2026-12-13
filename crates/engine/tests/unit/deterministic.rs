@@ -101,6 +101,7 @@ fn entity_alpha() -> Entity {
         attack_target: Some(3),
         attack_cooldown: 5,
         auto_attack: false,
+        repairing: false,
         deploy: Some(DeployState::BuildingComplete { from_item: 2 }),
         // 矿车态代表值（Task 10，真实行程版）：override/载量/目标矿格/目标精炼厂/阶段。
         miner: Some(MinerState {
@@ -127,6 +128,7 @@ fn entity_beta() -> Entity {
         attack_target: None,
         attack_cooldown: 0,
         auto_attack: false,
+        repairing: false,
         deploy: Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1 }),
         miner: None,
     }
@@ -635,7 +637,7 @@ fn test_log_cursor_not_in_world_hash() {
     let RngState(_rng_state) = rng;
     let _ = (tick, players, queues, map, pending_placement, next_entity_id);
     let e = entities.get(&3).unwrap();
-    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _, move_target: _, attack_target: _, attack_cooldown: _, deploy: _, miner: _ } = e;
+    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int, order: _, move_target: _, attack_target: _, attack_cooldown: _, deploy: _, miner: _, .. } = e;
     let MoveIntegrator { path_param: _, remainder: _ } = move_int;
 
     // 运行期：哈希只依赖世界状态本身
@@ -692,7 +694,7 @@ fn test_forbid_float_in_authoritative_state() {
         assert_no_float(&item);
     }
     for e in entities.values() {
-        let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _, move_target, attack_target, attack_cooldown, deploy, miner } = e;
+        let Entity { id, owner, kind, pos_x, pos_y, hp, move_int, order: _, move_target, attack_target, attack_cooldown, deploy, miner, .. } = e;
         assert_no_float(id);
         assert_no_float(owner);
         assert_no_float(kind);
@@ -824,6 +826,7 @@ fn runner(id: u64, x: i64, y: i64, target: Option<GridPos>) -> Entity {
         attack_target: None,
         attack_cooldown: 0,
         auto_attack: false,
+        repairing: false,
     }
 }
 

@@ -213,6 +213,7 @@ fn create_entity(
             attack_target: None,
             attack_cooldown: 0,
             auto_attack: false,
+            repairing: false,
             deploy: initial_deploy_state(item, def),
             miner: initial_miner_state(def),
         },

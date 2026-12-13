@@ -281,6 +281,7 @@ fn entity_view(e: &Entity, rules: &Ruleset) -> EntityView {
         pos_x: e.pos_x.0,
         pos_y: e.pos_y.0,
         hp: e.hp,
+        repairing: e.repairing,
         constructing,
     }
 }

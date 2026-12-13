@@ -808,6 +808,44 @@ async fn run(
 
         // 侧栏交互（页签 / 雷达 / 图标）——在借用 scene 之前处理，且**不**落到世界点击。
         let mut sidebar_consumed = false;
+        // 选中面板：建筑「维修 / 出售」按钮（面板在游戏区，必须在世界点击前消费）。
+        if is_mouse_button_pressed(MouseButton::Left) {
+            if let (Some(obs), Some(&id)) = (last_obs.as_ref(), ui.selection.first()) {
+                if let Some(e) = obs.entities.iter().find(|e| e.id == id) {
+                    let is_building = rules
+                        .items
+                        .get(&e.kind)
+                        .map(|d| d.category == engine::ruleset::ItemCategory::Building)
+                        .unwrap_or(false);
+                    if is_building && e.owner == ui.slot {
+                        let (mx, my) = mouse_position();
+                        let inside = |r: (f32, f32, f32, f32)| {
+                            mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3
+                        };
+                        let (rr, sr) = ui::selection_action_rects();
+                        if inside(rr) {
+                            for cmd in ui.set_repair(id, !e.repairing) {
+                                trace(&format!("→ 指令 seq {} {:?}", cmd.seq, cmd.kind));
+                                if let Some(a) = sfx.as_ref() {
+                                    a.sfx(&a.click);
+                                }
+                                let _ = net.cmd_tx.send(cmd);
+                            }
+                            sidebar_consumed = true;
+                        } else if inside(sr) {
+                            for cmd in ui.sell(id) {
+                                trace(&format!("→ 指令 seq {} {:?}", cmd.seq, cmd.kind));
+                                if let Some(a) = sfx.as_ref() {
+                                    a.sfx(&a.click);
+                                }
+                                let _ = net.cmd_tx.send(cmd);
+                            }
+                            sidebar_consumed = true;
+                        }
+                    }
+                }
+            }
+        }
         // 设置面板：打开时**优先**吃掉左键（面板外点击 = 关闭，不穿透到世界/侧栏）。
         let mut settings_consumed = false;
         if is_mouse_button_pressed(MouseButton::Left) && ui.settings_open {

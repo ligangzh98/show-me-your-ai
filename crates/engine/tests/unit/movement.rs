@@ -54,6 +54,7 @@ fn entity(id: EntityId, owner: u8, kind: u32, gx: i64, gy: i64) -> Entity {
         attack_target: None,
         attack_cooldown: 0,
         auto_attack: false,
+        repairing: false,
         deploy: None,
         miner: None,
     }
@@ -226,8 +227,9 @@ fn test_entity_move_fields_compile_pin() {
         attack_target: None,
         attack_cooldown: 0,
         auto_attack: false,
+        repairing: false,
     };
-    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int: _, order: _, deploy: _, miner: _, move_target: _, attack_target: _, attack_cooldown: _ } = &e;
+    let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int: _, order: _, deploy: _, miner: _, move_target: _, attack_target: _, attack_cooldown: _, .. } = &e;
     let _m = MapState { w: 1, h: 1, cells: vec![1], ore_amounts: Default::default() };
     let _ = Fixed(0);
 }

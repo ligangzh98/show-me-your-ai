@@ -64,6 +64,7 @@ fn ent(
         attack_target: None,
         attack_cooldown: 0,
         auto_attack: false,
+        repairing: false,
         deploy,
         // 放置/部署校验与矿车态无关；该 helper 构造的皆为「其它」类实体。
         miner: None,
