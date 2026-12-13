@@ -103,7 +103,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bot_sdk",
  "engine",
@@ -171,7 +171,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "engine"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "blake3",
  "bot_sdk",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "official"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bot_sdk",
  "engine",

@@ -1,7 +1,7 @@
 //! 官方 Bot 入口（**进程外、真实 TCP 公开协议**）：连接 → 握手逐字段校验 →
 //! 收 [`Observation`] → [`OfficialBot`] 大脑 → 发 [`PlayerCommand`]。
 //!
-//! 用法：`official --addr <host:port> --slot <u8> --map <map.toml>`
+//! 用法：`official --addr <host:port> --slot <u8> --map <map.toml> [--level weak|medium|master]`
 //!
 //! 公平性红线（设计反目标「官方在引擎内开挂」）：本入口与第三方 Bot 走
 //! **同一条** [`bot_sdk::connect`] 公开协议（NDJSON + 握手），`engine` 只用于
@@ -18,10 +18,10 @@ use bot_sdk::{connect, BotError};
 use engine::{load_data, ENGINE_VERSION};
 use protocol::{Handshake, Role, COORD_SCALE, HP_SCALE, MONEY_SCALE};
 
-use official::OfficialBot;
+use official::{AiLevel, OfficialBot};
 
 fn usage() -> &'static str {
-    "用法: official --addr <host:port> --slot <u8> --map <map.toml>"
+    "用法: official --addr <host:port> --slot <u8> --map <map.toml> [--level weak|medium|master]"
 }
 
 fn main() -> ExitCode {
@@ -29,6 +29,7 @@ fn main() -> ExitCode {
     let mut addr: Option<String> = None;
     let mut slot: Option<u8> = None;
     let mut map_path: Option<PathBuf> = None;
+    let mut level = AiLevel::Weak;
 
     let mut i = 0;
     while i < args.len() {
@@ -43,6 +44,10 @@ fn main() -> ExitCode {
                 }
             }
             ("--map", Some(v)) => map_path = Some(PathBuf::from(v)),
+            ("--level", Some(v)) => match AiLevel::parse(&v) {
+                Some(l) => level = l,
+                None => return fail(&format!("--level 需要 weak|medium|master: {v}")),
+            },
             _ => return fail(&format!("未知旗标或缺参数值: {flag}\n{}", usage())),
         }
         i += 2;
@@ -75,7 +80,8 @@ fn main() -> ExitCode {
     };
     eprintln!("[official] 席位 {slot} 已连接 {addr}（握手逐字段校验通过）");
 
-    let mut bot = OfficialBot::new(slot);
+    eprintln!("[official] 难度 {}", level.id());
+    let mut bot = OfficialBot::with_level(slot, level);
     loop {
         match conn.recv_obs() {
             Ok(Some(obs)) => {

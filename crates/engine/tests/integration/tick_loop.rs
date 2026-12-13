@@ -1172,17 +1172,20 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
     assert_capability_invariants(&e);
 
     // ⑥ 采矿闭环：自动寻矿 → 真实行程 → 采集 → 返精炼卸货 → 资金上涨（矿脉储量递减）。
-    //    矿车 8 tick/格：基地→矿 13 格 + 采集 20 tick + 回精炼 9 格 ≈ 196 tick/车，
-    //    跑 800 tick 足够 ≥3 车满载入账。
+    //    矿车 8 tick/格：基地→矿 13 格 + 采集 60 tick（capacity 300 / 每 tick 5）
+    //    + 回精炼 9 格 ≈ 236 tick/车；跑 1600 tick 足够 ≥3 车满载入账。
+    let cap = i64::from(
+        rules.items[&MINER].mine_ore.expect("矿车能力在数据表").capacity,
+    );
     let funds_before = e.world().players[&0].funds;
     let ore_before: u64 = e.world().map.ore_amounts.values().map(|&a| u64::from(a)).sum();
-    for _ in 0..800 {
+    for _ in 0..1_600 {
         e.step();
     }
     let funds_after = e.world().players[&0].funds;
     let mined = funds_after - funds_before;
-    assert!(mined >= 1_500, "采矿卸货入账：资金必须上涨（至少 3 车满载，实际 {mined}）");
-    assert_eq!(mined % 500, 0, "卸货按满载整车入账（capacity = 500 整数倍，实际 {mined}）");
+    assert!(mined >= 3 * cap, "采矿卸货入账：资金必须上涨（至少 3 车满载，实际 {mined}）");
+    assert_eq!(mined % cap, 0, "卸货按满载整车入账（capacity = {cap} 整数倍，实际 {mined}）");
     let ore_after: u64 = e.world().map.ore_amounts.values().map(|&a| u64::from(a)).sum();
     assert!(ore_after < ore_before, "矿脉储量必须递减（采集真发生）");
     assert_capability_invariants(&e);

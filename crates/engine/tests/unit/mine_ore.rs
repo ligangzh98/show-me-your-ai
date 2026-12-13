@@ -39,8 +39,9 @@ const REFINERY: ItemId = 4;
 const INFANTRY: ItemId = 8;
 
 /// 数据表口径（钉死 first.toml 的矿车能力值；改动 = 规则破坏性变更）。
-const CAPACITY: u32 = 500;
-const RATE: u32 = 25;
+/// 载量 300 / 每 tick 采 5 → 满载 60 tick（3 秒），矿车会在矿区停一会再走。
+const CAPACITY: u32 = 300;
+const RATE: u32 = 5;
 /// 矿车速度 128 Q10 = 0.125 格/tick → 正交 1 格 = 8 tick（真实行程断言口径）。
 const TICKS_PER_GRID: usize = 8;
 
@@ -433,11 +434,13 @@ fn test_miner_mine_with_target_resets_target_cell() {
 #[test]
 fn test_ore_reserve_depletes_and_stops_when_empty() {
     let r = rules();
-    // 矿格 (1,0)=30 与 (3,0)=10（均不足一车）；有精炼 (10,0) 但无满载 → 不应入账。
+    // 矿格 (1,0)=RATE+5 与 (3,0)=RATE（均不足一车）；有精炼 (10,0) 但无满载 → 不应入账。
+    let first_ore = RATE + 5;
+    let second_ore = RATE;
     let mut w = world(
         1_000,
         vec![miner_ent(1, 0, 0, 0), refinery_ent(2, 0, 10, 0)],
-        ore_of(&[((1, 0), 30), ((3, 0), 10)]),
+        ore_of(&[((1, 0), first_ore), ((3, 0), second_ore)]),
     );
     // 就近先采 (1,0)：首采 RATE 后剩 5。
     assert!(
@@ -446,12 +449,12 @@ fn test_ore_reserve_depletes_and_stops_when_empty() {
     );
     assert_eq!(miner_state(&w, 1).target_ore, Some((1, 0)), "就近取 (1,0)");
     tick_miners(&mut w, &r);
-    assert_eq!(w.map.ore_amounts[&(1, 0)], 5, "储量精确递减 30 → 5");
+    assert_eq!(w.map.ore_amounts[&(1, 0)], 5, "储量精确递减 {first_ore} → 5");
     assert_eq!(miner_state(&w, 1).load, RATE);
-    // 采空：30 → 0 即移除键（「0 = 无矿」语义），残余 5 全部入载。
+    // 采空：残余 5 全部入载后移除键（「0 = 无矿」语义）。
     tick_miners(&mut w, &r);
     assert!(!w.map.ore_amounts.contains_key(&(1, 0)), "采空即移除（储量归 0 = 无矿）");
-    assert_eq!(miner_state(&w, 1).load, 30, "首格残余 5 也入载（25 + 5）");
+    assert_eq!(miner_state(&w, 1).load, first_ore, "首格残余也入载（{RATE} + 5）");
     // 采空重定向下一矿格 (3,0)（真实行程走过去）。
     assert!(
         run_until(&mut w, &r, 100, |w| {
@@ -460,7 +463,7 @@ fn test_ore_reserve_depletes_and_stops_when_empty() {
         }),
         "采空必须改投下一矿格"
     );
-    tick_miners(&mut w, &r); // 采完 10
+    tick_miners(&mut w, &r); // 采完第二格
     // 全空 → 停采（Idle、无目标）。
     assert!(
         run_until(&mut w, &r, 30, |w| {
@@ -470,9 +473,9 @@ fn test_ore_reserve_depletes_and_stops_when_empty() {
         "全空必须停采"
     );
     let st = miner_state(&w, 1);
-    assert_eq!(st.load, 40, "总入载 = 总采量（25 + 5 + 10）");
+    assert_eq!(st.load, first_ore + second_ore, "总入载 = 总采量");
     assert!(w.map.ore_amounts.is_empty(), "矿脉全部采空");
-    // 停采 = 冻结：哈希不动、资金不动（40 < 500 无卸货）。
+    // 停采 = 冻结：哈希不动、资金不动（总载量 < capacity 无卸货）。
     let h = hash_state(&w);
     for _ in 0..20 {
         tick_econ(&mut w, &r);
@@ -626,19 +629,30 @@ fn test_real_map_ore_can_be_mined_out() {
     }
     // 采空后继续跑：矿车停采、矿量保持 0、已入账资金不再增长。
     assert!(ore_total(&engine) < 3_600, "采过矿后观察面储量必须减少");
+    // 矿量归零的那一 tick 可能还有一车满载在返程/卸货路上；先让末车卸完再断言冻结。
+    for _ in 0..400 {
+        engine.step();
+    }
     let funds_after_depletion = engine.world().players[&0].funds;
     for _ in 0..200 {
         engine.step();
     }
     assert!(engine.world().map.ore_amounts.is_empty(), "采空后不得再生（默认不再生）");
     assert_eq!(ore_total(&engine), 0, "采空后观察面矿列表为空（客户端此时全图无矿）");
-    assert_eq!(engine.world().players[&0].funds, funds_after_depletion, "采空后不得再入账");
+    assert_eq!(engine.world().players[&0].funds, funds_after_depletion, "末车卸完后不得再入账");
     assert!(funds_after_depletion > 0, "采空前必须已真实卸货入账（实际 {funds_after_depletion}）");
-    assert_eq!(funds_after_depletion, 7 * i64::from(CAPACITY), "缩小矿量 3600 = 7 车满载 + 余 100");
+    let total_ore = 3_600u32;
+    let full_loads = i64::from(total_ore / CAPACITY);
+    let leftover = total_ore % CAPACITY;
+    assert_eq!(
+        funds_after_depletion,
+        full_loads * i64::from(CAPACITY),
+        "缩小矿量 {total_ore} = {full_loads} 车满载 + 余 {leftover}"
+    );
     let miner = engine.world().entities[&2].miner.expect("矿车态存在");
     assert_eq!(miner.phase, MinerPhase::Idle, "采空后停采 Idle");
     assert_eq!((miner.target_ore, miner.target_refinery), (None, None), "采空后无目标");
-    assert_eq!(miner.load, 100, "末车不满载（未达 capacity 不返厂，载量保留）");
+    assert_eq!(miner.load, leftover, "末车不满载（未达 capacity 不返厂，载量保留）");
     // 真实行程：矿车位置已离开出生点（确实走过路，而非原地远程采集）。
     assert_ne!(
         (engine.world().entities[&2].pos_x, engine.world().entities[&2].pos_y),

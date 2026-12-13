@@ -903,6 +903,25 @@ fn test_cancel_production_refunds_and_frees_slot() {
 }
 
 
+/// 出兵点偏向地图中心：8×8 地图、兵营在 (1,1)，新兵应落在 (3,3)
+/// （旧字典序会落到左上角的 (0,0) 一带）。
+#[test]
+fn test_spawn_prefers_map_center() {
+    let r = rules();
+    let mut w = world(10_000, vec![ent(1, 0, BARRACKS, 1, 1)]);
+    w.map = MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() };
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("步兵入队");
+    for _ in 0..300 {
+        tick_production(&mut w, &r, &full_power());
+        if w.entities.len() > 1 {
+            break;
+        }
+    }
+    let inf = w.entities.values().find(|e| e.kind == INFANTRY).expect("步兵已出兵");
+    let cell = (inf.pos_x.0.div_euclid(COORD_SCALE), inf.pos_y.0.div_euclid(COORD_SCALE));
+    assert_eq!(cell, (3, 3), "出兵点应偏向地图中心（8×8 的中心方向）");
+}
+
 /// 出兵点：单位应出现在**对应生产建筑旁**的空位，而不是叠在建造厂身上。
 #[test]
 fn test_units_spawn_next_to_their_producer_not_on_conyard() {

@@ -218,8 +218,8 @@ fn test_rout_surviving_units_do_not_prevent_rout() {
 // 未放置建筑不否决 —— 附录用例 1
 // ===========================================================================
 
-/// `pending_placement`（已完成但未放置的建筑）：**尚未被摧毁**，放下去就有一栋，
-/// 因此否决 rout（新口径）。
+/// `pending_placement`（已完成但未放置的建筑）**不否决 rout**：
+/// 它不在场上、不可被摧毁，若算活命就能故意不放置拖 timeout。
 #[test]
 fn test_unplaced_completed_building_does_not_veto_rout() {
     let r = rules();
@@ -228,8 +228,8 @@ fn test_unplaced_completed_building_does_not_veto_rout() {
     w.pending_placement.push((0, WAR_FACTORY));
     w.pending_placement.push((0, POWER_PLANT));
     assert!(
-        has_build_means(&w, &r, 0),
-        "已完成未放置的建筑尚未被摧毁，不判输"
+        !has_build_means(&w, &r, 0),
+        "已完成未放置的建筑不可被摧毁，不能否决 rout（防故意拖延）"
     );
 }
 

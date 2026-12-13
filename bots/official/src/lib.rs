@@ -41,23 +41,85 @@ pub mod items {
 
 use items::*;
 
-/// 建造顺序（决议 1：电厂→精炼→兵营→车厂；条目 + 造价，`first.toml` 口径）。
-/// 顺序串行：前一建筑**放置完成**才发下一个 `Build`（建筑队列本就串行推进，
-/// 串行发令不损失吞吐，且资金确认启发式只在无矿车收入的阶段才精确）。
-/// 建造序（条目, 造价, **需要累计多少栋**）。
+/// 官方 AI 难度。默认 [`AiLevel::Weak`]；菜单 / `official --level` 可选。
 ///
-/// 弱 AI 只建一座电厂：精炼 60 + 兵营 30 + 车厂 60 = 150 耗电 > 100 供电，
-/// 会落到低电档（生产变慢但仍能推进，且不阻塞自救）——这是刻意接受的「弱」，
-/// 不是 bug（平衡数据见 `data/factions/first.toml`）。
-const BUILD_ORDER: [(ItemId, i64, u64); 4] = [
-    (POWER_PLANT, 600, 1),
-    (REFINERY, 2000, 1),
-    (BARRACKS, 500, 1),
-    (WAR_FACTORY, 2000, 1),
-];
+/// 三档共享同一套「观察 → 指令」公开协议，只改**建造序 / 经济目标 / 推线阈值 /
+/// 目标选择**，不碰引擎、不额外读状态——公平性红线不破。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiLevel {
+    Weak,
+    Medium,
+    Master,
+}
 
-/// 矿车目标数量（经济底线；训练优先于军备）。
-const MINER_TARGET: usize = 2;
+impl Default for AiLevel {
+    fn default() -> Self {
+        AiLevel::Weak
+    }
+}
+
+impl AiLevel {
+    /// 命令行 / 菜单 ID（`weak` / `medium` / `master`）。
+    pub fn id(self) -> &'static str {
+        match self {
+            AiLevel::Weak => "weak",
+            AiLevel::Medium => "medium",
+            AiLevel::Master => "master",
+        }
+    }
+
+    /// 解析命令行值。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "weak" => Some(AiLevel::Weak),
+            "medium" => Some(AiLevel::Medium),
+            "master" => Some(AiLevel::Master),
+            _ => None,
+        }
+    }
+
+    /// 建造序（条目, 造价, **累计需要多少栋**）。顺序串行：前一栋放置完成才发
+    /// 下一个 `Build`（建筑队列单槽，串行发令不损失吞吐）。
+    ///
+    /// **三档共享核心建造序**：两座电厂（在车厂耗电落地前补第二座）、精炼、兵营、
+    /// 车厂——先保证不低电、能出兵。难度差异不靠“多盖房子拖死自己”，而是：
+    /// 矿车数量（2/3/4）、推线阈值（3/4/5）、是否优先打敌方作战单位。
+    fn build_order(self) -> &'static [(ItemId, i64, u64)] {
+        &[
+            (POWER_PLANT, 600, 1),
+            (REFINERY, 2000, 1),
+            (BARRACKS, 500, 1),
+            (POWER_PLANT, 600, 2),
+            (WAR_FACTORY, 2000, 1),
+            // 冗余一座：被对手打掉一座电厂后仍不至于低电拖慢生产。
+            (POWER_PLANT, 600, 3),
+        ]
+    }
+
+    /// 矿车目标数量（经济底线；训练优先于军备）。
+    fn miner_target(self) -> usize {
+        match self {
+            AiLevel::Weak => 2,
+            AiLevel::Medium => 3,
+            AiLevel::Master => 4,
+        }
+    }
+
+    /// 攒够多少陆军才推线。
+    fn push_min(self) -> usize {
+        match self {
+            AiLevel::Weak => 3,
+            AiLevel::Medium => 4,
+            AiLevel::Master => 5,
+        }
+    }
+
+    /// 中/大师优先把敌人的**作战单位**作为 Attack 目标（弱版只打最近实体）。
+    fn prefer_units(self) -> bool {
+        self != AiLevel::Weak
+    }
+}
+
 /// 矿车造价（`first.toml`）。
 const MINER_COST: i64 = 1400;
 /// 步兵 / 载具造价（`first.toml`）。
@@ -75,22 +137,17 @@ const PLACE_MAX: u32 = 40;
 const EST_MARGIN: u64 = 5;
 /// Train 节流（tick/条）。
 const TRAIN_EVERY: u64 = 20;
-/// 推进触发的最小队容与刷新间隔（tick）。
-const PUSH_MIN: usize = 3;
+/// 推进刷新间隔（tick）。
 const PUSH_REFRESH: u64 = 250;
 /// 部署重试间隔（tick；部署被地形拒时重试）。
 const DEPLOY_RETRY: u64 = 40;
 
-/// 单阶段建造状态（弱 AI 的局部生产模型——观察面虽已含己方生产队列/完成未放置
-/// （Task 22 协议补全），官方 Bot 仍按「资金扣款确认 + 完成时间估算 + 实体出现
-/// 收敛」推断，与客户端历史上采用的本地队列账口径一致；不依赖服务端进度）。
+/// 单阶段建造状态（官方 AI 的局部生产模型——观察面已含己方生产队列/完成未放置，
+/// 但状态机仍按「确认入队 → pending 出现即放置 → 实体出现收敛」推进）。
 #[derive(Debug)]
 struct BuildStage {
     /// 已发 `Build` 的 tick（`None` = 未发/被拒已清零）。
     sent_at: Option<u64>,
-    /// 发 `Build` 那一帧的己方资金（确认扣款用：本阶段前无矿车收入，
-    /// 扣款是唯一资金变化）。
-    funds_then: i64,
     /// 扣款已被观察到 = 生产中。
     confirmed: bool,
     /// 生产完成估算 tick（满速 = 造价 tick；低电 ×4 = 生产地板 250‰ 口径）。
@@ -104,7 +161,6 @@ impl BuildStage {
     fn fresh() -> Self {
         BuildStage {
             sent_at: None,
-            funds_then: 0,
             confirmed: false,
             ready_est: 0,
             place_attempts: 0,
@@ -116,6 +172,7 @@ impl BuildStage {
 /// 官方 AI 大脑（**零 `engine` 依赖**：只看 [`Observation`]、只发 [`PlayerCommand`]）。
 pub struct OfficialBot {
     player: PlayerId,
+    level: AiLevel,
     seq: u64,
     /// 建造阶段游标（`0..BUILD_ORDER.len()`；全部落地后只出兵推进）。
     stage: usize,
@@ -134,9 +191,16 @@ pub struct OfficialBot {
 }
 
 impl OfficialBot {
+    /// 默认弱版（保持既有调用点 / 默认开局手感）。
     pub fn new(player: PlayerId) -> OfficialBot {
+        OfficialBot::with_level(player, AiLevel::Weak)
+    }
+
+    /// 指定难度构造（菜单 / `official --level` 用）。
+    pub fn with_level(player: PlayerId, level: AiLevel) -> OfficialBot {
         OfficialBot {
             player,
+            level,
             seq: 0,
             stage: 0,
             st: BuildStage::fresh(),
@@ -188,10 +252,11 @@ impl OfficialBot {
     /// 建造链：探测 `Build`（资金按价扣除确认）→ 到点环绕基地试 `Place`
     /// （实体出现收敛进下一阶段）。
     fn tick_build(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
-        if self.stage >= BUILD_ORDER.len() {
+        let order = self.level.build_order();
+        if self.stage >= order.len() {
             return;
         }
-        let (item, cost, need) = BUILD_ORDER[self.stage];
+        let (item, cost, need) = order[self.stage];
         // 已放置到**需求栋数** → 进下一阶段（阶段状态清零）。
         if counts.get(item) >= need {
             self.stage += 1;
@@ -212,7 +277,6 @@ impl OfficialBot {
                 if obs.tick >= self.st.next_action && has_conyard && funds >= cost {
                     out.push(self.cmd(obs.tick, CommandKind::Build { item }));
                     self.st.sent_at = Some(obs.tick);
-                    self.st.funds_then = funds;
                     self.st.next_action = obs.tick + PROBE_EVERY;
                 }
             }
@@ -270,9 +334,14 @@ impl OfficialBot {
             obs.production.iter().any(|q| q.category == ProductionCategory::Infantry);
         let vehicle_busy =
             obs.production.iter().any(|q| q.category == ProductionCategory::Vehicle);
+        let miner_target = self.level.miner_target() as u64;
+        let army = counts.get(INFANTRY) + counts.get(VEHICLE);
+        // 前 2 台矿车优先；之后先攒 6 个兵再看经济，避免中/大师档把资金全压在
+        // 矿车上、被弱版的早期 3 兵推线直接打死。
+        let miner_goal = if army < 6 { miner_target.min(2) } else { miner_target };
         // ① 矿车（Train Vehicle：战车工厂产载具类）。
         if counts.get(WAR_FACTORY) > 0
-            && counts.get(MINER) < MINER_TARGET as u64
+            && counts.get(MINER) < miner_goal
             && !vehicle_busy
             && funds >= MINER_COST + 200
         {
@@ -280,9 +349,8 @@ impl OfficialBot {
             self.next_train = obs.tick + TRAIN_EVERY;
             return;
         }
-        // ② 军备：矿车未满编前留足矿车预算（reserve），满编后正常攒。
-        let reserve = if counts.get(MINER) < MINER_TARGET as u64 { MINER_COST * 2 } else { 800 };
-        let army = counts.get(INFANTRY) + counts.get(VEHICLE);
+        // ② 军备：矿车未达当前目标前留足矿车预算（reserve），达标后正常攒。
+        let reserve = if counts.get(MINER) < miner_goal { MINER_COST * 2 } else { 800 };
         let (item, cost, ok) = if army % 2 == 0 {
             (INFANTRY, INFANTRY_COST, counts.get(BARRACKS) > 0 && !infantry_busy)
         } else {
@@ -303,15 +371,27 @@ impl OfficialBot {
             .filter(|e| e.owner == self.player && (e.kind == INFANTRY || e.kind == VEHICLE))
             .map(|e| e.id)
             .collect();
-        if counts.get(INFANTRY) + counts.get(VEHICLE) < PUSH_MIN as u64 {
+        if counts.get(INFANTRY) + counts.get(VEHICLE) < self.level.push_min() as u64 {
             self.push_target = None;
             return;
         }
         let anchor = self.last_enemy.unwrap_or_else(|| self.base_anchor(obs));
-        let enemy = obs
-            .entities
+        // 中/大师：优先锁定敌方**作战单位**（步兵/载具），没有单位才打建筑/矿车；
+        // 弱版维持「最近的实体」。
+        let enemies: Vec<&EntityView> =
+            obs.entities.iter().filter(|e| e.owner != self.player).collect();
+        let army_enemies: Vec<&EntityView> = enemies
             .iter()
-            .filter(|e| e.owner != self.player)
+            .copied()
+            .filter(|e| e.kind == INFANTRY || e.kind == VEHICLE)
+            .collect();
+        let pool: &[&EntityView] = if self.level.prefer_units() && !army_enemies.is_empty() {
+            &army_enemies
+        } else {
+            &enemies
+        };
+        let enemy = pool
+            .iter()
             .min_by_key(|e| {
                 (e.pos_x - i64::from(anchor.0) * COORD_SCALE).abs()
                     + (e.pos_y - i64::from(anchor.1) * COORD_SCALE).abs()
@@ -414,4 +494,45 @@ fn grid_of(e: &EntityView) -> (i32, i32) {
         (e.pos_x.div_euclid(COORD_SCALE)) as i32,
         (e.pos_y.div_euclid(COORD_SCALE)) as i32,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 三档都必须在本方建筑需求超过供电前补到足够电厂（弱版也不得长期低电）。
+    #[test]
+    fn all_levels_build_enough_power() {
+        for level in [AiLevel::Weak, AiLevel::Medium, AiLevel::Master] {
+            let mut supply = 0i64;
+            let mut demand = 0i64;
+            for (item, _, _) in level.build_order() {
+                match *item {
+                    POWER_PLANT => supply += 100,
+                    REFINERY => demand += 60,
+                    BARRACKS => demand += 30,
+                    WAR_FACTORY => demand += 60,
+                    _ => {}
+                }
+            }
+            assert!(
+                supply >= demand,
+                "{} 档建造序供电不足：supply={supply} demand={demand}",
+                level.id()
+            );
+        }
+    }
+
+    #[test]
+    fn levels_increase_economy_and_army_thresholds() {
+        assert!(AiLevel::Weak.miner_target() < AiLevel::Medium.miner_target());
+        assert!(AiLevel::Medium.miner_target() < AiLevel::Master.miner_target());
+        assert!(AiLevel::Weak.push_min() < AiLevel::Medium.push_min());
+        assert!(AiLevel::Medium.push_min() < AiLevel::Master.push_min());
+        assert!(!AiLevel::Weak.prefer_units());
+        assert!(AiLevel::Medium.prefer_units() && AiLevel::Master.prefer_units());
+        assert_eq!(AiLevel::default(), AiLevel::Weak);
+        assert_eq!(AiLevel::parse("master"), Some(AiLevel::Master));
+        assert_eq!(AiLevel::parse("bogus"), None);
+    }
 }

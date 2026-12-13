@@ -99,7 +99,7 @@ category = "vehicle"
 can_deploy = false
 produces_conyard = false
 is_conyard = false
-mine_ore = { capacity = 500, amount_per_tick = 25 }
+mine_ore = { capacity = 300, amount_per_tick = 5 }
 
 [[items]]
 id = 6

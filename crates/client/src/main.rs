@@ -501,6 +501,8 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
                 .arg("0")
                 .arg("--map")
                 .arg(&map_arg)
+                .arg("--level")
+                .arg(launch.ai_level.cli())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .spawn()

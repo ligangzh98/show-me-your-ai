@@ -41,9 +41,10 @@ cargo build --release --workspace
 scripts/play.sh
 ```
 
-打开**启动器菜单**：选地图 / 对手（官方 AI 或 Python 第三方示例）/ 种子 / 初始速度 →
-点「开始游戏」。启动器会用子进程拉起 `tcp_host` 与对手 Bot（端口自动挑选、日志落
-`out/matches/`），自己作为席位 1 连入，无需记参数。
+打开**启动器菜单**：选地图 / 对手（官方 AI 或 Python 第三方示例）/ 官方 AI 难度
+（弱 / 中 / 大师，默认弱）/ 种子 / 初始速度 → 点「开始游戏」。启动器会用子进程拉起
+`tcp_host` 与对手 Bot（端口自动挑选、日志落 `out/matches/`），自己作为席位 1 连入，
+无需记参数。
 
 ```bash
 scripts/play.sh --quick   # 跳过菜单：第一张地图 / 官方 AI / 随机种子 / 1×
@@ -58,8 +59,8 @@ scripts/play.sh --quick   # 跳过菜单：第一张地图 / 官方 AI / 随机�
 target/release/tcp_host --listen 127.0.0.1:9116 --seats 2 --seed 7 --ticks 24000 \
   --log out/m.ndjson --map data/maps/duel_64.toml --speed 1 &
 
-# ② 官方 AI（席位 0）
-target/release/official --addr 127.0.0.1:9116 --slot 0 --map data/maps/duel_64.toml &
+# ② 官方 AI（席位 0；--level weak|medium|master，缺省 weak）
+target/release/official --addr 127.0.0.1:9116 --slot 0 --map data/maps/duel_64.toml --level weak &
 
 # ③ 人类客户端（席位 1）
 target/release/client --connect 127.0.0.1:9116 --slot 1 --map data/maps/duel_64.toml
@@ -73,6 +74,7 @@ target/release/client --embedded --map data/maps/duel_64.toml
 
 # 一键双 Bot 无头对局（host + 官方 AI + Python 示例），产物在 out/botmatch
 scripts/run_bot_match.sh
+AI_LEVEL=master scripts/run_bot_match.sh   # 官方 AI 难度：weak / medium / master
 ```
 
 ### 1.4 键位
@@ -305,7 +307,7 @@ graph TD
 | `crates/engine` | **权威核心** | 世界状态、tick 循环、经济/战斗/部署/裁决、状态哈希、指令日志与回放、会话边界、无头宿主与 TCP 宿主 |
 | `crates/bot_sdk` | 接入层 | 真实 TCP 连接（NDJSON 成帧 + 握手）与内存直连（测试主路径）、最小 echo Bot |
 | `crates/client` | 表现层 | macroquad 等轴渲染、输入映射、RA 风格 UI、中文 l10n、EVA 播报与音效（**零模拟逻辑**） |
-| `bots/official` | 参考 AI | 弱但完整的官方 AI：部署 → 造电厂/精炼/兵营/车厂 → 矿车 → 攒兵推线；进程外、走公开协议 |
+| `bots/official` | 参考 AI | 三档难度的官方 AI（弱/中/大师）：部署 → 电厂/精炼/兵营/车厂 → 矿车 → 攒兵推线；进程外、走公开协议 |
 | `bots/examples/*` | 第三方样例 | `python_miner`（纯标准库跨语言）、`rust_echo`（最小 Rust Bot） |
 
 ### 5.2 engine 内部
@@ -325,7 +327,7 @@ graph TD
 | `combat.rs` | 射程/冷却/伤害定点结算、显式 `Attack` 追击（外围槽位分配）、守备自动索敌只原地还击、有序攻击先打射程内近敌、同 tick 射击收集后统一扣血（同时结算）、死亡处置（先退款再移除） |
 | `deploy.rs` | MCV ↔ 建造厂状态机：部署 → 在建（施工进度）→ 完成 / 取消回退 / 被击毁 |
 | `economy/` | `power`（供需与生产速度）、`production`（队列/渐进扣款/**多生产建筑加速**/主厂出兵/放置/退款）、`mining`（矿车自动采集）、`repair`（建筑维修 / 出售退款） |
-| `verdict/` | **唯一权威裁决**：击溃谓词 `has_build_means`（无任何建筑且无可部署基地车）+ 决策表（resign/disconnect/rout/timeout、双败平局、超时计分） |
+| `verdict/` | **唯一权威裁决**：击溃谓词 `has_build_means`（无任何建筑且无可部署基地车；**已完成未放置的建筑不否决**）+ 决策表（resign/disconnect/rout/timeout、双败平局、超时计分） |
 | `host.rs` | 无头宿主装配 `run_headless`、`load_data`、`game_meta`、`ENGINE_VERSION` |
 | `tcp_host.rs` | TCP 宿主：握手/席位线程/事件通道/逐 tick 推帧/动态倍速（`SetSpeed`） |
 | `rng.rs` | 确定性 RNG（seed 入状态） |
@@ -416,14 +418,25 @@ Python/JS 对手不会因为双精度丢精度而悄悄失真。
 - **全局生产速率 2×**（引擎常量 `PRODUCTION_RATE_PERMILLE = 2000`）：600 造价的电厂
   ≈ 300 tick（1× 下 15 秒）建好，再乘电力/多工厂倍率。
 
-### 7.3 矿车矿区记忆
+### 7.3 矿车矿区记忆与采集节奏
 
+- 矿车 `mine_ore = { capacity = 300, amount_per_tick = 5 }`：**满载 60 tick（20 Hz 下 3 秒）**，
+  到矿区不会“秒采”，会停留一段时间再返厂；载量越小、采集越慢，采矿车数量与路线更重要。
 - `Mine { target: Some(cell) }`（客户端：选中矿车点矿格）指定的矿区会**记住**：
   满载回精炼卸货后，下一趟回**同一矿格**继续采（不是重新挑最近的矿）；
   只有该格采空或不可达时，才丢弃旧目标、改投最近的矿格。
 - `Mine { target: None }`（恢复自动）或 `Move`/`Stop`（接管）会清掉这个记忆。
 
-### 7.4 建筑维修 / 出售 / 主生产建筑
+### 7.4 官方 AI 难度
+
+- 启动器菜单「对手」右侧可切换 **弱 / 中 / 大师**（默认弱）；等价命令行
+  `official --level weak|medium|master`。
+- 三档共用核心建造序：两座电厂（车厂耗电落地前补上）+ 精炼 + 兵营 + 车厂 +
+  第三座冗余电厂——保证全程不因低电拖慢生产（电厂被打掉一座仍有余量）。
+- 差异只在经济/军事参数：矿车目标 **2 / 3 / 4**、推线阈值 **3 / 4 / 5**、
+  中/大师优先把敌方**作战单位**作为目标（弱版只打最近实体）。
+
+### 7.5 建筑维修 / 出售 / 主生产建筑
 
 - **维修**（选中己方已完成建筑 → 「维修」）：每 tick 修复 `max_hp / 200`（至少 1 HP），
   按修复量扣 `cost × heal / max_hp`；**资金不足暂停**（不修不扣），修满自动结束。
@@ -433,7 +446,7 @@ Python/JS 对手不会因为双精度丢精度而悄悄失真。
   从主厂旁出兵；主厂被卖 / 被拆后自动回退到同类最早一栋。
 - `Entity::repairing` 与 `WorldState::primary_producer` 都是**权威状态**、入状态哈希。
 
-### 7.5 版本门禁（改了就升）
+### 7.6 版本门禁（改了就升）
 
 | 门禁 | 位置 | 什么时候必须动 |
 |---|---|---|
@@ -475,8 +488,8 @@ Python/JS 对手不会因为双精度丢精度而悄悄失真。
 - **守备自动索敌不追击**：空闲且有武器的单位只打**射程内**最近的敌人（不移动、不追）；
   目标走出射程就放弃，下一波进入射程再自动开火。显式 `Attack` 仍会追击。
 - **放置无回执**：`Place` 被拒没有逐指令 ACK，客户端保留放置模式等待重试。
-- **AI 很弱**：官方 AI 只求「能采能造能推」，不做微操与侦查；且只建一座电厂，
-  四座建筑耗电 150 > 100，长期低电（生产实际约 0.5×）——这是刻意的「弱」，不是 bug。
+- **AI 仍不做微操/侦查**：三档都只求「能采能造能推」；弱版是最少农民、最早推线，
+  中/大师增加矿车并优先攻击敌方作战单位。
 - **音频降级**：无音频设备时静音，不影响模拟。
 - `backend/`、`frontend/` 是空目录（历史残留），与本项目无关。
 

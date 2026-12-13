@@ -34,6 +34,8 @@ PY
 fi
 SEED="${SEED:-7}"
 TICKS="${TICKS:-24000}"
+# AI_LEVEL=weak|medium|master：官方 AI 难度（缺省弱版）。
+AI_LEVEL="${AI_LEVEL:-weak}"
 # SPEED=<倍率>：按实时节拍观战（如 SPEED=6 = 6 倍速）；不设则 --fast 不限速跑完。
 SPEED="${SPEED:-}"
 MAP="data/maps/duel_64.toml"
@@ -153,7 +155,7 @@ fi
 
 echo "[run_bot_match] official slot 0 / python slot 1"
 "$ROOT/target/release/official" \
-  --addr "127.0.0.1:$PORT" --slot 0 --map "$MAP" >"$OFF_LOG" 2>&1 &
+  --addr "127.0.0.1:$PORT" --slot 0 --map "$MAP" --level "$AI_LEVEL" >"$OFF_LOG" 2>&1 &
 OFF_PID=$!
 python3 bots/examples/python_miner/main.py \
   --addr "127.0.0.1:$PORT" --slot 1 --meta "$META" >"$PY_LOG" 2>&1 &

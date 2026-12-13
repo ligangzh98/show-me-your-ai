@@ -50,12 +50,50 @@ impl Opponent {
     }
 }
 
+/// 官方 AI 难度（仅对 [`Opponent::OfficialAi`] 生效）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AiLevel {
+    Weak,
+    Medium,
+    Master,
+}
+
+impl AiLevel {
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (AiLevel::Weak, true) => "弱",
+            (AiLevel::Weak, false) => "WEAK",
+            (AiLevel::Medium, true) => "中",
+            (AiLevel::Medium, false) => "MEDIUM",
+            (AiLevel::Master, true) => "大师",
+            (AiLevel::Master, false) => "MASTER",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            AiLevel::Weak => AiLevel::Medium,
+            AiLevel::Medium => AiLevel::Master,
+            AiLevel::Master => AiLevel::Weak,
+        }
+    }
+
+    pub fn cli(self) -> &'static str {
+        match self {
+            AiLevel::Weak => "weak",
+            AiLevel::Medium => "medium",
+            AiLevel::Master => "master",
+        }
+    }
+}
+
 /// 菜单产出的开局参数（全部会变成子进程命令行参数）。
 pub struct Launch {
     pub map: PathBuf,
     pub seed: u64,
     pub speed_permille: u64,
     pub opponent: Opponent,
+    pub ai_level: AiLevel,
     pub port: u16,
     pub log_path: PathBuf,
 }
@@ -183,6 +221,7 @@ pub fn default_launch() -> Launch {
         seed,
         speed_permille: 1000,
         opponent: Opponent::OfficialAi,
+        ai_level: AiLevel::Weak,
         port: pick_port(),
         log_path: log_path_for(seed),
     }
@@ -199,6 +238,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         .position(|p| p.file_stem().and_then(|s| s.to_str()) == Some("field_96"))
         .unwrap_or(0);
     let mut opponent = Opponent::OfficialAi;
+    let mut ai_level = AiLevel::Weak;
     let mut seed = random_seed();
     let mut speed_idx: usize = 1; // 1×
     let port = pick_port();
@@ -265,11 +305,40 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
 
         // ② 对手
         l10n::text(font, if zh { "对手" } else { "OPPONENT" }, lx, ry + 24.0, 15.0, art::c(TEXT));
-        if button(font, (cx, ry + 2.0, 250.0, 30.0), opponent.label(zh), true, 15.0, mx, my, pressed) {
+        if button(font, (cx, ry + 2.0, 160.0, 30.0), opponent.label(zh), true, 15.0, mx, my, pressed) {
             opponent = opponent.cycle();
         }
-        let hint = if zh { "点一下切换" } else { "click to switch" };
-        l10n::text(font, hint, cx + 262.0, ry + 23.0, 12.5, art::c(DIM));
+        let level_on = opponent == Opponent::OfficialAi;
+        let level_txt = if level_on {
+            if zh {
+                format!("等级 {}", ai_level.label(zh))
+            } else {
+                format!("LEVEL {}", ai_level.label(zh))
+            }
+        } else {
+            if zh { "等级 —" } else { "LEVEL —" }.to_string()
+        };
+        if button(
+            font,
+            (cx + 168.0, ry + 2.0, 140.0, 30.0),
+            &level_txt,
+            level_on,
+            14.0,
+            mx,
+            my,
+            pressed,
+        ) && level_on
+        {
+            ai_level = ai_level.cycle();
+        }
+        let hint = if level_on {
+            if zh { "点一下切换" } else { "click to switch" }
+        } else if zh {
+            "仅官方 AI"
+        } else {
+            "official AI only"
+        };
+        l10n::text(font, hint, cx + 318.0, ry + 23.0, 12.5, art::c(DIM));
         ry += rowh;
 
         // ③ 种子
@@ -404,6 +473,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
                 seed,
                 speed_permille: crate::ui::SPEED_STEPS[speed_idx],
                 opponent,
+                ai_level,
                 port,
                 log_path: log_path_for(seed),
             });

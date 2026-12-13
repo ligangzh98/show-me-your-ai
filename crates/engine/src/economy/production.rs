@@ -158,7 +158,8 @@ fn cell_free(world: &WorldState, rules: &Ruleset, x: i64, y: i64, fw: i64, fh: i
 /// v1 语义（修正「所有单位叠在建造厂身上」的旧占位）：
 /// - 步兵 → 兵营旁；载具/矿车 → 战车工厂旁（`produces` 匹配的最小 `EntityId`）；
 /// - 找不到对应生产建筑 → 退回该席位最小 `EntityId` 实体旁（防御性兜底）；
-/// - 环扫半径 1..=`SPAWN_RADIUS`，`dx/dy` 字典序，先命中先用；
+/// - 环扫半径 1..=`SPAWN_RADIUS`；在第一个有空格子的环上取**离地图中心最近**
+///   的格（点对称地图镜像公平；等距按 `(y, x)` 确定性收口）；
 /// - 全占满 → 退回生产建筑锚点格（叠放；不报错，保持旧兜底语义）。
 const SPAWN_RADIUS: i64 = 6;
 
@@ -186,7 +187,12 @@ fn spawn_cell(
         });
     let Some((px, py, (pfw, pfh))) = anchor else { return (0, 0) };
 
+    // 出兵点偏向**地图中心**：在「第一个有空格」的环上，取离地图中心最近的格
+    // （等距按 (y, x) 确定性收口）。点对称地图上两家基地的出兵点因此镜像对称，
+    // 不再因为「都往屏幕左上/右下扫」而产生先手差异。
+    // 世界地图为 0×0（测试夹具的无界地图）时退化为旧的字典序环扫。
     for r in 1..=SPAWN_RADIUS {
+        let mut best: Option<((i64, i64, i64), (i64, i64))> = None;
         for dy in -r..(pfh + r) {
             for dx in -r..(pfw + r) {
                 let on_border = dx == -r || dy == -r || dx == pfw + r - 1 || dy == pfh + r - 1;
@@ -194,13 +200,36 @@ fn spawn_cell(
                     continue;
                 }
                 let (cx, cy) = (px + dx, py + dy);
-                if cell_free(world, rules, cx, cy, fw, fh) {
-                    return (cx, cy);
+                if !cell_free(world, rules, cx, cy, fw, fh) {
+                    continue;
+                }
+                let key = center_key(world, cx, cy, fw, fh);
+                let better = match best {
+                    None => true,
+                    Some((bk, _)) => key < bk,
+                };
+                if better {
+                    best = Some((key, (cx, cy)));
                 }
             }
         }
+        if let Some((_, cell)) = best {
+            return cell;
+        }
     }
     (px, py)
+}
+
+/// 出兵格相对地图中心的排序键：`(距离平方, y, x)`；地图未定义（0×0）时恒 0。
+fn center_key(world: &WorldState, cx: i64, cy: i64, fw: i64, fh: i64) -> (i64, i64, i64) {
+    let (w, h) = (i64::from(world.map.w), i64::from(world.map.h));
+    if w <= 0 || h <= 0 {
+        return (0, cy, cx);
+    }
+    // 双倍坐标避免 /2 取整：格中心 = (2*x + fw - 1) / 2，地图中心 = (w - 1) / 2。
+    let mx = 2 * cx + fw - 1 - (w - 1);
+    let my = 2 * cy + fh - 1 - (h - 1);
+    (mx * mx + my * my, cy, cx)
 }
 
 /// 创建实体（出兵/放置共用；`deploy`/`miner` 初值建不变量）。

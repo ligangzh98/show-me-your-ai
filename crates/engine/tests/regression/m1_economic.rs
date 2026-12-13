@@ -187,11 +187,14 @@ fn test_m1_economic_loop_funds_net_rise() {
     let r = rules();
     // 部署→等施工完成→造电厂/精炼/车厂→出矿车净扣 6000（600 + 2000 + 2000 +
     // 1400；t=50 的在建期 Build 是语义空转、不扣款）；采矿入账 = 满载整车
-    //（capacity = 500）的整数倍。
+    //（data 表 capacity）的整数倍。
+    let cap = i64::from(
+        r.items[&MINER].mine_ore.expect("矿车能力在数据表").capacity,
+    );
     let base = r.starting_funds - 6_000;
     let mined = funds - base;
-    assert!(mined >= 1_500, "至少 3 车满载入账（实际 {mined}）");
-    assert_eq!(mined % 500, 0, "卸货按满载整车入账（capacity = 500 的整数倍，实际 {mined}）");
+    assert!(mined >= 3 * cap, "至少 3 车满载入账（实际 {mined}）");
+    assert_eq!(mined % cap, 0, "卸货按满载整车入账（capacity = {cap} 的整数倍，实际 {mined}）");
     // 移动端（阶段性）不动的 MCV/建造厂 id 口径：脚本部署链 id 0 恒为建造手段。
     assert!(r.items[&MCV].can_deploy && r.items[&CONYARD].is_conyard, "建造手段锚点自洽");
     assert!(r.items[&MINER].mine_ore.is_some(), "矿车能力在数据表");
