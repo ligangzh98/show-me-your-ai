@@ -173,6 +173,9 @@ impl BuildStage {
 pub struct OfficialBot {
     player: PlayerId,
     level: AiLevel,
+    /// 地图宽高（0 = 未知/测试夹具；放置时退回旧的「离基地近」排序）。
+    map_w: u32,
+    map_h: u32,
     seq: u64,
     /// 建造阶段游标（`0..BUILD_ORDER.len()`；全部落地后只出兵推进）。
     stage: usize,
@@ -196,11 +199,23 @@ impl OfficialBot {
         OfficialBot::with_level(player, AiLevel::Weak)
     }
 
-    /// 指定难度构造（菜单 / `official --level` 用）。
+    /// 指定难度构造（菜单 / `official --level` 用；地图尺寸未知）。
     pub fn with_level(player: PlayerId, level: AiLevel) -> OfficialBot {
+        OfficialBot::with_level_and_map(player, level, 0, 0)
+    }
+
+    /// 指定难度 + 地图尺寸（放置候选偏向地图中心，修正 AI 对局座位偏差）。
+    pub fn with_level_and_map(
+        player: PlayerId,
+        level: AiLevel,
+        map_w: u32,
+        map_h: u32,
+    ) -> OfficialBot {
         OfficialBot {
             player,
             level,
+            map_w,
+            map_h,
             seq: 0,
             stage: 0,
             st: BuildStage::fresh(),
@@ -463,7 +478,18 @@ impl OfficialBot {
                 cells.push((ax + dx * 3, ay + dy * 3));
             }
         }
-        cells.sort_by_key(|&(x, y)| ((x - ax).abs() + (y - ay).abs(), y, x));
+        if self.map_w > 0 && self.map_h > 0 {
+            // 两家 AI 都往地图中心方向扩建：点对称地图上布局镜像，
+            // 不再出现「一方往中心、一方往地图边缘」的座位偏差。
+            let (w, h) = (i64::from(self.map_w), i64::from(self.map_h));
+            cells.sort_by_key(|&(x, y)| {
+                let mx = 2 * i64::from(x) - (w - 1);
+                let my = 2 * i64::from(y) - (h - 1);
+                (mx * mx + my * my, y, x)
+            });
+        } else {
+            cells.sort_by_key(|&(x, y)| ((x - ax).abs() + (y - ay).abs(), y, x));
+        }
         let (x, y) = cells[self.cell_cursor % cells.len()];
         self.cell_cursor += 1;
         GridPos { x, y }

@@ -488,6 +488,26 @@ fn test_ore_reserve_depletes_and_stops_when_empty() {
 // 补：多矿车竞争 tie-break（EntityId 升序，与寻路约束同源）
 // ===========================================================================
 
+/// 多矿车分工：两台同席位矿车在同一格、两个等距矿格时，第二台应选另一个
+/// （不再两台都挤在最近的一格互相等）。
+#[test]
+fn test_two_miners_spread_to_different_ore_cells() {
+    let r = rules();
+    let mut w = world(
+        1_000,
+        vec![
+            miner_ent(1, 0, 0, 0),
+            miner_ent(2, 0, 0, 0),
+            refinery_ent(3, 0, 10, 0),
+        ],
+        ore_of(&[((1, 0), 10_000), ((1, 1), 10_000)]),
+    );
+    tick_miners(&mut w, &r);
+    let a = miner_state(&w, 1).target_ore.expect("矿车 1 应有目标");
+    let b = miner_state(&w, 2).target_ore.expect("矿车 2 应有目标");
+    assert_ne!(a, b, "两台矿车应分工到不同矿格（实际 {a:?} / {b:?}）");
+}
+
 /// 两矿车等距同目标、矿量恰一 tick：`EntityId` 小者先采到唯一矿量，大者采空停采
 /// ——证明竞争序 = `EntityId` 升序（确定性 tie-break）。
 #[test]

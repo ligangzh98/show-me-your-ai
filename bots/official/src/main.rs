@@ -81,7 +81,7 @@ fn main() -> ExitCode {
     eprintln!("[official] 席位 {slot} 已连接 {addr}（握手逐字段校验通过）");
 
     eprintln!("[official] 难度 {}", level.id());
-    let mut bot = OfficialBot::with_level(slot, level);
+    let mut bot = OfficialBot::with_level_and_map(slot, level, map.w, map.h);
     loop {
         match conn.recv_obs() {
             Ok(Some(obs)) => {

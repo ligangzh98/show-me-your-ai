@@ -31,6 +31,24 @@ fn test_field_96_map_loads_and_validates() {
     let walkable = m.walk.iter().filter(|v| **v != 0).count();
     assert!(walkable > 5_000, "可走格数（实际 {walkable}）");
     assert!(m.initial.len() == 2, "两席位各 1 MCV");
+    // 初始基地必须按**占地矩形**点对称（只对称格子不够：2×2 的 MCV
+    // 两家左上角也应满足 x1+w-1 + x2+w-1 = W-1）。
+    let a = m.initial.iter().find(|e| e.owner == 0).expect("席位 0 初始实体");
+    let b = m.initial.iter().find(|e| e.owner == 1).expect("席位 1 初始实体");
+    let def = &rules().items[&a.item];
+    let (fw, fh) = (def.footprint.0 as i32, def.footprint.1 as i32);
+    assert_eq!(
+        a.at.x + b.at.x + fw,
+        m.w as i32,
+        "初始基地 x 占地必须点对称（席位 0={}, 席位 1={}）",
+        a.at.x, b.at.x
+    );
+    assert_eq!(
+        a.at.y + b.at.y + fh,
+        m.h as i32,
+        "初始基地 y 占地必须点对称（席位 0={}, 席位 1={}）",
+        a.at.y, b.at.y
+    );
 }
 
 fn rules() -> Ruleset {

@@ -34,6 +34,9 @@
 //!   走路径前往该矿格）、`None` = 恢复/继续自动寻矿（已自动时幂等不打断）。
 //!   **引擎不得拒绝合法移动指令**（`Move`/`Stop` 恒 `Ok`）；无 `MineOre` 能力的
 //!   实体对本层**透明**（无副作用 `Ok`）。
+//! - **多矿车分工**：自动选矿时优先选**没有被同席位其他矿车认领**的矿格，
+//!   避免两台矿车永远挤在同一个最近矿格互相等；全部被认领/不可达才回退到全体
+//!   候选。手动 `Mine{target}` 指定的矿区不受影响（卸货后仍回同一格）。
 //! - **确定性**：多矿车按 `EntityId` 升序处理（[`WorldState::entities`] `BTreeMap`
 //!   自然序——竞争同格矿脉小 id 先采，与寻路约束同源 tie-break）；等距寻矿取键序
 //!   （`(x, y)` 字典序）最小者；精炼取 owner 名下最近者（等距取最小 `EntityId`）。
@@ -189,7 +192,7 @@ fn tick_miner(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
                     Some(Plan::Ore(c))
                 } else {
                     st.target_ore = None;
-                    select_ore(world, rules, cur).map(Plan::Ore)
+                    select_ore(world, rules, id, owner, cur).map(Plan::Ore)
                 }
             };
             match plan {
@@ -239,7 +242,7 @@ fn tick_miner(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
                 .and_then(|c| world.map.ore_amounts.get(&c).copied())
                 .unwrap_or(0);
             if left == 0 {
-                match select_ore(world, rules, cur) {
+                match select_ore(world, rules, id, owner, cur) {
                     Some(cell) => {
                         st.target_ore = Some(cell);
                         st.phase = MinerPhase::TravelingToOre;
@@ -282,7 +285,7 @@ fn tick_miner(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
                     }
                 } else if depleted {
                     // 采空但未满载：立即改投下一矿格（同上，本 tick 无移动推进）。
-                    match select_ore(world, rules, cur) {
+                    match select_ore(world, rules, id, owner, cur) {
                         Some(next) => {
                             st.target_ore = Some(next);
                             st.phase = MinerPhase::TravelingToOre;
@@ -359,7 +362,13 @@ fn write_stop(world: &mut WorldState, id: EntityId) {
 /// 就近**可达**矿格（[`WorldState::map`] 稀疏储量只存 > 0）：按
 /// `(曼哈顿格距, (x, y) 字典序)` 升序逐候选 `find_path` 探测，首个可达者胜出。
 /// 全部不可达 → `None`（调用方停采，不远程采集）。
-fn select_ore(world: &WorldState, rules: &Ruleset, from: GridPos) -> Option<(i32, i32)> {
+fn select_ore(
+    world: &WorldState,
+    rules: &Ruleset,
+    by: EntityId,
+    owner: PlayerId,
+    from: GridPos,
+) -> Option<(i32, i32)> {
     let mut candidates: Vec<((i32, i32), u32)> = world
         .map
         .ore_amounts
@@ -368,11 +377,30 @@ fn select_ore(world: &WorldState, rules: &Ruleset, from: GridPos) -> Option<(i32
         .collect();
     // 确定性：距离优先，等距按格坐标字典序（与旧 `nearest_ore` 同 tie-break）。
     candidates.sort_by_key(|&(cell, d)| (d, cell.0, cell.1));
+    let ordered: Vec<(i32, i32)> = candidates.into_iter().map(|(cell, _)| cell).collect();
+    // 多矿车分工：先用「没有其他同席位矿车认领」的矿格，避免两台矿车永远挤在
+    // 同一个最近矿格（一台等另一台采完，经济白掉一半）；全被认领才退回全体候选。
+    let taken: std::collections::BTreeSet<(i32, i32)> = world
+        .entities
+        .values()
+        .filter(|e| e.id != by && e.owner == owner)
+        .filter_map(|e| e.miner.as_ref().and_then(|st| st.target_ore))
+        .collect();
     let blocked = building_cells(world, rules);
-    candidates.into_iter().map(|(cell, _)| cell).find(|&cell| {
-        find_path_blocked(&world.map, from.clone(), GridPos { x: cell.0, y: cell.1 }, &blocked)
-            .is_some()
-    })
+    let reachable = |cell: &(i32, i32)| {
+        find_path_blocked(
+            &world.map,
+            from.clone(),
+            GridPos { x: cell.0, y: cell.1 },
+            &blocked,
+        )
+        .is_some()
+    };
+    ordered
+        .iter()
+        .find(|cell| !taken.contains(*cell) && reachable(cell))
+        .copied()
+        .or_else(|| ordered.iter().find(|cell| reachable(cell)).copied())
 }
 
 /// owner 名下最近**可达**精炼厂（`is_refinery`）：按
