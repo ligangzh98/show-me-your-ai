@@ -175,12 +175,24 @@ fn tick_miner(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
             let plan = if st.load >= mine_def.capacity {
                 select_refinery(world, rules, owner, cur).map(Plan::Refinery)
             } else {
-                select_ore(world, cur).map(Plan::Ore)
+                // **回到上次的矿格**：玩家用 `Mine{target}` 指定的矿区、或自动选中的
+                // 同一矿脉，卸货后要回去继续采（不是每次重新选最近的矿）。采空/不可达
+                // 才丢掉旧目标重选。
+                let keep = st.target_ore.filter(|c| {
+                    world.map.ore_amounts.get(c).copied().unwrap_or(0) > 0
+                        && find_path(&world.map, cur.clone(), GridPos { x: c.0, y: c.1 }).is_some()
+                });
+                if let Some(c) = keep {
+                    Some(Plan::Ore(c))
+                } else {
+                    st.target_ore = None;
+                    select_ore(world, cur).map(Plan::Ore)
+                }
             };
             match plan {
                 Some(Plan::Refinery((refinery, cell))) => {
                     st.target_refinery = Some(refinery);
-                    st.target_ore = None;
+                    // 保留 `target_ore`：卸完货要回**同一矿格**继续采（含玩家指定矿区）。
                     st.phase = MinerPhase::TravelingToRefinery;
                     write_travel(world, id, cell);
                 }

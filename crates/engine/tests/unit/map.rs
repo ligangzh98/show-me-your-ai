@@ -13,11 +13,25 @@ use engine::{
 /// 真数据表（测试即校验仓库内数据文件可加载且自洽）。
 const FIRST_TOML: &str = include_str!("../../../../data/factions/first.toml");
 const DUEL_64_TOML: &str = include_str!("../../../../data/maps/duel_64.toml");
+const FIELD_96_TOML: &str = include_str!("../../../../data/maps/field_96.toml");
 
 /// 条目 ID 口径（与 `data/factions/first.toml` 一致）。
 const MCV: ItemId = 1;
 const CONYARD: ItemId = 2;
 const INFANTRY: ItemId = 8;
+
+/// field_96：96×96 大图（比 duel_64 更大更细）必须能加载、通过校验、矿量够打一局。
+#[test]
+fn test_field_96_map_loads_and_validates() {
+    let m = MapData::from_toml(FIELD_96_TOML).expect("field_96 应可加载");
+    assert_eq!((m.w, m.h), (96, 96), "96×96");
+    validate_map(&m, &rules()).expect("field_96 应通过开局校验");
+    let ore: u64 = m.ore.iter().map(|&v| u64::from(v)).sum();
+    assert!(ore >= 800_000, "矿量须支撑一局（实际 {ore}）");
+    let walkable = m.walk.iter().filter(|v| **v != 0).count();
+    assert!(walkable > 5_000, "可走格数（实际 {walkable}）");
+    assert!(m.initial.len() == 2, "两席位各 1 MCV");
+}
 
 fn rules() -> Ruleset {
     Ruleset::from_toml(FIRST_TOML).expect("data/factions/first.toml 应可加载")

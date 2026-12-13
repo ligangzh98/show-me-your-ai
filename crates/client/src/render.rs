@@ -32,6 +32,9 @@ pub struct Scene<'a> {
     /// **当前矿脉剩余储量**（行主序，长度 = w×h；来源 = 观察面 `Observation::ore`，
     /// 采空即 0）。用它画矿，而不是静态 `map.ore`——否则采完矿地图看不出来。
     pub ore: &'a [u32],
+    /// 实体的**显示坐标**（格，浮点）：对权威位置做指数平滑，消除 20Hz 采样的
+    /// 「格子感」/瞬移。只影响渲染，不影响权威状态与命中判定。
+    pub disp: &'a std::collections::BTreeMap<u64, (f32, f32)>,
     /// 本地静态规则表。
     pub rules: &'a Ruleset,
     /// 输入层状态（相机/选择/放置/生产单）。
@@ -94,7 +97,8 @@ fn draw_ground(scene: &Scene) {
     let cy0 = (vy0.floor() as i32 - 1).max(0);
     let cx1 = (vx1.ceil() as i32 + 1).min(map.w as i32);
     let cy1 = (vy1.ceil() as i32 + 1).min(map.h as i32);
-    let grid = Color::new(1.0, 1.0, 1.0, 0.045);
+    // 网格线更淡：大图上过密的线会显得「格子感」很重。
+    let grid = Color::new(1.0, 1.0, 1.0, 0.018);
 
     for cy in cy0..cy1 {
         for cx in cx0..cx1 {
@@ -141,7 +145,7 @@ fn draw_ground(scene: &Scene) {
 /// 实体：等轴网格渲染（建筑/单位同一套几何）+ 血条 + 选中框 + 悬停提示。
 /// 深度按 `gx + gy + 占地` 升序（远 → 近），这是等轴「近压远」的唯一依据。
 fn draw_entities(scene: &Scene) {
-    let Scene { obs, rules, ui, facings, .. } = scene;
+    let Scene { obs, rules, ui, facings, disp, .. } = scene;
     let (sw, sh) = (screen_width(), screen_height());
     let Some(obs) = obs else { return };
     let iso = ui.camera.iso();
@@ -162,8 +166,11 @@ fn draw_entities(scene: &Scene) {
     }
     let mut items: Vec<Item> = Vec::with_capacity(obs.entities.len());
     for e in &obs.entities {
-        let gx = art::fixed_to_grid(e.pos_x);
-        let gy = art::fixed_to_grid(e.pos_y);
+        // 显示坐标优先用平滑值（渲染层）；缺失时退回权威格。
+        let (gx, gy) = disp
+            .get(&e.id)
+            .copied()
+            .unwrap_or_else(|| (art::fixed_to_grid(e.pos_x), art::fixed_to_grid(e.pos_y)));
         let def = rules.items.get(&e.kind);
         let (fw, fh) = def
             .map(|d| (d.footprint.0 as f32, d.footprint.1 as f32))

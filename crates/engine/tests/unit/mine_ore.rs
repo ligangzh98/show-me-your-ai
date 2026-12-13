@@ -645,6 +645,51 @@ fn test_real_map_ore_can_be_mined_out() {
 }
 
 // ===========================================================================
+// 矿区持久化（玩家指定矿区 / 同一矿脉）：卸货后回到**同一矿格**，不是重新挑最近的
+// ===========================================================================
+
+/// `Mine{target:Some(cell)}` 指定矿区后，卸完货回**同一矿格**继续采；
+/// 只有该格采空/不可达才改投别的矿格。
+#[test]
+fn test_miner_keeps_assigned_ore_across_unload() {
+    let r = rules();
+    // 矿：A=(3,3)（离矿车近）、B=(10,10)（远）。精炼在 (1,1)。
+    let ore = BTreeMap::from([((3, 3), 10_000), ((10, 10), 10_000)]);
+    let mut world = world(0, vec![refinery_ent(1, 0, 1, 1), miner_ent(2, 0, 2, 2)], ore);
+
+    // 模拟「玩家指定 B 后已经在回程/卸货」的状态：target_ore 保留 B、空载、Idle。
+    {
+        let e = world.entities.get_mut(&2).expect("矿车存在");
+        let st = e.miner.as_mut().expect("矿车态");
+        st.target_ore = Some((10, 10));
+        st.target_refinery = None;
+        st.phase = MinerPhase::Idle;
+        st.load = 0;
+    }
+    tick_miners(&mut world, &r);
+    let st = world.entities[&2].miner.expect("矿车态");
+    assert_eq!(st.target_ore, Some((10, 10)), "回到**指定**矿格（不是最近的 A）");
+    assert_eq!(st.phase, MinerPhase::TravelingToOre, "重新前往该矿格");
+    assert_eq!(
+        world.entities[&2].move_target,
+        Some(GridPos { x: 10, y: 10 }),
+        "移动目标 = 指定矿格"
+    );
+
+    // 指定矿格被采空（移出储量表）→ 丢弃旧目标，改选最近的 A。
+    world.map.ore_amounts.remove(&(10, 10));
+    world.entities.get_mut(&2).unwrap().move_target = None;
+    {
+        let st = world.entities.get_mut(&2).unwrap().miner.as_mut().unwrap();
+        st.phase = MinerPhase::Idle;
+        st.target_ore = Some((10, 10));
+    }
+    tick_miners(&mut world, &r);
+    let st = world.entities[&2].miner.expect("矿车态");
+    assert_eq!(st.target_ore, Some((3, 3)), "旧矿区采空 → 改投最近的矿格");
+}
+
+// ===========================================================================
 // 数据表能力字段（mine_ore / is_refinery）与 ruleset_hash
 // ===========================================================================
 

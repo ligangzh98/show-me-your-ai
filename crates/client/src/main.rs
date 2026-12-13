@@ -723,6 +723,8 @@ async fn run(
     let mut last_obs: Option<Observation> = None;
     // 矿脉剩余储量（行主序）：初值取静态地图，之后每帧由观察面 `Observation::ore` 覆盖。
     let mut ore_now: Vec<u32> = map.ore.clone();
+    // 实体显示坐标（格，浮点）：对权威位置做指数平滑（纯渲染，不参与模拟）。
+    let mut disp: std::collections::BTreeMap<u64, (f32, f32)> = std::collections::BTreeMap::new();
     let mut framed_once = false;
     let mut shot_banner_done = false;
     let demo_start = Instant::now();
@@ -1169,12 +1171,32 @@ async fn run(
         }
         ui.camera.clamp_to_map(map.w, map.h, screen);
 
+        // 3.5 实体显示坐标平滑：朝权威位置逐帧逼近（消除 20Hz 采样的格子跳动）。
+        if let Some(obs) = last_obs.as_ref() {
+            let k = (get_frame_time() * 18.0).clamp(0.0, 1.0);
+            disp.retain(|id, _| obs.entities.iter().any(|e| e.id == *id));
+            for e in &obs.entities {
+                let tx = e.pos_x as f32 / COORD_SCALE as f32;
+                let ty = e.pos_y as f32 / COORD_SCALE as f32;
+                match disp.get_mut(&e.id) {
+                    Some(p) => {
+                        p.0 += (tx - p.0) * k;
+                        p.1 += (ty - p.1) * k;
+                    }
+                    None => {
+                        disp.insert(e.id, (tx, ty));
+                    }
+                }
+            }
+        }
+
         // 4. 绘制（`--shot-dir` 时关键画面先渲到 RT 存 BMP，再照常上屏）。
         let end_guard = net.end.lock().expect("end 锁");
         let scene = Scene {
             obs: last_obs.as_ref(),
             map: &map,
             ore: &ore_now,
+            disp: &disp,
             rules: &rules,
             ui: &ui,
             facings: &facings,

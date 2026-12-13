@@ -169,7 +169,14 @@ fn log_path_for(seed: u64) -> PathBuf {
 
 /// 默认开局参数（`--quick` 跳过菜单时用）：第一张地图 / 官方 AI / 随机种子 / 1×。
 pub fn default_launch() -> Launch {
-    let map = scan_maps().into_iter().next().unwrap_or_else(|| PathBuf::from("data/maps/duel_64.toml"));
+    // 默认用更大的 field_96（96×96）；没有它才退回第一张图。
+    let maps = scan_maps();
+    let map = maps
+        .iter()
+        .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some("field_96"))
+        .cloned()
+        .or_else(|| maps.into_iter().next())
+        .unwrap_or_else(|| PathBuf::from("data/maps/duel_64.toml"));
     let seed = random_seed();
     Launch {
         map,
@@ -186,7 +193,11 @@ pub fn default_launch() -> Launch {
 pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Option<Launch> {
     let zh = lang.zh();
     let maps = scan_maps();
-    let mut map_idx: usize = 0;
+    // 菜单默认停在 field_96（大图）；没有就第一张。
+    let mut map_idx: usize = maps
+        .iter()
+        .position(|p| p.file_stem().and_then(|s| s.to_str()) == Some("field_96"))
+        .unwrap_or(0);
     let mut opponent = Opponent::OfficialAi;
     let mut seed = random_seed();
     let mut speed_idx: usize = 1; // 1×
