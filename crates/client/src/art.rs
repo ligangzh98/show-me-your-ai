@@ -44,6 +44,10 @@ pub const DIRT: [u32; 4] = [0x4a3b2a, 0x5c4a33, 0x6f5a3e, 0x836c4a];
 pub const ROCK: [u32; 2] = [0x2b2f33, 0x3a4046];
 pub const ORE: [u32; 3] = [0x8a6a1e, 0xb08a25, 0xd4ae3a];
 pub const WATER: [u32; 3] = [0x1d3a4a, 0x2a5a70, 0x3d7d96];
+/// 沙漠/沙地（暖色，低饱和）：平原与丘陵之间的干地。
+pub const SAND: [u32; 4] = [0x6d5b3c, 0x7f6b46, 0x917c53, 0xa18d63];
+/// 丘陵（更深、偏橄榄）：起伏地带。
+pub const HILL: [u32; 4] = [0x1d2319, 0x262f20, 0x313c28, 0x3d4a31];
 pub const WALL: [u32; 4] = [0x3b3a2e, 0x51503f, 0x686752, 0x82816a];
 pub const ROOF: [u32; 4] = [0x2c2d26, 0x40412f, 0x565742, 0x6d6e56];
 pub const METAL: [u32; 4] = [0x2a2e33, 0x414751, 0x5b6470, 0x78838f];

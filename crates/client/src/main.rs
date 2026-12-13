@@ -1176,7 +1176,7 @@ async fn run(
         let key_dy =
             (is_key_down(KeyCode::Down) as i32 - is_key_down(KeyCode::Up) as i32) as f32;
         // 设置面板打开时不滚屏（避免在弹窗上误触）；侧栏右缘那条窄边仍可滚。
-        let (edge_dx, edge_dy) = if ui.settings_open || !pointer_in_window() {
+        let (edge_dx, edge_dy) = if ui.settings_open || cfg.demo || !pointer_in_window() {
             (0.0, 0.0)
         } else {
             let (mx, my) = mouse_position();
@@ -1512,11 +1512,8 @@ fn demo_fire(
             ]
         }
         12 => {
-            me("Esc 退出放置模式 + 按下左键起大框选（全选己方）");
-            vec![
-                Ev::Esc,
-                Ev::Down { x: sw * 0.15, y: sh * 0.2, right: false },
-            ]
+            me("按下左键起大框选（全选己方）");
+            vec![Ev::Down { x: sw * 0.15, y: sh * 0.2, right: false }]
         }
         13 => {
             me("拖到大框选右下角（画面：框选矩形）");
