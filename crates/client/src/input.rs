@@ -550,12 +550,22 @@ impl UiState {
         let (x0, y0) = self.camera.screen_to_world(view.screen, ax.min(x), ay.min(y));
         let (x1, y1) = self.camera.screen_to_world(view.screen, ax.max(x), ay.max(y));
         if (x - ax).abs() < 5.0 && (y - ay).abs() < 5.0 {
-            // 点选：单个己方实体。
+            // 单击（非拖拽）：点到己方 → 选中；否则 = 对当前选择**下令**（左键移动/攻击）。
             let (wx, wy) = self.camera.screen_to_world(view.screen, x, y);
-            self.selection = match pick_at(view.rules, view.entities, wx, wy) {
-                Some(e) if e.owner == self.slot => vec![e.id],
-                _ => Vec::new(),
-            };
+            match pick_at(view.rules, view.entities, wx, wy) {
+                Some(e) if e.owner == self.slot => {
+                    self.selection = vec![e.id];
+                    self.status = format!("selected {}", e.id);
+                    return Vec::new();
+                }
+                _ => {}
+            }
+            if !self.selection.is_empty() {
+                return self.order_at(view, x, y);
+            }
+            self.selection.clear();
+            self.status = "cleared".into();
+            return Vec::new();
         } else {
             self.selection =
                 select_rect(view.rules, view.entities, self.slot, (x0, y0, x1, y1));
@@ -564,35 +574,87 @@ impl UiState {
         Vec::new()
     }
 
-    fn on_right(&mut self, view: &View) -> Vec<PlayerCommand> {
-        let (x, y) = self.cursor;
+    /// 对当前选择下令：敌方 → 全体攻击；空地 → 移动（多单位自动散开目标格）。
+    fn order_at(&mut self, view: &View, x: f32, y: f32) -> Vec<PlayerCommand> {
+        let (wx, wy) = self.camera.screen_to_world(view.screen, x, y);
+        if let Some(e) = pick_at(view.rules, view.entities, wx, wy) {
+            if e.owner != self.slot {
+                self.status = format!("attack {}", e.id);
+                return vec![self.cmd(CommandKind::Attack {
+                    units: self.selection.clone(),
+                    target: e.id,
+                })];
+            }
+        }
+        let to = screen_to_grid(&self.camera, view.screen, x, y);
+        if self.selection.len() <= 1 {
+            self.status = format!("move to ({}, {})", to.x, to.y);
+            return vec![self.cmd(CommandKind::Move { units: self.selection.clone(), to: to.clone() })];
+        }
+        // 多单位：每人一个**不同**目标格（环扫散开，避免叠在一点）。
+        let cells = self.formation_cells(view, to.clone(), self.selection.len());
+        self.status = format!("move {} units to ({}, {})", self.selection.len(), to.x, to.y);
+        let ids = self.selection.clone();
+        let mut out = Vec::with_capacity(ids.len());
+        for (id, cell) in ids.into_iter().zip(cells) {
+            out.push(self.cmd(CommandKind::Move { units: vec![id], to: cell }));
+        }
+        out
+    }
+
+    /// 散开目标格：以 `to` 为中心按切比雪夫环扫，取可走且未被实体占用的格。
+    fn formation_cells(&self, view: &View, to: GridPos, n: usize) -> Vec<GridPos> {
+        let mut out = Vec::with_capacity(n);
+        for r in 0..=8i32 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dy.abs()) != r {
+                        continue;
+                    }
+                    let c = GridPos { x: to.x + dx, y: to.y + dy };
+                    if self.cell_free(view, c.clone()) {
+                        out.push(c);
+                        if out.len() == n {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn cell_free(&self, view: &View, c: GridPos) -> bool {
+        let (w, h) = (view.map.w as i64, view.map.h as i64);
+        if c.x < 0 || c.y < 0 || i64::from(c.x) >= w || i64::from(c.y) >= h {
+            return false;
+        }
+        let idx = c.y as usize * view.map.w as usize + c.x as usize;
+        if view.map.walk.get(idx).copied().unwrap_or(1) == 0 {
+            return false;
+        }
+        !view.entities.iter().any(|e| {
+            let (ex, ey, ew, eh) = entity_cells(view.rules, e);
+            i64::from(c.x) >= ex && i64::from(c.x) < ex + ew
+                && i64::from(c.y) >= ey && i64::from(c.y) < ey + eh
+        })
+    }
+
+    fn on_right(&mut self, _view: &View) -> Vec<PlayerCommand> {
         if self.placing.take().is_some() {
-            self.status = "placement cancelled".into();
+            self.status = "已取消放置".into();
             return Vec::new();
         }
         if self.menu_open {
             self.menu_open = false;
+            self.status = "关闭建造菜单".into();
             return Vec::new();
         }
-        if self.selection.is_empty() {
-            self.status = "no units selected".into();
-            return Vec::new();
+        if !self.selection.is_empty() {
+            self.selection.clear();
+            self.status = "已取消选中".into();
         }
-        let (wx, wy) = self.camera.screen_to_world(view.screen, x, y);
-        match pick_at(view.rules, view.entities, wx, wy) {
-            Some(e) if e.owner != self.slot => {
-                self.status = format!("attack target {}", e.id);
-                vec![self.cmd(CommandKind::Attack {
-                    units: self.selection.clone(),
-                    target: e.id,
-                })]
-            }
-            _ => {
-                let to = screen_to_grid(&self.camera, view.screen, x, y);
-                self.status = format!("move to ({}, {})", to.x, to.y);
-                vec![self.cmd(CommandKind::Move { units: self.selection.clone(), to })]
-            }
-        }
+        Vec::new()
     }
 
     /// 右键侧栏图标：取消该条目所属类别的最后一条生产（退款按剩余进度）。
@@ -802,10 +864,11 @@ mod tests {
         assert!(out.is_empty(), "框选不发指令");
         assert_eq!(u.selection, vec![1, 2]);
 
-        // 右键敌方实体（世界格 (3.5,3.5) → 屏幕）。
+        // 左键点敌方实体（世界格 (3.5,3.5)）→ 单击 = 下令 Attack。
         let (px, py) = u.camera.world_to_screen(v.screen, 3.5, 3.5);
-        let out = u.on_event(Ev::Down { x: px, y: py, right: true }, &v);
-        assert_eq!(out.len(), 1);
+        let _ = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        let out = u.on_event(Ev::Up { x: px, y: py, right: false }, &v);
+        assert_eq!(out.len(), 1, "左键点敌方 = 一条 Attack");
         let c = &out[0];
         assert_eq!((c.player, c.seq, c.tick), (0, 1, 0));
         assert!(matches!(
@@ -813,15 +876,28 @@ mod tests {
             CommandKind::Attack { units, target } if units == &vec![1, 2] && *target == 9
         ));
 
-        // 右键空地 = Move。
+        // 左键点空地 → 多单位**散开**：每人一条 Move、目标格互不相同。
         let (px, py) = u.camera.world_to_screen(v.screen, 3.2, 1.2);
-        let out = u.on_event(Ev::Down { x: px, y: py, right: true }, &v);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].seq, 2, "seq 严格递增");
-        assert!(matches!(
-            &out[0].kind,
-            CommandKind::Move { units, to } if units == &vec![1, 2] && to == &GridPos { x: 3, y: 1 }
-        ));
+        let _ = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        let out = u.on_event(Ev::Up { x: px, y: py, right: false }, &v);
+        assert_eq!(out.len(), 2, "两个单位各得一条 Move（散开）");
+        let mut targets: Vec<GridPos> = Vec::new();
+        for (i, cmd) in out.iter().enumerate() {
+            assert_eq!(cmd.seq, 2 + i as u64, "seq 严格递增");
+            match &cmd.kind {
+                CommandKind::Move { units, to } => {
+                    assert_eq!(units.len(), 1, "每条指令只带一个单位");
+                    targets.push(to.clone());
+                }
+                other => panic!("期望 Move，得到 {other:?}"),
+            }
+        }
+        assert_ne!(targets[0], targets[1], "两个目标格必须不同（不叠在一起）");
+
+        // 右键 = 取消选中（不再下移动令）。
+        let out = u.on_event(Ev::Down { x: 640.0, y: 360.0, right: true }, &v);
+        assert!(out.is_empty(), "右键不下令");
+        assert!(u.selection.is_empty(), "右键清除选中");
     }
 
     /// D = 部署选中 MCV（单实体 Deploy）；B 菜单点条目 = Build/Train；F10 = Resign；

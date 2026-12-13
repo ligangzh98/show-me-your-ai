@@ -96,7 +96,7 @@ fn usage() -> &'static str {
     "用法: client [--connect <host:port> | --embedded] [--map <map.toml>] [--slot <u8>]\n\
      \t[--spectate] [--seed <u64>] [--echo-bots <n>] [--demo] [--shot-dir <dir>]\n\
      \t默认 --embedded（无宿主调试）；--connect 走 TCP 连宿主。\n\
-     \t键位: 左键拖拽=框选 右键=移动/攻击 B=建造菜单 D=部署 Esc=取消 F10=投降\n\
+     \t键位: 左键拖拽=框选 左键点地=移动/攻击 右键=取消选中 B=建造菜单 D=部署 Esc=取消 F10=投降\n\
      \t\tCtrl+1..9=设编队 1..9=选编队 方向键=平移 滚轮=缩放 小地图点击=跳转"
 }
 
@@ -1003,9 +1003,12 @@ fn demo_fire(
             vec![Ev::Up { x: sw * 0.85, y: sh * 0.8, right: false }]
         }
         15 => {
-            me("右键空地 → Move 指令");
+            me("左键点空地 → Move 指令（多单位散开）");
             let (px, py) = ui.camera.world_to_screen(screen, map.w as f32 / 2.0, 2.5);
-            vec![Ev::Down { x: px, y: py, right: true }]
+            vec![
+                Ev::Down { x: px, y: py, right: false },
+                Ev::Up { x: px, y: py, right: false },
+            ]
         }
         16 => {
             me("F10 = 投降（画面：终局横幅）");
