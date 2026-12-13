@@ -295,6 +295,9 @@ fn main() -> ExitCode {
 
 /// 窗口根任务：菜单模式（默认）先配好开局，再进游戏循环；显式模式直接开局。
 async fn app(cfg: Cfg) {
+    // 地形是一整张顶点着色网格（一次 draw call）：默认批次上限 10000 顶点 / 5000
+    // 索引会把它截断，这里放大（u16 索引 ⇒ 顶点数仍 < 65536）。
+    macroquad::window::gl_set_drawcall_buffer_capacity(65_536, 262_144);
     let cjk_font = l10n::load_cjk_font().await;
     let lang = l10n::Lang::pick(cjk_font.is_some());
 

@@ -13,6 +13,7 @@
 //!   数据——客户端自己画）：实体点 + 当前视口框 + 点击跳转（输入层处理）。
 //! - 窗内文字一律 ASCII（macroquad 内置字体无 CJK 字形；中文文档见 README）。
 
+use macroquad::models::{draw_mesh, Mesh, Vertex};
 use macroquad::prelude::*;
 
 use engine::ruleset::{ItemCategory, Ruleset};
@@ -126,106 +127,170 @@ fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
     a + (b - a) * sy
 }
 
-/// 地面：**成片地形**（平原 / 沙漠 / 丘陵 / 水域 / 岩地），不画网格线。
-/// 地形由确定性噪声合成（纯渲染层），矿脉与枯竭仍来自观察面。
+thread_local! {
+    /// 1×1 白纹理：`draw_mesh` 需要一个纹理，顶点色会与它相乘（白 = 原色）。
+    static WHITE_TEX: std::cell::RefCell<Option<Texture2D>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn white_texture() -> Texture2D {
+    WHITE_TEX.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let img = Image::gen_image_color(1, 1, WHITE);
+            let tex = Texture2D::from_image(&img);
+            tex.set_filter(FilterMode::Nearest);
+            *slot = Some(tex);
+        }
+        slot.as_ref().expect("刚初始化").clone()
+    })
+}
+
+/// 连续地形配色（**浮点坐标**采样；相邻顶点颜色连续，没有逐格跳变）。
+fn terrain_color(gx: f32, gy: f32) -> Color {
+    let n = value_noise(gx * 0.055, gy * 0.055, 7) * 0.60
+        + value_noise(gx * 0.13, gy * 0.13, 19) * 0.25
+        + value_noise(gx * 0.34, gy * 0.34, 23) * 0.15;
+    let c = if n < 0.36 {
+        mix(art::GRASS[1], art::GRASS[4], n / 0.36)
+    } else if n < 0.46 {
+        mix(art::GRASS[4], art::SAND[1], (n - 0.36) / 0.10)
+    } else if n < 0.58 {
+        mix(art::SAND[1], art::SAND[3], (n - 0.46) / 0.12)
+    } else if n < 0.68 {
+        mix(art::SAND[3], art::HILL[1], (n - 0.58) / 0.10)
+    } else {
+        mix(art::HILL[1], art::HILL[3], ((n - 0.68) / 0.32).min(1.0))
+    };
+    // 极低明度起伏（±4%），给大色块自然深浅。
+    let tint = 0.96 + value_noise(gx * 0.27, gy * 0.27, 43) * 0.08;
+    Color::new(c.r * tint, c.g * tint, c.b * tint, 1.0)
+}
+
+fn to_rgba(c: Color) -> [u8; 4] {
+    [
+        (c.r.clamp(0.0, 1.0) * 255.0) as u8,
+        (c.g.clamp(0.0, 1.0) * 255.0) as u8,
+        (c.b.clamp(0.0, 1.0) * 255.0) as u8,
+        255,
+    ]
+}
+
+/// 地面：**连续地形网格**（顶点色渐变）。
+///
+/// 之前逐格填色即使不画网格线，相邻菱形的色差仍会形成「马赛克/锯齿」观感。
+/// 这里改成在可见区域铺一层**顶点着色三角网格**（半格步长）：颜色在顶点上按
+/// 浮点坐标采样、由 GPU 插值——格子边界不再是颜色断点，地形是真正的连续渐变。
+/// 其上再叠水域/岩地/矿脉（这些本来就该是明确的格子特征）。
 fn draw_ground(scene: &Scene) {
     let Scene { map, ui, ore, .. } = scene;
     let (sw, sh) = (screen_width(), screen_height());
     let iso = ui.camera.iso();
     let (vx0, vy0, vx1, vy1) = ui.camera.view_world_rect((sw, sh));
-    let cx0 = (vx0.floor() as i32 - 1).max(0);
-    let cy0 = (vy0.floor() as i32 - 1).max(0);
-    let cx1 = (vx1.ceil() as i32 + 1).min(map.w as i32);
-    let cy1 = (vy1.ceil() as i32 + 1).min(map.h as i32);
+    let cx0 = (vx0.floor() as i32 - 2).max(0);
+    let cy0 = (vy0.floor() as i32 - 2).max(0);
+    let cx1 = (vx1.ceil() as i32 + 2).min(map.w as i32);
+    let cy1 = (vy1.ceil() as i32 + 2).min(map.h as i32);
     let (mw, mh) = (map.w as i32, map.h as i32);
 
-    for cy in cy0..cy1 {
+    // ---- 连续地形网格（半格步长；顶点共享 → 无接缝） ----
+    {
+        let step = 0.5f32;
+        let (x0, y0) = (cx0 as f32, cy0 as f32);
+        let nx = (((cx1 - cx0) as f32) / step).ceil() as i32 + 1;
+        let ny = (((cy1 - cy0) as f32) / step).ceil() as i32 + 1;
+        if (nx as usize) * (ny as usize) < 65_000 {
+            let mut vertices: Vec<Vertex> = Vec::with_capacity((nx * ny) as usize);
+            for j in 0..ny {
+                for i in 0..nx {
+                    let (gx, gy) = (x0 + i as f32 * step, y0 + j as f32 * step);
+                    let (px, py) = iso.project((sw, sh), gx, gy, 0.0);
+                    vertices.push(Vertex {
+                        position: Vec3::new(px, py, 0.0),
+                        uv: Vec2::ZERO,
+                        color: to_rgba(terrain_color(gx, gy)),
+                        normal: Vec4::ZERO,
+                    });
+                }
+            }
+            let mut indices: Vec<u16> = Vec::with_capacity((nx * ny * 6) as usize);
+            for j in 0..(ny - 1) {
+                for i in 0..(nx - 1) {
+                    let a = (j * nx + i) as u16;
+                    let b = a + 1;
+                    let c = ((j + 1) * nx + i) as u16;
+                    let d = c + 1;
+                    indices.extend_from_slice(&[a, b, d, a, d, c]);
+                }
+            }
+            draw_mesh(&Mesh { vertices, indices, texture: Some(white_texture()) });
+        }
+    }
+
+    // ---- 格子特征：水域 / 岩地 / 矿脉（以及地表点缀） ----
+    for cy in cx0..cx1 {
         for cx in cx0..cx1 {
+            if cy >= mh {
+                continue;
+            }
             let idx = (cy as u32 * map.w + cx as u32) as usize;
             let remain = ore.get(idx).copied().unwrap_or(0);
             let border = cx.min(cy).min(mw - 1 - cx).min(mh - 1 - cy);
-            // **很低的频率**：相邻格颜色几乎一样，看不到逐格棋盘感；
-            // 只保留大尺度的地形带（平原 / 沙漠 / 丘陵）。
             let n = value_noise(cx as f32 * 0.055, cy as f32 * 0.055, 7) * 0.75
                 + value_noise(cx as f32 * 0.13, cy as f32 * 0.13, 19) * 0.25;
 
-            let color = if remain > 0 {
-                // 矿：按剩余比例取深/浅矿色（越采越暗，采空回到地形）
+            let diamond = |color: Color| {
+                let (gx, gy) = (cx as f32, cy as f32);
+                let p0 = iso.project((sw, sh), gx, gy, 0.0);
+                let p1 = iso.project((sw, sh), gx + 1.0, gy, 0.0);
+                let p2 = iso.project((sw, sh), gx + 1.0, gy + 1.0, 0.0);
+                let p3 = iso.project((sw, sh), gx, gy + 1.0, 0.0);
+                draw_triangle(Vec2::new(p0.0, p0.1), Vec2::new(p1.0, p1.1), Vec2::new(p2.0, p2.1), color);
+                draw_triangle(Vec2::new(p0.0, p0.1), Vec2::new(p2.0, p2.1), Vec2::new(p3.0, p3.1), color);
+                p0
+            };
+
+            if remain > 0 {
                 let init = map.ore.get(idx).copied().unwrap_or(remain).max(1);
                 let frac = (remain as f32 / init as f32).clamp(0.0, 1.0);
                 let k = if frac > 0.5 { 2 } else { 1 };
-                art::c(art::ORE[k])
-            } else if map.walk[idx] == 0 {
-                // 不可走：外圈是水域，内陆是岩地
-                if border <= 3 {
-                    art::c(if n > 0.5 { art::WATER[1] } else { art::WATER[0] })
-                } else {
-                    art::c(art::ROCK[0])
-                }
-            } else if map.build[idx] == 0 {
-                // 可走不可建：浅水/滩涂
-                art::c(art::WATER[1])
-            } else {
-                // 平原地带（草）→ 沙地 → 丘陵：**整条色带连续插值**，
-                // 相邻格颜色只差一点点，交界处也是渐变而不是硬边。
-                let c = if n < 0.36 {
-                    mix(art::GRASS[1], art::GRASS[4], n / 0.36)
-                } else if n < 0.46 {
-                    mix(art::GRASS[4], art::SAND[1], (n - 0.36) / 0.10)
-                } else if n < 0.58 {
-                    mix(art::SAND[1], art::SAND[3], (n - 0.46) / 0.12)
-                } else if n < 0.68 {
-                    mix(art::SAND[3], art::HILL[1], (n - 0.58) / 0.10)
-                } else {
-                    mix(art::HILL[1], art::HILL[3], ((n - 0.68) / 0.32).min(1.0))
-                };
-                // 极低的明度起伏（±4%），给大色块一点自然的深浅变化。
-                let tint = 0.96 + value_noise(cx as f32 * 0.27, cy as f32 * 0.27, 43) * 0.08;
-                Color::new(c.r * tint, c.g * tint, c.b * tint, 1.0)
-            };
-
-            let (gx, gy) = (cx as f32, cy as f32);
-            let p0 = iso.project((sw, sh), gx, gy, 0.0);
-            let p1 = iso.project((sw, sh), gx + 1.0, gy, 0.0);
-            let p2 = iso.project((sw, sh), gx + 1.0, gy + 1.0, 0.0);
-            let p3 = iso.project((sw, sh), gx, gy + 1.0, 0.0);
-            draw_triangle(Vec2::new(p0.0, p0.1), Vec2::new(p1.0, p1.1), Vec2::new(p2.0, p2.1), color);
-            draw_triangle(Vec2::new(p0.0, p0.1), Vec2::new(p2.0, p2.1), Vec2::new(p3.0, p3.1), color);
-
-            // 地形细节（稀疏点缀；按格哈希决定位置/有无）
-            if remain > 0 {
-                // 矿脉颗粒：按**剩余比例**决定留几颗（越采越秃，采空即全消失）
-                let init = map.ore.get(idx).copied().unwrap_or(remain).max(1);
-                let frac = (remain as f32 / init as f32).clamp(0.0, 1.0);
+                let p0 = diamond(art::c(art::ORE[k]));
+                // 矿脉颗粒：按剩余比例留几颗（越采越秃，采空即消失）
                 let dots = [(-9.0, 0.0), (3.0, -5.0), (8.0, 4.0), (-3.0, 6.0)];
                 for (i, (dx, dy)) in dots.iter().enumerate() {
                     if ((i as f32) + 0.5) / 4.0 <= frac {
                         draw_circle(p0.0 + dx, p0.1 + dy, 1.2, art::c(art::ORE[0]));
                     }
                 }
-            } else if map.walk[idx] != 0 && map.build[idx] != 0 {
+            } else if map.walk[idx] == 0 {
+                if border <= 3 {
+                    diamond(art::c(if n > 0.5 { art::WATER[1] } else { art::WATER[0] }));
+                } else {
+                    diamond(art::c(art::ROCK[0]));
+                }
+            } else if map.build[idx] == 0 {
+                diamond(art::c(art::WATER[1]));
+            } else {
+                // 地表点缀：草簇 / 碎石干草 / 短脊线（稀疏，按格哈希）
                 let h = hash01(cx, cy, 71);
+                let (gx, gy) = (cx as f32, cy as f32);
+                let p0 = iso.project((sw, sh), gx, gy, 0.0);
                 let (ox, oy) = ((h - 0.5) * 10.0, ((hash01(cy, cx, 97)) - 0.5) * 6.0);
                 if n < 0.40 {
-                    // 平原：草簇
                     if h < 0.26 {
                         draw_line(p0.0 + ox, p0.1 + oy, p0.0 + ox + 1.6, p0.1 + oy - 2.2, 1.0,
                             art::c(art::GRASS[5]));
                     }
                 } else if n < 0.58 {
-                    // 沙漠：碎石 + 干草
                     if h < 0.14 {
                         draw_circle(p0.0 + ox, p0.1 + oy, 0.9, art::c(art::DIRT[3]));
                     } else if h > 0.93 {
                         draw_line(p0.0 + ox, p0.1 + oy, p0.0 + ox + 2.0, p0.1 + oy - 1.6, 1.0,
                             art::c(art::SAND[0]));
                     }
-                } else {
-                    // 丘陵：短脊线
-                    if h < 0.32 {
-                        draw_line(p0.0 + ox, p0.1 + oy, p0.0 + ox + 4.0, p0.1 + oy - 1.2, 1.2,
-                            art::c(art::HILL[0]));
-                    }
+                } else if h < 0.32 {
+                    draw_line(p0.0 + ox, p0.1 + oy, p0.0 + ox + 4.0, p0.1 + oy - 1.2, 1.2,
+                        art::c(art::HILL[0]));
                 }
             }
         }
