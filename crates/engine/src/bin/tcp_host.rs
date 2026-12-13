@@ -32,6 +32,7 @@ fn main() -> ExitCode {
     let mut log: Option<PathBuf> = None;
     let mut map: Option<PathBuf> = None;
     let mut realtime = true;
+    let mut speed: f32 = 1.0;
 
     let take = |i: usize, flag: &str| -> Result<String, String> {
         args.get(i + 1).cloned().ok_or_else(|| format!("{flag} 缺参数值"))
@@ -56,6 +57,11 @@ fn main() -> ExitCode {
                 i += 1;
                 continue;
             }
+            "--speed" => take(i, "--speed").and_then(|v| {
+                v.parse::<f32>()
+                    .map(|v| speed = v)
+                    .map_err(|_| format!("--speed 需要数字: {v}"))
+            }),
             other => Err(format!("未知旗标: {other}")),
         };
         if let Err(e) = parsed {
@@ -102,7 +108,7 @@ fn main() -> ExitCode {
         meta_path.display());
     println!("[host] 日志: {}（{} tick 上限，{}）", log.display(), ticks, if realtime { "实时节拍" } else { "快跑" });
 
-    match run_tcp_host(cfg, seed, ticks, &log, &listen, seats, realtime, map_data, rules) {
+    match run_tcp_host(cfg, seed, ticks, &log, &listen, seats, realtime, speed, map_data, rules) {
         Ok(summary) => {
             println!("ticks: {}", summary.ticks);
             let final_hash =

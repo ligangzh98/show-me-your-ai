@@ -231,6 +231,8 @@ pub fn run_tcp_host(
     listen: &str,
     seats: u8,
     realtime: bool,
+    // 实时节拍倍速（realtime 生效；1.0 = 按 tick_hz，>1 更快）
+    speed: f32,
     map: crate::map::MapData,
     rules: Ruleset,
 ) -> Result<RunSummary, HostError> {
@@ -429,7 +431,8 @@ pub fn run_tcp_host(
             break;
         }
         if realtime {
-            let target = start + Duration::from_millis((t + 1) * tick_len_ms);
+            let scaled_ms = ((t + 1) as f64 * tick_len_ms as f64 / speed.max(0.01) as f64) as u64;
+            let target = start + Duration::from_millis(scaled_ms);
             let now = Instant::now();
             if target > now {
                 thread::sleep(target - now);
