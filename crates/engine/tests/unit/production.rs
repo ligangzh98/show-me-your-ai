@@ -135,6 +135,73 @@ fn full_power() -> BTreeMap<PlayerId, PowerState> {
 }
 
 // ===========================================================================
+// 多生产建筑加速（RA2 手感）：同类别每多一栋已完成的生产建筑 +50%，封顶 2×
+// ===========================================================================
+
+/// 2 栋兵营 = 1.5×、3 栋 = 2×、4 栋仍 2×（封顶）；在建的不计；低电地板同倍率放大。
+#[test]
+fn test_extra_producers_speed_up_production() {
+    let r = rules();
+    let mut w = world(
+        10_000,
+        vec![ent(1, 0, BARRACKS, 0, 0), ent(2, 0, BARRACKS, 4, 0)],
+    );
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("有兵营应可入队");
+    tick_production(&mut w, &r, &full_power());
+    assert_eq!(
+        q(&w, 0, ItemCategory::Infantry)[0].progress,
+        1_500,
+        "2 栋兵营 = 1.5×（1000‰ × 1500‰ / 1000）"
+    );
+
+    w.entities.insert(3, ent(3, 0, BARRACKS, 0, 4));
+    tick_production(&mut w, &r, &full_power());
+    assert_eq!(
+        q(&w, 0, ItemCategory::Infantry)[0].progress,
+        3_500,
+        "3 栋 = 2×（1500 + 2000）"
+    );
+
+    // 第 4 栋不再加速（封顶 2×）。
+    w.entities.insert(4, ent(4, 0, BARRACKS, 4, 4));
+    tick_production(&mut w, &r, &full_power());
+    assert_eq!(
+        q(&w, 0, ItemCategory::Infantry)[0].progress,
+        5_500,
+        "封顶 2×（3500 + 2000）"
+    );
+
+    // 在建的不算：把两栋改成「在建」→ 只剩 2 栋有效 → 1.5×。
+    for id in [3u64, 4] {
+        let e = w.entities.get_mut(&id).expect("兵营存在");
+        e.deploy = Some(engine::DeployState::BuildingUnderConstruction {
+            progress: 1,
+            from_item: 1,
+        });
+    }
+    tick_production(&mut w, &r, &full_power());
+    assert_eq!(
+        q(&w, 0, ItemCategory::Infantry)[0].progress,
+        7_000,
+        "在建不计：2 栋有效 → 1000×1500/1000 = 1500（5500 + 1500）"
+    );
+
+    // 低电地板（250‰）也按倍率放大：250 × 1500 / 1000 = 375。
+    let low = BTreeMap::from([(0, PowerState { supply: 0, demand: 100 })]);
+    let mut w2 = world(
+        10_000,
+        vec![ent(1, 0, BARRACKS, 0, 0), ent(2, 0, BARRACKS, 4, 0)],
+    );
+    apply_enqueue(&mut w2, &r, 0, INFANTRY).expect("有兵营应可入队");
+    tick_production(&mut w2, &r, &low);
+    assert_eq!(
+        q(&w2, 0, ItemCategory::Infantry)[0].progress,
+        375,
+        "低电地板 250‰ × 1.5 = 375‰"
+    );
+}
+
+// ===========================================================================
 // 规约 M1 production 1（修正口径）：被毁处置按 produces 取消该类别队列 + 退款
 // ===========================================================================
 
