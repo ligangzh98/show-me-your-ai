@@ -19,8 +19,8 @@
 
 ### 0.1 多局并发压测发现并修复的 bug（engine 0.20.0）
 
-用 `out/analysis/` 下的旁观记录器（`spectate.py` / `run_matches.py`，**未提交**，
-可复跑）并发跑官方 AI vs 官方 AI（field_96，多 seed，20× 加速）：
+用 **`scripts/run_multi_matches.py` + `scripts/spectate.py`**（已提交，见 `scripts/README.md`）
+并发跑官方 AI vs 官方 AI（field_96，多 seed，20× 加速）：
 
 1. **两支军队互相穿过、只拆建筑**：显式 `Attack` 只打指定目标，路过的敌军完全不理。
    修：有序攻击也先打**射程内最近的敌人**（原目标保持；没近敌再继续追原目标）。
@@ -61,7 +61,8 @@
 
 - `cargo test --workspace` 全绿；`cargo build --release --workspace` 通过。
 - engine **0.21.0**、protocol **0.9.0**、world hash domain **v14**、LOG_FORMAT **2**。
-- 以上代码改动已提交；`out/` 分析脚本不提交。
+- 以上代码改动已提交；并发对局脚本在 `scripts/`（`run_multi_matches.py` /
+  `spectate.py` / 说明 `scripts/README.md`）。
 
 ---
 

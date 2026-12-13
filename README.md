@@ -75,6 +75,10 @@ target/release/client --embedded --map data/maps/duel_64.toml
 # 一键双 Bot 无头对局（host + 官方 AI + Python 示例），产物在 out/botmatch
 scripts/run_bot_match.sh
 AI_LEVEL=master scripts/run_bot_match.sh   # 官方 AI 难度：weak / medium / master
+
+# 并发多局（host + 双官方 AI + 旁观摘要），产物在 out/analysis/
+python3 scripts/run_multi_matches.py --seeds 1 2 3 4 --jobs 4 --level medium
+python3 scripts/run_multi_matches.py --seeds 11 12 --level0 weak --level1 master
 ```
 
 ### 1.4 键位
@@ -354,7 +358,10 @@ graph TD
 | `data/maps/duel_64.toml` | 64×64 对称双人图（回归/测试用） |
 | `assets/audio/eva/*.wav` | EVA 播报音频（TTS 生成，见 `assets/audio/eva/README.md`） |
 | `tools/art/*.py` | 资产管线（软光栅 3D→2D、地形合成、UI 九宫格、音效合成），与 `art.rs` 参数镜像 |
-| `scripts/run_bot_match.sh` | 一键无头双 Bot 对局（host + 官方 AI + Python 示例），失败即非零退出 |
+| `scripts/run_bot_match.sh` | 一键无头双 Bot 对局（host + 官方 AI + Python 示例），失败即非零退出（单局串行） |
+| `scripts/run_multi_matches.py` | **并发多局**（host + 双官方 AI + 旁观摘要 + `results.tsv`），支持 AI 等级/跨档对比 |
+| `scripts/spectate.py` | 旁观席位记录器（`summary.jsonl`，由并发脚本自动拉起） |
+| `scripts/README.md` | 启动器 / 单局 / 并发批量对局 / 产物与确定性说明 |
 | `docs/` | 设计真源、测试规约、交接、美术规范 |
 
 ---
