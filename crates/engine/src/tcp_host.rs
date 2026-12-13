@@ -33,6 +33,11 @@
 //!   出队写 socket（慢消费者丢帧、tick 不等——设计「帧可丢、tick 不能等」）。
 //!   终局时**强制推送终局帧**（[`Engine::push_final_observation`]：淘汰最旧帧），
 //!   客户端可显示 `EndState`，不必只看到 CONNECTION CLOSED。
+//! - **关闭序（半开对端不挂死宿主）**：推终局帧 → 对已 `kicked`/`Closed`/
+//!   写失败席位 `shutdown` → `join` 发送线程（[`WRITE_TIMEOUT`] 写超时保底：
+//!   对端不读则丢弃该帧、标记写失败并返回）→ `shutdown` 剩余 socket / join
+//!   读线程 → 关监听（函数返回）。**对端冻结/不读不会挂死宿主**，终局帧对
+//!   正常对端仍是尽力投递（冻结对端允许收不到）。
 //! - **节拍**：`realtime` = 按墙钟 `tick_hz` 推进（逻辑时钟仍是 `t * tick_len`）；
 //!   缺省快跑不限速（验收/CI 用）。终局（[`Engine::end_state`]）即提前收束。
 //! - 无真实 socket 的单测/集成测试仍走 [`crate::host::run_headless`] /
@@ -45,7 +50,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -65,6 +70,11 @@ pub const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// 指令行读超时：对局内 Bot 可长时间不发指令（官方推进刷新 400 tick = 20s
 /// @20Hz）——30s 留足余量；超时视为对端失联/半开连接，断开该席位。
 pub const COMMAND_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// 写超时（握手回执 + 全部观察帧）：对端不读则 `writeln!/flush` 最多阻塞 2s
+/// 即报错——发送线程**丢弃该帧、标记该席位写失败并返回**，绝不重试阻塞；
+/// 宿主 join 发送线程因此不会因冻结对端而永久挂死（设计红线：Bot 崩溃/断开
+/// 不得拖死引擎）。冻结对端允许收不到终局帧（终局帧只对正常对端尽力投递）。
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// 单行长度上限（握手/指令 NDJSON 行）：防无界 `read_line` 内存攻击。
 /// 64 KiB 对合法消息（实体观察行最长，实体会被过滤到可见集）远够。
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -83,6 +93,18 @@ struct Seat {
     stream: TcpStream,
     writer: Option<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
+}
+
+/// 收尾时需要先 `shutdown` 的席位：已踢（越权）/已离场（EOF、读超时、线格式
+/// 违规）/发送线程写失败（对端不读、写超时）三者并集，`PlayerId` 升序。
+///
+/// 纯函数便于单测（不依赖真实 socket）：先 shutdown 死席位再 join 发送线程，
+/// 保证冻结对端不会让 `join` 永久阻塞。
+fn seats_to_shutdown(
+    kicked: &BTreeSet<PlayerId>,
+    write_failed: &BTreeSet<PlayerId>,
+) -> Vec<PlayerId> {
+    kicked.union(write_failed).copied().collect()
 }
 
 /// TCP 宿主运行一局：`seats` 个参赛席位（**席位号 = 对端握手声明**，撞号/越界拒连）
@@ -110,6 +132,8 @@ pub fn run_tcp_host(
     let listener = TcpListener::bind(listen).map_err(HostError::Io)?;
     let (evt_tx, evt_rx) = mpsc::channel::<SeatEvent>();
     let shutdown = Arc::new(AtomicBool::new(false));
+    // 写失败席位（发送线程写超时/错误时登记；收尾 join 前据此 shutdown）。
+    let write_failed: Arc<Mutex<BTreeSet<PlayerId>>> = Arc::new(Mutex::new(BTreeSet::new()));
 
     // 连接 + 握手（席位 = 对端声明；握手元数据 = 宿主权威口径）。
     // 不可信对端：握手失败/超时/重复 slot 一律**拒该连接并继续等待**，
@@ -117,6 +141,12 @@ pub fn run_tcp_host(
     let mut seat_v: Vec<Seat> = Vec::new();
     while (seat_v.len() as u8) < seats {
         let (stream, peer) = listener.accept().map_err(HostError::Io)?;
+        // 写超时覆盖握手回执与后续全部观察帧（对端不读 → 2s 内报错返回）。
+        if let Err(e) = stream.set_write_timeout(Some(WRITE_TIMEOUT)) {
+            println!("[host] 拒绝连接 {peer}: 设置写超时失败: {e}");
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        }
         if let Err(e) = stream.set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT)) {
             println!("[host] 拒绝连接 {peer}: 设置握手读超时失败: {e}");
             let _ = stream.shutdown(Shutdown::Both);
@@ -168,7 +198,12 @@ pub fn run_tcp_host(
         }
         engine.attach_session(session.clone());
         let reader_h = spawn_reader(reader, slot, evt_tx.clone(), shutdown.clone());
-        let writer = spawn_writer(stream.try_clone().map_err(HostError::Io)?, session.clone(), shutdown.clone());
+        let writer = spawn_writer(
+            stream.try_clone().map_err(HostError::Io)?,
+            session.clone(),
+            shutdown.clone(),
+            write_failed.clone(),
+        );
         println!("[host] 席位 {slot} 已连接（{peer}）握手通过");
         seat_v.push(Seat { session, stream, writer: Some(writer), reader: Some(reader_h) });
     }
@@ -263,14 +298,25 @@ pub fn run_tcp_host(
         }
     }
 
-    // 收尾：先让发送线程排空队列（终局帧已强制入队）再关 socket；
-    // 最后 shutdown 解除读线程阻塞，join 不留僵尸。
+    // 收尾（半开对端不挂死）：终局帧已强制入队 → 先对已踢/已离场/写失败席位
+    // shutdown（唤醒可能阻塞在 write 的发送线程）→ 通知发送线程排空退出 → join；
+    // 写超时 [`WRITE_TIMEOUT`] 是冻结对端的保底（join 最多多等一个写超时）。
     shutdown.store(true, Ordering::SeqCst);
+    let failed: BTreeSet<PlayerId> = write_failed
+        .lock()
+        .expect("write_failed 锁中毒（持有者 panic），按 bug 处理")
+        .clone();
+    for slot in seats_to_shutdown(&kicked, &failed) {
+        if let Some(seat) = seat_v.iter().find(|s| s.session.slot == slot) {
+            let _ = seat.stream.shutdown(Shutdown::Both);
+        }
+    }
     for seat in &mut seat_v {
         if let Some(h) = seat.writer.take() {
             let _ = h.join();
         }
     }
+    // 正常对端：发送线程已排空队列后退出；此时关剩余 socket 并解阻塞读线程。
     for mut seat in seat_v {
         let _ = seat.stream.shutdown(Shutdown::Both);
         if let Some(h) = seat.reader.take() {
@@ -410,6 +456,7 @@ fn spawn_writer(
     stream: TcpStream,
     session: Session,
     shutdown: Arc<AtomicBool>,
+    write_failed: Arc<Mutex<BTreeSet<PlayerId>>>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut w = stream;
@@ -418,6 +465,16 @@ fn spawn_writer(
             while let Some(obs) = session.obs_queue.pop() {
                 let Ok(line) = serde_json::to_string(&obs) else { continue };
                 if writeln!(w, "{line}").is_err() || w.flush().is_err() {
+                    // 写超时/错误 = 对端不读/已断开：丢弃该帧、标记写失败并返回。
+                    // 绝不重试阻塞——宿主收尾据此 shutdown + join，不挂死引擎。
+                    println!(
+                        "[host] 席位 {} 写出失败/超时，丢弃帧并断开该席位",
+                        session.slot
+                    );
+                    write_failed
+                        .lock()
+                        .expect("write_failed 锁中毒（持有者 panic），按 bug 处理")
+                        .insert(session.slot);
                     return;
                 }
                 drained += 1;
@@ -569,5 +626,19 @@ mod tests {
         let mut r = BufReader::new(std::io::Cursor::new(&data[..]));
         let err = read_line_limited(&mut r, 64).expect_err("非 UTF-8 必须拒绝");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// 收尾 shutdown 决策 = 已踢 ∪ 写失败（升序去重）；两者都空 = 不提前关
+    /// 任何正常席位（终局帧仍尽力投递）。
+    #[test]
+    fn test_seats_to_shutdown_union_sorted() {
+        let mut kicked = BTreeSet::new();
+        kicked.insert(2u8);
+        kicked.insert(0u8);
+        let mut write_failed = BTreeSet::new();
+        write_failed.insert(1u8);
+        write_failed.insert(0u8);
+        assert_eq!(seats_to_shutdown(&kicked, &write_failed), vec![0, 1, 2]);
+        assert!(seats_to_shutdown(&BTreeSet::new(), &BTreeSet::new()).is_empty());
     }
 }
