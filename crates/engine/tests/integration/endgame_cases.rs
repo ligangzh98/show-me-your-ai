@@ -366,11 +366,11 @@ mod observe {
         let mut world = world();
         world.queues.insert(
             (0, ItemCategory::Building),
-            VecDeque::from(vec![QueueEntry { item: 3, progress: 400_000, total: 600_000 }]),
+            VecDeque::from(vec![QueueEntry { item: 3, progress: 400_000, total: 600_000, paid: 0 }]),
         );
         world.queues.insert(
             (1, ItemCategory::Vehicle),
-            VecDeque::from(vec![QueueEntry { item: 9, progress: 1_400_000, total: 1_400_000 }]),
+            VecDeque::from(vec![QueueEntry { item: 9, progress: 1_400_000, total: 1_400_000, paid: 0 }]),
         );
         world.pending_placement = vec![(0, 4), (1, 7), (0, 3)];
 

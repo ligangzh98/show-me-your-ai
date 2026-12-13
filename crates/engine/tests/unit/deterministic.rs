@@ -140,13 +140,13 @@ fn baseline() -> WorldState {
     let mut queues = BTreeMap::new();
     queues.insert(
         (1, ItemCategory::Infantry),
-        VecDeque::from([QueueEntry { item: 6, progress: 12, total: 34 }]),
+        VecDeque::from([QueueEntry { item: 6, progress: 12, total: 34, paid: 0 }]),
     );
     queues.insert(
         (0, ItemCategory::Building),
         VecDeque::from([
-            QueueEntry { item: 4, progress: 300, total: 900 },
-            QueueEntry { item: 5, progress: 0, total: 1 },
+            QueueEntry { item: 4, progress: 300, total: 900, paid: 0 },
+            QueueEntry { item: 5, progress: 0, total: 1, paid: 0 },
         ]),
     );
     let mut entities = BTreeMap::new();
@@ -187,13 +187,13 @@ fn test_hash_changes_on_any_authoritative_field() {
     queues.insert(
         (0, ItemCategory::Building),
         VecDeque::from([
-            QueueEntry { item: 4, progress: 300, total: 900 },
-            QueueEntry { item: 5, progress: 0, total: 1 },
+            QueueEntry { item: 4, progress: 300, total: 900, paid: 0 },
+            QueueEntry { item: 5, progress: 0, total: 1, paid: 0 },
         ]),
     );
     queues.insert(
         (1, ItemCategory::Infantry),
-        VecDeque::from([QueueEntry { item: 6, progress: 12, total: 34 }]),
+        VecDeque::from([QueueEntry { item: 6, progress: 12, total: 34, paid: 0 }]),
     );
     let mut entities = BTreeMap::new();
     entities.insert(3, entity_beta());
@@ -679,7 +679,7 @@ fn test_forbid_float_in_authoritative_state() {
     for ((player, _category), queue) in &queues {
         assert_no_float(player);
         for q in queue {
-            let QueueEntry { item, progress, total } = q;
+            let QueueEntry { item, progress, total, .. } = q;
             assert_no_float(item);
             assert_no_float(progress);
             assert_no_float(total);

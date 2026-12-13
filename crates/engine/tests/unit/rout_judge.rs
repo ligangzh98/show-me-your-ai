@@ -241,8 +241,8 @@ fn test_rout_queue_build_method_entry_vetoes() {
     w.queues.insert(
         (0, ItemCategory::Vehicle),
         VecDeque::from([
-            QueueEntry { item: VEHICLE, progress: 0, total: 1000 },
-            QueueEntry { item: MCV, progress: 0, total: 1000 },
+            QueueEntry { item: VEHICLE, progress: 0, total: 1000, paid: 0 },
+            QueueEntry { item: MCV, progress: 0, total: 1000, paid: 0 },
         ]),
     );
     assert!(
@@ -254,7 +254,7 @@ fn test_rout_queue_build_method_entry_vetoes() {
     let mut w2 = world(Vec::new());
     w2.queues.insert(
         (0, ItemCategory::Building),
-        VecDeque::from([QueueEntry { item: CONYARD, progress: 500, total: 1000 }]),
+        VecDeque::from([QueueEntry { item: CONYARD, progress: 500, total: 1000, paid: 0 }]),
     );
     assert!(has_build_means(&w2, &r, 0), "建筑队列中的建造厂条目同样否决（类别队列全查）");
 
@@ -262,11 +262,11 @@ fn test_rout_queue_build_method_entry_vetoes() {
     let mut w3 = world(Vec::new());
     w3.queues.insert(
         (0, ItemCategory::Infantry),
-        VecDeque::from([QueueEntry { item: INFANTRY, progress: 300, total: 1000 }]),
+        VecDeque::from([QueueEntry { item: INFANTRY, progress: 300, total: 1000, paid: 0 }]),
     );
     w3.queues.insert(
         (0, ItemCategory::Vehicle),
-        VecDeque::from([QueueEntry { item: VEHICLE, progress: 0, total: 1000 }]),
+        VecDeque::from([QueueEntry { item: VEHICLE, progress: 0, total: 1000, paid: 0 }]),
     );
     assert!(!has_build_means(&w3, &r, 0), "普通生产队列不否决 rout");
 }
@@ -295,7 +295,7 @@ fn test_rout_judgement_isolated_per_seat() {
     // 席位 1 的队列不救席位 0（队列按键玩家过滤）。
     w2.queues.insert(
         (1, ItemCategory::Vehicle),
-        VecDeque::from([QueueEntry { item: MCV, progress: 0, total: 1000 }]),
+        VecDeque::from([QueueEntry { item: MCV, progress: 0, total: 1000, paid: 0 }]),
     );
     assert!(!has_build_means(&w2, &r, 0), "他席位队列不救本席位");
     assert!(has_build_means(&w2, &r, 1), "本席位队列只计入本席位");

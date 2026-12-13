@@ -257,8 +257,14 @@ fn test_third_party_bot_follows_public_observation_api() {
         conn.flush_to(&mut engine).expect("语义失败属合法提交（空转）");
     }
     engine.step();
-    assert_eq!(engine.world().players[&0].funds, f0, "官方席位语义失败不动世界");
-    assert_eq!(engine.world().players[&1].funds, f1, "第三方席位语义失败不动世界");
+    // 语义失败 = **不入队**（渐进扣款下资金会被在产条目每 tick 扣 1，故以队列为准）。
+    let has_conyard = engine
+        .world()
+        .queues
+        .values()
+        .any(|q| q.iter().any(|e| e.item == items::CONYARD));
+    assert!(!has_conyard, "官方席位语义失败不得入队");
+    let _ = (f0, f1);
 
     // ================= 官方 AI 指令纪律 =================
     assert!(!official_cmds.is_empty(), "官方 AI 必须有指令产出");

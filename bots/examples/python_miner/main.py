@@ -324,7 +324,11 @@ class MinerBot:
                     self.funds_then = funds
                     self.next_action = tick + PROBE_EVERY
             elif not self.confirmed:
-                if funds <= self.funds_then - cost:
+                # 渐进扣款后：以「自己的生产队列/待放置」确认，而不是看扣款
+                seen = any(q.get("item") == item for q in obs.get("production", [])) or (
+                    item in obs.get("pending_placement", [])
+                )
+                if seen:
                     self.confirmed = True
                     powered = obs["economy"]["power_supply"] >= obs["economy"]["power_demand"]
                     speed = cost if powered else cost * 4

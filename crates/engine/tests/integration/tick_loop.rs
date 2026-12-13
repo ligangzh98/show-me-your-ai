@@ -613,7 +613,7 @@ fn test_step_wires_tick_production_with_power() {
     ]);
     let entities = vec![ent(1, 0, POWER_PLANT, 0, 0), ent(2, 1, REFINERY, 4, 0)];
     // total = 700_000 = VEHICLE cost 700 × 1000‰（production 契约换算），3 tick 不完成。
-    let entry = QueueEntry { item: VEHICLE, progress: 0, total: 700_000 };
+    let entry = QueueEntry { item: VEHICLE, progress: 0, total: 700_000, paid: 0 };
     let queues = BTreeMap::from([
         ((0, ItemCategory::Vehicle), VecDeque::from([entry])),
         ((1, ItemCategory::Vehicle), VecDeque::from([entry])),
@@ -658,7 +658,7 @@ fn test_built_entity_counts_power_from_next_tick() {
     let entities = vec![ent(1, 0, POWER_PLANT, 0, 0)];
     let queues = BTreeMap::from([(
         (0, ItemCategory::Vehicle),
-        VecDeque::from([QueueEntry { item: VEHICLE, progress: 699_000, total: 700_000 }]),
+        VecDeque::from([QueueEntry { item: VEHICLE, progress: 699_000, total: 700_000, paid: 0 }]),
     )]);
     let mut e = Engine::new_with_world(EngineConfig::default(), seeded_world(players, entities, queues), small_map(), rules)
         .expect("构造引擎不应失败");
@@ -903,14 +903,14 @@ fn test_deploy_construction_progress_and_build_gate() {
         "下一 tick 的 ⓪ 才计入完成建造厂供给（不回归既有口径）"
     );
 
-    // 完成后 Build 放行（扣全款、入队）。
+    // 完成后 Build 放行（渐进扣款：第 1 tick 只付 1）。
     e.submit(
         &s0,
         PlayerCommand { player: 0, seq: 4, tick: 0, kind: CommandKind::Build { item: POWER_PLANT } },
     )
     .expect("Build 应入队");
     e.step();
-    assert_eq!(e.world().players[&0].funds, funds0 - 600, "完成后 Build 放行（扣全款）");
+    assert_eq!(e.world().players[&0].funds, funds0 - 1, "完成后 Build 放行（渐进扣款，首 tick 付 1）");
     assert_eq!(
         e.world().queues[&(0, ItemCategory::Building)][0].item,
         POWER_PLANT,
@@ -967,7 +967,7 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
         "恰 build_time（100）tick 后转「建造厂（完成）」"
     );
 
-    // ② 造电厂（⓪ 电力闭环）：Build 入队（席位 × 类别）→ 一次性扣全款 →
+    // ② 造电厂（⓪ 电力闭环）：Build 入队（席位 × 类别）→ **渐进扣款**（随进度）→
     //    全速 cost tick 完成 → 完成未放置（pending_placement）。
     e.submit(
         &s0,
@@ -977,8 +977,8 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
     e.step(); // 生产 tick 1/600（① 入队同 tick ② 即推进）
     assert_eq!(
         e.world().players[&0].funds,
-        rules.starting_funds - 600,
-        "建造消耗资金（入队一次性扣全款）"
+        rules.starting_funds - 1,
+        "建造按进度扣款（首 tick 付 1）"
     );
     for _ in 0..598 {
         e.step(); // 生产 tick 2..599
@@ -1013,8 +1013,8 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
     e.step(); // 生产 tick 1/2000
     assert_eq!(
         e.world().players[&0].funds,
-        rules.starting_funds - 2_600,
-        "电厂 600 + 精炼 2000 全款扣除"
+        rules.starting_funds - 600 - 1,
+        "电厂已按进度付清 600 + 精炼首 tick 付 1"
     );
     for _ in 0..1_998 {
         e.step(); // 生产 tick 2..1999
@@ -1056,8 +1056,8 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
     e.step(); // 生产 tick 1/2000
     assert_eq!(
         e.world().players[&0].funds,
-        rules.starting_funds - 4_600,
-        "电厂 600 + 精炼 2000 + 车厂 2000 全款扣除"
+        rules.starting_funds - 600 - 2_000 - 1,
+        "已付：电厂 600 + 精炼 2000 + 车厂首 tick 1"
     );
     for _ in 0..1_998 {
         e.step(); // 生产 tick 2..1999
@@ -1103,8 +1103,8 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
     );
     assert_eq!(
         e.world().players[&0].funds,
-        rules.starting_funds - 6_000,
-        "电厂 600 + 精炼 2000 + 车厂 2000 + 矿车 1400 全款扣除"
+        rules.starting_funds - 600 - 2_000 - 2_000 - 1,
+        "已付：600+2000+2000 付清 + 矿车首 tick 1"
     );
     for _ in 0..1_398 {
         e.step(); // 生产 tick 2..1399

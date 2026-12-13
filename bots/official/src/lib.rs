@@ -207,8 +207,12 @@ impl OfficialBot {
                 }
             }
             (Some(sent), false) => {
-                if funds <= self.st.funds_then - cost {
-                    // 扣款确认 = 生产开始（本阶段前无矿车/无收入源）。
+                // 确认口径（渐进扣款后）：**看自己的生产队列/待放置**，而不是看扣款。
+                // 观察面的 `production` / `pending_placement` 是服务端权威字段。
+                let seen = obs.production.iter().any(|q| q.item == item)
+                    || obs.pending_placement.iter().any(|i| *i == item)
+                    || counts.get(item) > 0;
+                if seen {
                     self.st.confirmed = true;
                     let powered = obs.economy.power_supply >= obs.economy.power_demand;
                     let speed_ticks = (if powered { cost } else { cost * 4 }) as u64;

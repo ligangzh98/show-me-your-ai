@@ -8,8 +8,10 @@
 //!   并行推进**（杀电厂不取消造到 90% 的坦克）；值 = 该类别 FIFO（v1 保留
 //!   逐类别 `VecDeque`，逐 tick 只推进**队首**一条）。**不变量：键存在 ⟺ 队列
 //!   非空**（完成/取消清空即移除键）。
-//! - **进度单位 = ‰资金**：[`apply_enqueue`] 一次性扣**全款**（设计「建造与生产
-//!   消耗资金」），条目 `total = max(cost × 1000, 1)`；[`tick_production`] 每 tick
+//! - **进度单位 = ‰资金 / 渐进扣款（RA2 口径）**：[`apply_enqueue`] 只校验
+//!   「当前可负担」、**不当场扣钱**；[`tick_production`] 按进度占比逐 tick 扣款
+//!   （`paid_target = cost × progress / total`，断钱即停滞）；条目
+//!   `total = max(cost × 1000, 1)`、`paid` 记录已付；取消/被毁按 `paid` 退款。；[`tick_production`] 每 tick
 //!   队首 `progress += production_speed_permille`（[`crate::economy::power`]，
 //!   **按席位**取当 tick 电力结算值；缺席位 = 无实体 = 无需求 = 充足档），钳
 //!   `total`。低电调制**含建筑生产**（电厂自身建造同罚）；防御 `.max(1)` 保证
@@ -258,17 +260,18 @@ pub fn apply_enqueue(
         }
     }
     {
-        let p = world.players.get_mut(&player).expect("席位已证存在");
+        let p = world.players.get(&player).expect("席位已证存在");
         if p.funds < cost {
             return Err(CmdError::InsufficientFunds { player });
         }
-        p.funds -= cost;
     }
+    // **渐进扣款**（RA2 口径）：入队只校验「当前可负担」，**不当场扣钱**；
+    // `tick_production` 按进度逐 tick 扣，取消/被毁时退「已付」部分。
     world
         .queues
         .entry((player, category))
         .or_default()
-        .push_back(QueueEntry { item, progress: 0, total: entry_total(cost) });
+        .push_back(QueueEntry { item, progress: 0, total: entry_total(cost), paid: 0 });
     Ok(())
 }
 
@@ -308,10 +311,42 @@ pub fn tick_production(
         let speed = production_speed_permille(&power.get(&player).copied().unwrap_or_default(), rules)
             // 「进度永不归零」硬约束的防御收口（正常口径由非零下限保证）。
             .max(1) as u64;
+        // **渐进扣款**：按「进度占比」付款 —— paid_target = cost × progress / total。
+        // 本 tick 应付 = 新旧 target 之差；资金不足 → 本条停滞（不推进、不扣款）。
+        let (cost, paid_now, total, progress) = {
+            let q = match world.queues.get(&key) {
+                Some(q) => q,
+                None => continue,
+            };
+            match q.front() {
+                Some(e) => {
+                    let cost = rules.items.get(&e.item).map(|d| d.cost).unwrap_or(0).max(0);
+                    (cost, e.paid, e.total, e.progress)
+                }
+                None => continue,
+            }
+        };
+        if total == 0 {
+            continue;
+        }
+        let new_progress = progress.saturating_add(speed).min(total);
+        let target_paid =
+            ((i128::from(cost) * i128::from(new_progress)) / i128::from(total)) as i64;
+        let pay = (target_paid - paid_now).max(0);
+        {
+            let funds = world.players.get(&player).map(|p| p.funds).unwrap_or(0);
+            if pay > 0 && funds < pay {
+                continue; // 断钱即停（RA2 口径）
+            }
+            if let Some(p) = world.players.get_mut(&player) {
+                p.funds -= pay;
+            }
+        }
         let done = {
             let Some(q) = world.queues.get_mut(&key) else { continue };
             let Some(entry) = q.front_mut() else { continue };
-            entry.progress = entry.progress.saturating_add(speed).min(entry.total);
+            entry.paid = target_paid;
+            entry.progress = new_progress;
             entry.progress >= entry.total
         };
         if !done {
@@ -397,17 +432,10 @@ pub fn on_building_destroyed(world: &mut WorldState, id: EntityId, rules: &Rules
     // 只按显式 produces 触达队列：无 produces（非生产建筑/单位）→ 不触碰。
     let Some(category) = rules.items.get(&e.kind).and_then(|d| d.produces) else { return };
     let Some(queue) = world.queues.remove(&(player, category)) else { return };
+    // 渐进扣款口径：退款 = 各条目**已付**金额之和（未付部分本就没扣）。
     let mut refund: i64 = 0;
     for entry in &queue {
-        let cost = rules.items.get(&entry.item).map(|d| d.cost).unwrap_or(0);
-        let remaining = entry.total.saturating_sub(entry.progress);
-        let r = if entry.total == 0 {
-            0
-        } else {
-            (i128::from(cost) * i128::from(remaining) / i128::from(entry.total))
-                .clamp(0, i128::from(i64::MAX)) as i64
-        };
-        refund = refund.saturating_add(r);
+        refund = refund.saturating_add(entry.paid.max(0));
     }
     // 席位缺失属不变量违例：队列已取消（键随取消移除），退款防御性丢弃。
     if let Some(p) = world.players.get_mut(&player) {
@@ -418,12 +446,12 @@ pub fn on_building_destroyed(world: &mut WorldState, id: EntityId, rules: &Rules
 
 /// 取消该类别队列的**最后一条**（单位可重复调用逐条撤；建筑单槽 = 取消在建）。
 ///
-/// 退款 `refund = cost × (total − progress) / total`（trunc、i128 中间值 + 饱和）——
-/// 未开打的条目 `progress == 0` → 全额；已完工的条目早已离开队列，不会走到这里。
+/// 退款 = **已付金额**（渐进扣款口径：入队不扣、随进度逐 tick 扣；
+/// 未开打的条目 `paid == 0` → 无可退）。
 /// 队列空 → [`CmdError::QueueEmpty`]（语义失败、整体拒绝，不动世界）。
 pub fn apply_cancel_production(
     world: &mut WorldState,
-    rules: &Ruleset,
+    _rules: &Ruleset,
     player: PlayerId,
     category: ItemCategory,
 ) -> Result<(), CmdError> {
@@ -439,14 +467,8 @@ pub fn apply_cancel_production(
     if empty {
         world.queues.remove(&key);
     }
-    let cost = rules.items.get(&entry.item).map(|d| d.cost).unwrap_or(0);
-    let remaining = entry.total.saturating_sub(entry.progress);
-    let refund = if entry.total == 0 {
-        0
-    } else {
-        let v = (i128::from(cost) * i128::from(remaining)) / i128::from(entry.total);
-        v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-    };
+    // 渐进扣款口径：**退已付金额**（未付部分本就没扣）
+    let refund = entry.paid.max(0);
     if let Some(p) = world.players.get_mut(&player) {
         p.funds = p.funds.saturating_add(refund);
     }

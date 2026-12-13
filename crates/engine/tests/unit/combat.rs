@@ -218,7 +218,7 @@ fn test_kill_production_building_refunds_queue_through_tick_combat() {
     let mut w = world(vec![ent(1, 0, BARRACKS, 0, 0, 800), ent(2, 0, KILLER, 1, 0, 100)]);
     w.entities.get_mut(&2).unwrap().attack_target = Some(1);
 
-    // 真链路入队（一次性扣全款 200）→ 5 tick 生产推进（全速 1000‰/tick）。
+    // 真链路入队（渐进扣款：入队不扣）→ 5 tick 生产推进（全速 1000‰/tick）。
     apply_enqueue(&mut w, &r, 0, INFANTRY).expect("兵营在场（普通建筑放置即完成）应可入队");
     let power = settle_power(&mut w, &r);
     for _ in 0..5 {
@@ -226,17 +226,17 @@ fn test_kill_production_building_refunds_queue_through_tick_combat() {
     }
     let entry = w.queues[&(0, ItemCategory::Infantry)].front().copied().expect("队首应存在");
     assert_eq!((entry.progress, entry.total), (5_000, 200_000), "全速 5 tick 推进 5000‰");
-    assert_eq!(w.players[&0].funds, 800, "入队一次性扣全款");
+    assert_eq!(w.players[&0].funds, 995, "5 tick 按进度已付 5（200×5000/200000）");
 
     // 穿 tick_combat 杀生产建筑：先退款（移除前）再移除。
     tick_combat(&mut w, &r);
     assert!(!w.entities.contains_key(&1), "兵营被击毁移除");
     assert!(!w.queues.contains_key(&(0, ItemCategory::Infantry)), "所产类别队列取消");
-    // refund = 200 × (200000 − 5000) / 200000 = 195（trunc 精确）→ 800 + 195。
+    // 渐进扣款：退已付 5 → 995 + 5 = 1000；顺序反了（先移除）钩子读不到实体 → 995。
     assert_eq!(
         w.players[&0].funds,
-        995,
-        "按剩余进度退款必须在实体移除前结算（穿 tick_combat；顺序反了为 800）"
+        1_000,
+        "已付退款必须在实体移除前结算（穿 tick_combat；顺序反了为 995）"
     );
 }
 
