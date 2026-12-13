@@ -147,7 +147,7 @@ flowchart TB
     S(["Engine::step()（顺序写死）"]) --> P0
     P0["⓪ 电力结算<br/>按 tick 开始时的实体集合算 supply/demand<br/>决定本 tick 生产速度（断电 250‰ 地板）"]
     P0 --> P1["① 应用指令<br/>按 player_id → seq 升序生效<br/>上限 256 条/tick（默认），超出记空操作"]
-    P1 --> P2["② 模拟步进<br/>战斗 → 移动 → 矿车采集 → 生产队列 → tick/RNG"]
+    P1 --> P2["② 模拟步进<br/>战斗 → 移动 → 矿车采集 → 生产队列 → 建筑维修 → tick/RNG"]
     P2 --> P3["③ 终局裁决<br/>唯一评估点：tick 末稳定状态"]
     P3 --> R["归档 TickRecord + 状态哈希<br/>推观察帧（有界队列：慢消费者丢帧，绝不阻塞 tick）"]
 ```
@@ -249,6 +249,9 @@ sequenceDiagram
     end
 ```
 
+> 守备自动索敌只在**射程内**原地开火：目标走出射程即放弃（不追击、不位移）；
+> 只有玩家显式 `Attack` 才追击。
+
 ### 4.5 回放（日志 → 逐 tick 复现）
 
 ```mermaid
@@ -306,18 +309,18 @@ graph TD
 | 文件 | 作用 |
 |---|---|
 | `engine.rs` | tick 循环 ⓪①②③、指令派发、`TickRecord`、`Engine::submit`、观察构造调用 |
-| `state.rs` | `WorldState`/`Entity`/`PlayerState`/`QueueEntry`（`paid` 已付）/`DeployState`/`MinerState`/`MoveIntegrator` |
+| `state.rs` | `WorldState`/`Entity`（含 `repairing` 维修中、`auto_attack` 守备自动目标）/`PlayerState`/`QueueEntry`（`paid` 已付）/`DeployState`/`MinerState`/`MoveIntegrator`/`primary_producer`（主生产建筑） |
 | `intake.rs` | 指令入队：软上限、硬护栏、`seq` 水位幂等、空操作有界记录、宽限判定 |
 | `session.rs` | 会话身份与角色校验（防冒用/旁观发令）、观察背压队列（容量 4，丢新帧不阻塞） |
-| `observe.rs` | 按席位裁剪观察：实体战况字段 + 己方经济/生产面 + `constructing` 在建进度；旁观上帝视角 |
-| `hash.rs` | 规范编码 + blake3 状态哈希（域 `ra2-world-state-v11`）；改结构必须升域 |
+| `observe.rs` | 按席位裁剪观察：实体战况字段 + 己方经济/生产面 + `constructing` 在建进度 / `repairing` 维修中 / `primary` 主生产建筑；旁观上帝视角 |
+| `hash.rs` | 规范编码 + blake3 状态哈希（域 `ra2-world-state-v14`）；改结构必须升域 |
 | `log.rs` | NDJSON 指令日志（头元数据 8 字段 + 逐 tick 账本 + crc）、`replay` 回放与完整性拒绝 |
 | `map.rs` | 地图 TOML、`validate_map`、`can_place`（边界/地形/占地）、初始实体 |
 | `ruleset.rs` | 规则表 TOML、类别/造价/电力/武器/采矿参数、`ruleset_hash` |
 | `move_/` | 整数 A*（正交 1024 / 对角 1448，固定邻居序）+ Q10 移动积分（余数结转） |
-| `combat.rs` | 射程/冷却/伤害定点结算、追击（外围槽位分配）、死亡处置（先退款再移除） |
+| `combat.rs` | 射程/冷却/伤害定点结算、显式 `Attack` 追击（外围槽位分配）、守备自动索敌只原地还击、死亡处置（先退款再移除） |
 | `deploy.rs` | MCV ↔ 建造厂状态机：部署 → 在建（施工进度）→ 完成 / 取消回退 / 被击毁 |
-| `economy/` | `power`（供需与生产速度）、`production`（队列/渐进扣款/**多生产建筑加速**/放置/退款）、`mining`（矿车自动采集） |
+| `economy/` | `power`（供需与生产速度）、`production`（队列/渐进扣款/**多生产建筑加速**/主厂出兵/放置/退款）、`mining`（矿车自动采集）、`repair`（建筑维修 / 出售退款） |
 | `verdict/` | **唯一权威裁决**：击溃谓词 `has_build_means`（无任何建筑且无可部署基地车）+ 决策表（resign/disconnect/rout/timeout、双败平局、超时计分） |
 | `host.rs` | 无头宿主装配 `run_headless`、`load_data`、`game_meta`、`ENGINE_VERSION` |
 | `tcp_host.rs` | TCP 宿主：握手/席位线程/事件通道/逐 tick 推帧/动态倍速（`SetSpeed`） |
@@ -329,9 +332,9 @@ graph TD
 | 文件 | 作用 |
 |---|---|
 | `main.rs` | 入口与帧循环：取观察 → 输入 → 指令 → 绘制；`--embedded` 内嵌宿主线程；`--demo` 冒烟自检 |
-| `input.rs` | 输入映射（框选/点选/下令/放置/编队/相机）、`UiState`、等轴反投影、指令构造（`seq` 递增） |
-| `render.rs` | 等轴地面/矿脉/实体绘制、深度排序、血条/选中框/放置预览、终局横幅 |
-| `ui.rs` | RA 风格侧栏（雷达/页签/图标/电力/资金）、选中面板、消息条、**自绘光标**、设置面板（游戏速度） |
+| `input.rs` | 输入映射（框选/点选/下令/放置/编队/相机/双击主厂/维修/出售）、`UiState`、等轴反投影、指令构造（`seq` 递增） |
+| `render.rs` | 等轴地面/矿脉/实体绘制、深度排序、血条/选中框/放置预览、主厂标记、终局横幅 |
+| `ui.rs` | RA 风格侧栏（雷达/页签/图标/电力/资金）、选中面板（维修/出售）、消息条、**自绘光标**、设置面板（游戏速度/缩放/音频开关） |
 | `art.rs` | 程序化几何美术（单位/建筑 3D→等轴几何拼装、调色板、光照、描边），与 `tools/art/*.py` 同参数 |
 | `audio.rs` | EVA 中文播报（VoiceMagic TTS，编译期内嵌）+ 程序化音效；无设备时静音降级 |
 | `l10n.rs` | 中英文文案与字体探测（`GAME_CJK_FONT` → 仓内字体 → 系统字体，缺字体回落英文） |
@@ -364,7 +367,7 @@ graph TD
 │   └── examples/        # python_miner / rust_echo（第三方接入样例）
 ├── data/
 │   ├── factions/first.toml
-│   └── maps/duel_64.toml
+│   └── maps/            # field_96.toml（默认大图）/ duel_64.toml（回归）
 ├── assets/audio/eva/    # EVA 播报音频
 ├── tools/art/           # 程序化资产管线（Python）
 ├── scripts/             # run_bot_match.sh 等
@@ -416,13 +419,23 @@ Python/JS 对手不会因为双精度丢精度而悄悄失真。
   只有该格采空或不可达时，才丢弃旧目标、改投最近的矿格。
 - `Mine { target: None }`（恢复自动）或 `Move`/`Stop`（接管）会清掉这个记忆。
 
-### 7.4 版本门禁（改了就升）
+### 7.4 建筑维修 / 出售 / 主生产建筑
+
+- **维修**（选中己方已完成建筑 → 「维修」）：每 tick 修复 `max_hp / 200`（至少 1 HP），
+  按修复量扣 `cost × heal / max_hp`；**资金不足暂停**（不修不扣），修满自动结束。
+- **出售**：立即拆除并退 `cost × 当前血量 / max_hp / 2`（满血 = 半价）；
+  出售生产建筑会像被摧毁一样取消该类队列并**退回已付**。
+- **主生产建筑**：双击己方兵营 / 车厂设为主厂（金色菱形标记），后续该类别新单位
+  从主厂旁出兵；主厂被卖 / 被拆后自动回退到同类最早一栋。
+- `Entity::repairing` 与 `WorldState::primary_producer` 都是**权威状态**、入状态哈希。
+
+### 7.5 版本门禁（改了就升）
 
 | 门禁 | 位置 | 什么时候必须动 |
 |---|---|---|
 | `protocol` crate 版本 | `crates/protocol/Cargo.toml` | 线格式/枚举字段变更 |
 | `engine` crate 版本（= 握手 `engine_version`） | `crates/engine/Cargo.toml` | 规则语义变更 |
-| 哈希域 `DOMAIN`（`ra2-world-state-v11`） | `crates/engine/src/hash.rs` | 权威状态编码结构变更 |
+| 哈希域 `DOMAIN`（`ra2-world-state-v14`） | `crates/engine/src/hash.rs` | 权威状态编码结构变更 |
 | `LOG_FORMAT`（= 2） | `crates/engine/src/log.rs` | 日志行格式变更 |
 | `ruleset`/`map` 哈希 | 由数据表派生 | 改 TOML 数值即变（旧日志自动拒载） |
 
