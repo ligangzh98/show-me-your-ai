@@ -148,9 +148,9 @@ fn white_texture() -> Texture2D {
 
 /// 连续地形配色（**浮点坐标**采样；相邻顶点颜色连续，没有逐格跳变）。
 fn terrain_color(gx: f32, gy: f32) -> Color {
-    let n = value_noise(gx * 0.055, gy * 0.055, 7) * 0.60
+    let n = value_noise(gx * 0.055, gy * 0.055, 7) * 0.55
         + value_noise(gx * 0.13, gy * 0.13, 19) * 0.25
-        + value_noise(gx * 0.34, gy * 0.34, 23) * 0.15;
+        + value_noise(gx * 0.34, gy * 0.34, 23) * 0.20;
     let c = if n < 0.36 {
         mix(art::GRASS[1], art::GRASS[4], n / 0.36)
     } else if n < 0.46 {
@@ -162,8 +162,11 @@ fn terrain_color(gx: f32, gy: f32) -> Color {
     } else {
         mix(art::HILL[1], art::HILL[3], ((n - 0.68) / 0.32).min(1.0))
     };
-    // 极低明度起伏（±4%），给大色块自然深浅。
-    let tint = 0.96 + value_noise(gx * 0.27, gy * 0.27, 43) * 0.08;
+    // 明度起伏：一层低频（大色块）+ 一层高频（很轻的细节纹理，半格尺度，
+    // 由 GPU 插值 → 有颗粒感但不出现逐格硬边）。
+    let tint = 0.95
+        + value_noise(gx * 0.27, gy * 0.27, 43) * 0.07
+        + value_noise(gx * 0.95, gy * 0.95, 61) * 0.05;
     Color::new(c.r * tint, c.g * tint, c.b * tint, 1.0)
 }
 
@@ -271,24 +274,43 @@ fn draw_ground(scene: &Scene) {
             } else if map.build[idx] == 0 {
                 diamond(art::c(art::WATER[1]));
             } else {
-                // 地表点缀：草簇 / 碎石干草 / 短脊线（稀疏，按格哈希）
-                let h = hash01(cx, cy, 71);
                 let (gx, gy) = (cx as f32, cy as f32);
                 let p0 = iso.project((sw, sh), gx, gy, 0.0);
+                // 细颗粒纹理：每格 3 颗 1px 颗粒（世界锚定；由哈希决定位置/明暗），
+                // 给平滑色块加「沙砾/草皮」质感，但不会形成格子边。
+                for k in 0..3i32 {
+                    let hx = hash01(cx, cy, 200 + k as u32);
+                    let hy = hash01(cy, cx, 300 + k as u32);
+                    let (sx, sy) = ((hx - 0.5) * 14.0, (hy - 0.5) * 8.0);
+                    let base = terrain_color(cx as f32 + hx * 0.8, cy as f32 + hy * 0.8);
+                    let m = 0.90 + 0.18 * hash01(cx, cy, 400 + k as u32);
+                    draw_rectangle(
+                        (p0.0 + sx).round(),
+                        (p0.1 + sy).round(),
+                        1.0,
+                        1.0,
+                        Color::new(base.r * m, base.g * m, base.b * m, 1.0),
+                    );
+                }
+                // 地表点缀：草簇 / 碎石干草 / 短脊线（稀疏，按格哈希）
+                let h = hash01(cx, cy, 71);
                 let (ox, oy) = ((h - 0.5) * 10.0, ((hash01(cy, cx, 97)) - 0.5) * 6.0);
                 if n < 0.40 {
-                    if h < 0.26 {
-                        draw_line(p0.0 + ox, p0.1 + oy, p0.0 + ox + 1.6, p0.1 + oy - 2.2, 1.0,
-                            art::c(art::GRASS[5]));
+                    if h < 0.34 {
+                        draw_line(
+                            (p0.0 + ox).round(), (p0.1 + oy).round(),
+                            (p0.0 + ox + 1.6).round(), (p0.1 + oy - 2.2).round(),
+                            1.0, art::c(art::GRASS[5]),
+                        );
                     }
                 } else if n < 0.58 {
-                    if h < 0.14 {
+                    if h < 0.22 {
                         draw_circle(p0.0 + ox, p0.1 + oy, 0.9, art::c(art::DIRT[3]));
-                    } else if h > 0.93 {
+                    } else if h > 0.90 {
                         draw_line(p0.0 + ox, p0.1 + oy, p0.0 + ox + 2.0, p0.1 + oy - 1.6, 1.0,
                             art::c(art::SAND[0]));
                     }
-                } else if h < 0.32 {
+                } else if h < 0.40 {
                     draw_line(p0.0 + ox, p0.1 + oy, p0.0 + ox + 4.0, p0.1 + oy - 1.2, 1.2,
                         art::c(art::HILL[0]));
                 }

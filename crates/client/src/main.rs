@@ -1260,7 +1260,6 @@ async fn run(
         if !ui.settings_open && pointer_in_window() {
             ui::draw_custom_cursor(scene.obs, scene.rules, scene.ui);
         }
-
         if cfg.demo && demo_next >= DEMO_TIMELINE.len() {
             let (last_at, _) = DEMO_TIMELINE[DEMO_TIMELINE.len() - 1];
             // 终局横幅留 2.5s 可见窗口（截图 + 人读）。
