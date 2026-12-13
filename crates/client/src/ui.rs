@@ -460,6 +460,34 @@ fn hover_kinds(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::input::Ui
     (enemy, own)
 }
 
+/// 指针所在的世界格。
+fn hovered_cell(ui: &crate::input::UiState) -> protocol::GridPos {
+    let (mx, my) = mouse_position();
+    crate::input::screen_to_grid(&ui.camera, (screen_width(), screen_height()), mx, my)
+}
+
+/// 指针下这一格**还有矿**（观察面稀疏列表）。
+fn hover_ore(obs: Option<&Observation>, ui: &crate::input::UiState) -> bool {
+    let Some(obs) = obs else { return false };
+    let at = hovered_cell(ui);
+    obs.ore
+        .iter()
+        .any(|c| c.x as i32 == at.x && c.y as i32 == at.y && c.amount > 0)
+}
+
+/// 当前选择集里有矿车（`MineOre` 能力）。
+fn selection_has_miner(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::input::UiState) -> bool {
+    let Some(obs) = obs else { return false };
+    ui.selection.iter().any(|id| {
+        obs.entities
+            .iter()
+            .find(|e| e.id == *id)
+            .and_then(|e| rules.items.get(&e.kind))
+            .map(|d| d.mine_ore.is_some())
+            .unwrap_or(false)
+    })
+}
+
 /// 指针是否在 UI（侧栏 / 设置面板）上——那时显示普通箭头。
 fn over_ui(ui: &crate::input::UiState) -> bool {
     let (mx, _my) = mouse_position();
@@ -533,8 +561,12 @@ pub fn draw_custom_cursor(obs: Option<&Observation>, rules: &Ruleset, ui: &crate
     let placing = ui.placing.is_some();
     let attack = enemy && !ui.spectator && !placing && !ui.selection.is_empty() && !ui_hover;
     let move_ready = !ui.spectator && !placing && !ui.selection.is_empty() && !ui_hover;
+    // 矿车 + 指向有矿的格 → 「去这里采矿」（琥珀色靶心）
+    let mine = move_ready && !enemy && selection_has_miner(obs, rules, ui) && hover_ore(obs, ui);
     if attack {
         draw_reticle(mx, my, Color::new(0.94, 0.22, 0.22, 0.98));
+    } else if mine {
+        draw_reticle(mx, my, Color::new(0.96, 0.72, 0.24, 0.98));
     } else if ui_hover {
         draw_arrow(mx, my, Color::new(0.86, 0.9, 0.95, 0.95));
     } else if placing {

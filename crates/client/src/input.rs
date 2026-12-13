@@ -348,10 +348,40 @@ pub struct View<'a> {
     pub entities: &'a [EntityView],
     /// 本地装载的静态地图（放置预览/小地图用；协议不下发地图数据）。
     pub map: &'a MapData,
+    /// **当前矿脉剩余储量**（行主序，来自观察面；采过的矿格会变 0）。
+    /// 用于「点矿 → 派矿车去采」的判定（不能把矿车派去已采空的格）。
+    pub ore: &'a [u32],
     /// 本地装载的规则表（占地/部署能力等显示口径）。
     pub rules: &'a Ruleset,
     /// 屏幕尺寸（宽, 高）。
     pub screen: (f32, f32),
+}
+
+impl View<'_> {
+    /// 该格当前矿脉储量（越界 = 0）。
+    pub fn ore_at(&self, c: &GridPos) -> u32 {
+        if c.x < 0 || c.y < 0 {
+            return 0;
+        }
+        let (x, y) = (c.x as u32, c.y as u32);
+        if x >= self.map.w || y >= self.map.h {
+            return 0;
+        }
+        self.ore
+            .get(y as usize * self.map.w as usize + x as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 该实体是不是矿车（`MineOre` 能力）。
+    fn is_miner(&self, id: EntityId) -> bool {
+        self.entities
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| self.rules.items.get(&e.kind))
+            .map(|d| d.mine_ore.is_some())
+            .unwrap_or(false)
+    }
 }
 
 /// 本地生产单（**渲染层账**）：本客户端已提交的 Build/Train。
@@ -692,6 +722,26 @@ impl UiState {
             }
         }
         let to = screen_to_grid(&self.camera, view.screen, x, y);
+        // 采矿指令：选中里有矿车，且点在**还有矿**的格上 → `Mine { target }`
+        // （引擎语义：指定矿区，矿车解除接管、直奔该格开采；不可达则回自动寻矿）。
+        // 混合选择时矿车去采矿、其它单位照常散开 Move。
+        let (miners, others): (Vec<EntityId>, Vec<EntityId>) = self
+            .selection
+            .iter()
+            .copied()
+            .partition(|id| view.is_miner(*id));
+        if !miners.is_empty() && view.ore_at(&to) > 0 {
+            let mut out =
+                vec![self.cmd(CommandKind::Mine { units: miners.clone(), target: Some(to.clone()) })];
+            if !others.is_empty() {
+                let cells = self.formation_cells(view, to.clone(), others.len());
+                for (id, cell) in others.into_iter().zip(cells) {
+                    out.push(self.cmd(CommandKind::Move { units: vec![id], to: cell }));
+                }
+            }
+            self.status = format!("矿车前往 ({}, {}) 采矿", to.x, to.y);
+            return out;
+        }
         if self.selection.len() <= 1 {
             self.status = format!("move to ({}, {})", to.x, to.y);
             return vec![self.cmd(CommandKind::Move { units: self.selection.clone(), to: to.clone() })];
@@ -929,6 +979,10 @@ mod tests {
         items.insert(1u32, item(1, ItemCategory::Vehicle, true).1);
         items.insert(2u32, item(2, ItemCategory::Building, false).1);
         items.insert(3u32, item(3, ItemCategory::Infantry, false).1);
+        // 矿车（`MineOre` 能力）——「点矿派矿车」用例用。
+        let mut miner = item(5, ItemCategory::Vehicle, false).1;
+        miner.mine_ore = Some(engine::ruleset::MineOreDef { capacity: 500, amount_per_tick: 25 });
+        items.insert(5u32, miner);
         Ruleset { items, ..Ruleset::default() }
     }
 
@@ -949,7 +1003,7 @@ mod tests {
     }
 
     fn view<'a>(map: &'a MapData, rules: &'a Ruleset, ents: &'a [EntityView]) -> View<'a> {
-        View { entities: ents, map, rules, screen: (1280.0, 720.0) }
+        View { entities: ents, map, ore: &map.ore, rules, screen: (1280.0, 720.0) }
     }
 
     /// 设置游戏速度：玩家发一条 `SetSpeed`（seq 递增）；旁观只读不发。
@@ -1112,6 +1166,67 @@ mod tests {
         let out = u.on_event(Ev::Up { x: 700.0, y: 320.0, right: true }, &v);
         assert!(out.is_empty(), "拖动抬起不下令");
         assert_eq!(u.selection, vec![1], "拖动抬起不取消选中");
+    }
+
+    /// 选中矿车 + 左键点**有矿的格** → `Mine { target }`（指定矿区）；
+    /// 点没矿的格仍走 `Move`；混合选择时矿车采矿、其它单位照常移动。
+    #[test]
+    fn test_click_ore_with_miner_sends_mine_order() {
+        let r = rules();
+        // 6×6 夹具，只把 (2,2) 置成有矿。
+        let mut m = map();
+        m.ore[2 * 6 + 2] = 100;
+        let ents = vec![ent(1, 0, 5, 0, 0)];
+        let v = view(&m, &r, &ents);
+        let mut u = ui(false);
+        u.selection = vec![1];
+        let (px, py) = u.camera.world_to_screen(v.screen, 2.5, 2.5);
+        let _ = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        let out = u.on_event(Ev::Up { x: px, y: py, right: false }, &v);
+        assert_eq!(out.len(), 1, "矿车点矿 = 一条 Mine");
+        match &out[0].kind {
+            CommandKind::Mine { units, target } => {
+                assert_eq!(units, &vec![1], "带选择集");
+                let t = target.as_ref().expect("指定矿区");
+                assert_eq!((t.x, t.y), (2, 2), "目标 = 点击的矿格");
+            }
+            other => panic!("期望 Mine，得到 {other:?}"),
+        }
+        assert!(u.status.contains("采矿"), "状态栏提示：{}", u.status);
+
+        // 点没有矿的格 → 仍是 Move（不会把矿车派去空地采空气）。
+        let v2 = view(&m, &r, &ents);
+        let (px, py) = u.camera.world_to_screen(v2.screen, 4.5, 1.5);
+        let _ = u.on_event(Ev::Down { x: px, y: py, right: false }, &v2);
+        let out = u.on_event(Ev::Up { x: px, y: py, right: false }, &v2);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].kind, CommandKind::Move { .. }), "非矿格 = Move");
+    }
+
+    /// 混合选择（矿车 + 坦克）点矿格 → 矿车 Mine、坦克 Move（各自一条）。
+    #[test]
+    fn test_mixed_selection_click_ore_splits_orders() {
+        let r = rules();
+        let mut m = map();
+        m.ore[2 * 6 + 2] = 100;
+        let ents = vec![ent(1, 0, 5, 0, 0), ent(2, 0, 1, 1, 0)];
+        let v = view(&m, &r, &ents);
+        let mut u = ui(false);
+        u.selection = vec![1, 2];
+        let (px, py) = u.camera.world_to_screen(v.screen, 2.5, 2.5);
+        let _ = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        let out = u.on_event(Ev::Up { x: px, y: py, right: false }, &v);
+        assert_eq!(out.len(), 2, "矿车 Mine + 坦克 Move");
+        assert!(
+            matches!(&out[0].kind, CommandKind::Mine { units, .. } if units == &vec![1]),
+            "第一条 = 矿车 Mine：{:?}",
+            out[0].kind
+        );
+        assert!(
+            matches!(&out[1].kind, CommandKind::Move { units, .. } if units == &vec![2]),
+            "第二条 = 坦克 Move：{:?}",
+            out[1].kind
+        );
     }
 
     /// Esc 语义：先取消（放置 → 菜单 → 选中），**没东西可取消时打开设置面板**
