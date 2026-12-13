@@ -3,8 +3,12 @@
 #   tcp_host（权威引擎） + 官方 Bot（`bots/official`，真实 TCP 公开协议）
 #   + Python 第三方示例（`bots/examples/python_miner`，独立进程）
 #
-# 产物（缺省落到 task-22 证据目录，可用 OUT_DIR 覆盖）：
+# 产物（缺省落到 `<repo>/out/botmatch`，可用 OUT_DIR 覆盖）：
 #   host.log / official.log / python.log / botmatch.ndjson / botmatch.handshake.json
+#
+# 注意：端口就绪探测会先连一下就关（不等握手），宿主因此会打印一条
+#   「拒绝连接 … 对端未发握手即关闭」
+# 这是探测产生的正常噪声，不是对局错误。
 #
 # 失败诊断（不静默 wait）：宿主提前退出 / Bot 未连上 / Bot 提前退出 /
 # 宿主未在期限内退出 / Bot 未在宿主关闭后退出，都会打印对应日志并以非零退出码结束。
@@ -14,7 +18,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-OUT_DIR="${OUT_DIR:-$ROOT/.superpowers/sdd/2026-12-12-ra2-like-rts-implementation/task-22-evidence/e2e}"
+OUT_DIR="${OUT_DIR:-$ROOT/out/botmatch}"
 mkdir -p "$OUT_DIR"
 
 PORT="${PORT:-}"
@@ -188,6 +192,7 @@ PY_STATUS=$?
 set -e
 
 echo "===== host.log ====="
+echo "（提示：若出现「拒绝连接 … 对端未发握手即关闭」，那是端口就绪探测，非错误）"
 cat "$HOST_LOG"
 echo "===== official.log (tail) ====="
 tail -n 5 "$OFF_LOG" || true
@@ -203,9 +208,9 @@ if grep -q '^end_state: none' "$HOST_LOG"; then
   exit 2
 fi
 if [[ "$OFF_STATUS" -ne 0 || "$PY_STATUS" -ne 0 ]]; then
-  echo "[run_bot_match] Bot 非零退出（official=$OFF_STATUS python=$PY_STATUS）" >&2
+  echo "[run_bot_match] Bot 非零退出（official=${OFF_STATUS} python=${PY_STATUS}）" >&2
   exit 3
 fi
 
-echo "[run_bot_match] OK（host=$HOST_STATUS official=$OFF_STATUS python=$PY_STATUS）"
+echo "[run_bot_match] OK (host=${HOST_STATUS} official=${OFF_STATUS} python=${PY_STATUS})"
 exit "$HOST_STATUS"
