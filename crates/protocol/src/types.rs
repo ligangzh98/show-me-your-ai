@@ -78,6 +78,14 @@ pub enum CommandKind {
     /// 取消该类别生产队列的**最后一条**（单位可多次点）；按剩余进度比例退款。
     /// 建筑类别 v1 只有一条（单槽），等价于取消在建建筑。
     CancelProduction { category: ProductionCategory },
+    /// **调整宿主实时节拍倍速**（RA 的「游戏速度」）：`permille` = 相对 1× 的
+    /// 千分比（1000 = 常规、2000 = 2×）。宿主 clamp 到 [250, 5000]（0.25×–5×）。
+    /// 这不是世界状态：引擎收到后**无世界效果**（与 `SetRally` 同口径，只占用
+    /// seq 与日志位），真正生效在宿主 pacing（`tcp_host`）。本地内嵌宿主同口径。
+    SetSpeed {
+        #[serde(with = "crate::serde_int::strict_int")]
+        permille: u64,
+    },
     /// 出兵集结点（设计预留）。**协议 v1 未实现**：引擎收到后无世界效果
     /// （不视为违规），M4/debt——勿在 v1 期待其生效。
     SetRally { at: GridPos },

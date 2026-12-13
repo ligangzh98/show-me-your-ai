@@ -152,6 +152,7 @@ fn test_message_roundtrip_all_core_types() {
             units: vec![],
             target: None,
         },
+        CommandKind::SetSpeed { permille: 2000 },
         CommandKind::Resign,
     ];
     for kind in &kinds {

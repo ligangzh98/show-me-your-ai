@@ -151,6 +151,11 @@ fn put_command(out: &mut Vec<u8>, c: &CommandKind) {
                 protocol::ProductionCategory::Vehicle => 2,
             });
         }
+        // 宿主节拍倍速（无世界效果，但仍入日志/哈希域：指令序列本身是权威输入）
+        CommandKind::SetSpeed { permille } => {
+            put_u8(out, 12);
+            put_u64(out, *permille);
+        }
         CommandKind::Resign => put_u8(out, 10),
     }
 }

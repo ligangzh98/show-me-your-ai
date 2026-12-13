@@ -63,7 +63,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use protocol::{
-    verify_handshake, Handshake, PlayerCommand, PlayerId, Role, COORD_SCALE, HP_SCALE, MONEY_SCALE,
+    verify_handshake, CommandKind, Handshake, PlayerCommand, PlayerId, Role, COORD_SCALE, HP_SCALE,
+    MONEY_SCALE,
 };
 
 use crate::engine::{Engine, EngineConfig};
@@ -334,6 +335,9 @@ pub fn run_tcp_host(
     let mut hashes = Vec::with_capacity(ticks as usize);
     let mut kicked: BTreeSet<PlayerId> = BTreeSet::new();
     let start = Instant::now();
+    // **动态倍速**（游戏速度）：初值 = `--speed`，运行期由 `SetSpeed` 指令改写。
+    let mut speed_now: f64 = f64::from(speed.max(0.05));
+    let mut next_at = start;
     let mut ran: u64 = 0;
 
     for t in 0..ticks {
@@ -373,7 +377,18 @@ pub fn run_tcp_host(
                     let Some(seat) = seat_v.iter().find(|s| s.session.slot == slot) else {
                         continue;
                     };
-                    match engine.submit(&seat.session, cmd) {
+                    // 游戏速度是**宿主 pacing 参数**（不是世界状态）：先摘出来，
+                    // 提交成功后生效；引擎侧对该指令无世界效果（只登记 seq/日志）。
+                    let speed_req = match &cmd.kind {
+                        CommandKind::SetSpeed { permille } => Some(*permille),
+                        _ => None,
+                    };
+                    let submitted = engine.submit(&seat.session, cmd);
+                    if let (Some(permille), Ok(())) = (speed_req, &submitted) {
+                        speed_now = (permille.clamp(250, 5_000) as f64) / 1000.0;
+                        println!("[host] 席位 {slot} 设置游戏速度 {speed_now:.2}×");
+                    }
+                    match submitted {
                         Ok(())
                         | Err(
                             SubmitError::TooLate
@@ -431,11 +446,15 @@ pub fn run_tcp_host(
             break;
         }
         if realtime {
-            let scaled_ms = ((t + 1) as f64 * tick_len_ms as f64 / speed.max(0.01) as f64) as u64;
-            let target = start + Duration::from_millis(scaled_ms);
+            // 增量排程：改倍速后**下一 tick 立即生效**（不回补历史时间）。
+            let step_ms = tick_len_ms as f64 / speed_now.max(0.05);
+            next_at += Duration::from_secs_f64(step_ms / 1000.0);
             let now = Instant::now();
-            if target > now {
-                thread::sleep(target - now);
+            if next_at > now {
+                thread::sleep(next_at - now);
+            } else if now.duration_since(next_at) > Duration::from_millis(500) {
+                // 落后超过 0.5s（宿主卡顿/倍速调低）→ 重新对齐，避免连追一串无睡眠 tick
+                next_at = now;
             }
         }
         if (t + 1) % 200 == 0 {

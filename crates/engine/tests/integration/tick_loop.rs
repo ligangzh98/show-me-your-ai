@@ -29,6 +29,35 @@ fn cmd(player: u8, seq: u64, to: (i32, i32)) -> PlayerCommand {
     }
 }
 
+/// 游戏速度（`SetSpeed`）是**宿主 pacing 参数**：引擎侧必须无世界效果
+/// （只占 seq/日志位），否则「调速度」会污染确定性世界状态。
+#[test]
+fn test_set_speed_is_world_noop() {
+    // 对照：同一 seed 两局，一局发 SetSpeed、一局不发 → 逐 tick 状态哈希必须全等。
+    let mut with = engine();
+    let mut without = engine();
+    let s = seat(&mut with, 0);
+    let _ = seat(&mut without, 0);
+
+    with.submit(
+        &s,
+        PlayerCommand {
+            player: 0,
+            seq: 1,
+            tick: 0,
+            kind: CommandKind::SetSpeed { permille: 3000 },
+        },
+    )
+    .expect("SetSpeed 是合法指令（不违规）");
+
+    for _ in 0..5 {
+        with.step();
+        without.step();
+        assert_eq!(with.state_hash(), without.state_hash(), "速度指令不得改世界状态");
+    }
+    assert_eq!(with.world().entities.len(), without.world().entities.len());
+}
+
 /// 4×4 全可走可建小图（无矿/无初始实体）：入队/上限/宽限用例的地形真源
 /// （`Engine::new`/`new_with_world` 必填 [`MapData`]，`validate_map` 把关）。
 fn small_map() -> MapData {

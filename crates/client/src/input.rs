@@ -379,6 +379,10 @@ pub struct UiState {
     pub next_seq: u64,
     /// 最近观察 tick（指令 `tick` 对齐提示字段）。
     pub tick: u64,
+    /// 设置面板开（F2）。
+    pub settings_open: bool,
+    /// 游戏速度（千分比，1000 = 1×）。本地展示值；真正生效在宿主 pacing。
+    pub speed_permille: u64,
 }
 
 impl UiState {
@@ -399,7 +403,20 @@ impl UiState {
             status: String::new(),
             next_seq: 1,
             tick: 0,
+            settings_open: false,
+            speed_permille: 1000,
         }
+    }
+
+    /// 设置游戏速度（千分比，1000 = 1×）：只发一条 `SetSpeed`，宿主 pacing 生效。
+    /// 旁观席位不发（只读）。
+    pub fn set_speed(&mut self, permille: u64) -> Vec<PlayerCommand> {
+        if self.spectator {
+            return Vec::new();
+        }
+        self.speed_permille = permille;
+        self.status = format!("游戏速度 {:.2}×", permille as f64 / 1000.0);
+        vec![self.cmd(CommandKind::SetSpeed { permille })]
     }
 
     /// 每帧同步：更新指令对齐 tick + 本地生产单收敛（渲染层账）。
@@ -854,6 +871,25 @@ mod tests {
 
     fn view<'a>(map: &'a MapData, rules: &'a Ruleset, ents: &'a [EntityView]) -> View<'a> {
         View { entities: ents, map, rules, screen: (1280.0, 720.0) }
+    }
+
+    /// 设置游戏速度：玩家发一条 `SetSpeed`（seq 递增）；旁观只读不发。
+    #[test]
+    fn test_set_speed_command_and_spectator_readonly() {
+        let mut u = ui(false);
+        let out = u.set_speed(2000);
+        assert_eq!(out.len(), 1, "一条速度指令");
+        assert_eq!(out[0].seq, 1, "seq 从 1 起");
+        assert!(
+            matches!(out[0].kind, CommandKind::SetSpeed { permille: 2000 }),
+            "载荷 = 千分比"
+        );
+        assert_eq!(u.speed_permille, 2000, "本地展示值同步");
+        let out2 = u.set_speed(1000);
+        assert_eq!(out2[0].seq, 2, "seq 严格递增");
+
+        let mut spec = ui(true);
+        assert!(spec.set_speed(3000).is_empty(), "旁观（只读）不发指令");
     }
 
     /// 回归：等轴下框选必须在**屏幕空间**求交。

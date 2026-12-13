@@ -598,6 +598,9 @@ fn apply_command(
         // Resign：置席位败因（随指令日志逐 tick 复现；「投降指令到达即记录入日志，
         // 但败因与其余同场生效」——终局只在 ③ 唯一评估点裁决）。
         CommandKind::SetRally { .. } => {}
+        // SetSpeed：**宿主**节拍倍速（游戏速度），不是世界状态——引擎只登记 seq，
+        // 无世界效果；生效在宿主 pacing（见 `crate::tcp_host`）。
+        CommandKind::SetSpeed { .. } => {}
         CommandKind::Resign => {
             resigned.insert(player);
         }

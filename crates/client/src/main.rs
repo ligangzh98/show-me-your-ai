@@ -403,6 +403,12 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
     let mut demo_next: usize = 0;
 
     loop {
+        // 系统光标隐藏：所有光标都是自绘的（RA 风格指针/靶心，见 ui::draw_custom_cursor）
+        show_mouse(false);
+        // F2 = 设置面板开关（游戏速度）。
+        if is_key_pressed(KeyCode::F2) {
+            ui.settings_open = !ui.settings_open;
+        }
         // 1. 取最新观察帧（权威状态唯一来源）。
         if let Some(o) = net.obs.lock().expect("obs 锁").take() {
             // 终局帧：最后一条观察携带 EndState（TCP/内嵌同口径），客户端
@@ -439,10 +445,37 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
 
         // 侧栏交互（页签 / 雷达 / 图标）——在借用 scene 之前处理，且**不**落到世界点击。
         let mut sidebar_consumed = false;
+        // 设置面板：打开时**优先**吃掉左键（面板外点击 = 关闭，不穿透到世界/侧栏）。
+        let mut settings_consumed = false;
+        if is_mouse_button_pressed(MouseButton::Left) && ui.settings_open {
+            let (mx, my) = mouse_position();
+            let inside = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
+            for (permille, r) in ui::speed_button_rects() {
+                if inside(r) {
+                    for cmd in ui.set_speed(permille) {
+                        trace(&format!("→ 指令 seq {} 游戏速度 {}‰", cmd.seq, permille));
+                        if let Some(a) = sfx.as_ref() {
+                            a.play(&a.click);
+                        }
+                        let _ = net.cmd_tx.send(cmd);
+                    }
+                    break;
+                }
+            }
+            if !inside(ui::settings_button_rect()) {
+                ui.settings_open = false;
+            }
+            settings_consumed = true;
+        }
         if is_mouse_button_pressed(MouseButton::Left) {
             let (mx, my) = mouse_position();
             let inside = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
             let mut consumed = false;
+            // 侧栏底部「设置」按钮
+            if inside(ui::settings_button_rect()) {
+                ui.settings_open = !ui.settings_open;
+                consumed = true;
+            }
             for (i, r) in ui::tab_rects().iter().enumerate() {
                 if inside(*r) {
                     ui.active_tab = i;
@@ -538,8 +571,15 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
         }
 
         for ev in evs {
-            // 侧栏那次点击已被消费 → 不再落到世界（避免"点图标顺手给单位下移动令"）。
-            if sidebar_consumed && matches!(ev, Ev::Down { .. } | Ev::Up { .. }) {
+            // 设置面板打开时：Esc 只关面板（不退放置/不投降）。
+            if ui.settings_open && matches!(ev, Ev::Esc) {
+                ui.settings_open = false;
+                continue;
+            }
+            // 侧栏/设置那次点击已被消费 → 不再落到世界（避免"点图标顺手给单位下移动令"）。
+            if (sidebar_consumed || settings_consumed)
+                && matches!(ev, Ev::Down { .. } | Ev::Up { .. })
+            {
                 continue;
             }
             for cmd in ui.on_event(ev, &view) {
@@ -732,7 +772,14 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
         );
         ui::draw_selection_panel(scene.obs, scene.rules, &ui.selection, lang, cjk_font.as_ref());
         ui::draw_message_bar(&ui.status, lang, cjk_font.as_ref());
-        ui::draw_cursor_hint(scene.obs, scene.rules, scene.ui);
+        ui::draw_settings_button(ui.settings_open, lang, cjk_font.as_ref());
+        ui::draw_settings_panel(
+            ui.settings_open,
+            ui.speed_permille,
+            lang,
+            cjk_font.as_ref(),
+        );
+        ui::draw_custom_cursor(scene.obs, scene.rules, scene.ui);
 
         if cfg.demo && demo_next >= DEMO_TIMELINE.len() {
             let (last_at, _) = DEMO_TIMELINE[DEMO_TIMELINE.len() - 1];
@@ -821,7 +868,14 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene, lang: l10n::Lan
     );
     ui::draw_selection_panel(scene.obs, scene.rules, &scene.ui.selection, lang, cjk_font);
     ui::draw_message_bar(&scene.ui.status, lang, cjk_font);
-    ui::draw_cursor_hint(scene.obs, scene.rules, scene.ui);
+    ui::draw_settings_button(scene.ui.settings_open, lang, cjk_font);
+    ui::draw_settings_panel(
+        scene.ui.settings_open,
+        scene.ui.speed_permille,
+        lang,
+        cjk_font,
+    );
+    ui::draw_custom_cursor(scene.obs, scene.rules, scene.ui);
     set_default_camera();
     let img = rt.texture.get_texture_data();
     let path = dir.join(format!("{name}.bmp"));

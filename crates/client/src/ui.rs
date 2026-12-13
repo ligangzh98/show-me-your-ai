@@ -398,14 +398,11 @@ pub fn draw_message_bar(text: &str, lang: Lang, font: Option<&Font>) {
     l10n::text(font, shown, 20.0, sh - 21.0, 15.0, c(0xa8d8b0));
 }
 
-/// 上下文光标徽标（ASCII 字形，任何字体都有）。
-pub fn draw_cursor_hint(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::input::UiState) {
-    let (mx, my) = mouse_position();
-    if mx <= 0.5 && my <= 0.5 {
-        return;
-    }
+/// 指针处的**悬停语义**：`(敌方实体, 己方实体)`。
+fn hover_kinds(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::input::UiState) -> (bool, bool) {
     let mut enemy = false;
     let mut own = false;
+    let (mx, my) = mouse_position();
     if let Some(obs) = obs {
         let at = crate::input::screen_to_grid(&ui.camera, (screen_width(), screen_height()), mx, my);
         for e in &obs.entities {
@@ -428,21 +425,211 @@ pub fn draw_cursor_hint(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::
             }
         }
     }
-    let placing = ui.placing.is_some();
-    let (col, glyph) = if enemy && !ui.spectator && !placing {
-        (Color::new(0.95, 0.3, 0.3, 0.95), "X")
-    } else if placing {
-        (Color::new(0.95, 0.85, 0.25, 0.95), "+")
-    } else if own {
-        (Color::new(0.9, 0.95, 1.0, 0.9), ">")
-    } else {
-        (Color::new(0.85, 0.9, 0.95, 0.75), "o")
-    };
-    let (x, y) = (mx + 14.0, my + 20.0);
-    draw_rectangle(x - 5.0, y - 11.0, 18.0, 16.0, Color::new(0.0, 0.0, 0.0, 0.55));
-    draw_text(glyph, x, y, 15.0, col);
+    (enemy, own)
 }
 
+/// 指针是否在 UI（侧栏 / 设置面板）上——那时显示普通箭头。
+fn over_ui(ui: &crate::input::UiState) -> bool {
+    let (mx, _my) = mouse_position();
+    ui.settings_open || mx >= screen_width() - SIDEBAR_W
+}
+
+/// 箭头光标多边形（相对箭尖，y 向下）：经典指针 + 尾部缺口。
+const ARROW: [(f32, f32); 7] = [
+    (0.0, 0.0),
+    (0.0, 18.0),
+    (4.6, 13.8),
+    (8.2, 20.6),
+    (11.4, 19.2),
+    (7.8, 12.6),
+    (13.2, 12.6),
+];
+
+fn draw_arrow(x: f32, y: f32, fill: Color) {
+    let dark = Color::new(0.03, 0.04, 0.05, 0.95);
+    let p: Vec<Vec2> = ARROW.iter().map(|(dx, dy)| Vec2::new(x + dx, y + dy)).collect();
+    // 描边：每条边先画粗黑线（先描后填，边缘干净）
+    for i in 0..p.len() {
+        let j = (i + 1) % p.len();
+        draw_line(p[i].x, p[i].y, p[j].x, p[j].y, 2.4, dark);
+    }
+    for i in 1..p.len() - 1 {
+        draw_triangle(p[0], p[i], p[i + 1], fill);
+    }
+    // 箭尖高光（1px 白线沿左边），90 年代像素光标的手感
+    draw_line(x, y, x, y + 17.0, 1.0, Color::new(1.0, 1.0, 1.0, 0.28));
+}
+
+/// 攻击光标：靶心（外圈 + 四向刻线 + **中心红心**）。
+fn draw_attack_cursor(x: f32, y: f32) {
+    let dark = Color::new(0.03, 0.04, 0.05, 0.95);
+    let red = Color::new(0.94, 0.22, 0.22, 0.98);
+    draw_circle_lines(x, y, 12.0, 3.2, dark);
+    draw_circle_lines(x, y, 12.0, 1.7, red);
+    for (dx, dy) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        let (ax, ay) = (x + dx * 9.0, y + dy * 9.0);
+        let (bx, by) = (x + dx * 18.0, y + dy * 18.0);
+        draw_line(ax, ay, bx, by, 2.8, dark);
+        draw_line(ax, ay, bx, by, 1.4, red);
+    }
+    // 中心红心（带深色描边 + 一点高光）
+    draw_circle(x, y, 4.8, dark);
+    draw_circle(x, y, 3.5, red);
+    draw_circle(x - 1.1, y - 1.3, 1.15, Color::new(1.0, 0.62, 0.62, 0.95));
+}
+
+/// RA 风格**自绘光标**（系统光标已由 `show_mouse(false)` 隐藏）：
+/// 空/选择 = 白箭头；有选择点地 = **绿色指针**（移动）；悬停敌方 = **红心靶心**
+/// （攻击）；放置模式 = 黄色箭头（放置）。
+pub fn draw_custom_cursor(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::input::UiState) {
+    let (mx, my) = mouse_position();
+    if mx <= 0.5 && my <= 0.5 {
+        return;
+    }
+    let (enemy, _own) = hover_kinds(obs, rules, ui);
+    let ui_hover = over_ui(ui);
+    let placing = ui.placing.is_some();
+    let attack = enemy && !ui.spectator && !placing && !ui.selection.is_empty() && !ui_hover;
+    let move_ready = !ui.spectator && !placing && !ui.selection.is_empty() && !ui_hover;
+    if attack {
+        draw_attack_cursor(mx, my);
+    } else if ui_hover {
+        draw_arrow(mx, my, Color::new(0.86, 0.9, 0.95, 0.95));
+    } else if placing {
+        // 放置：黄色箭头 + 底部小方块（点位提示）
+        draw_arrow(mx, my, Color::new(0.95, 0.84, 0.24, 0.98));
+        draw_rectangle_lines(mx + 14.0, my + 22.0, 10.0, 10.0, 1.6, Color::new(0.95, 0.84, 0.24, 0.9));
+    } else if move_ready {
+        // 移动：绿指针（与 RA2 的绿色移动光标同语义）
+        draw_arrow(mx, my, Color::new(0.24, 0.86, 0.4, 0.98));
+    } else {
+        draw_arrow(mx, my, Color::new(0.86, 0.9, 0.95, 0.95));
+    }
+}
+
+// ---- 设置面板（游戏速度）--------------------------------------------------
+
+/// 可选的游戏倍速（千分比）：0.5× / 1× / 1.5× / 2× / 3×。
+pub const SPEED_STEPS: [u64; 5] = [500, 1000, 1500, 2000, 3000];
+
+/// 侧栏底部「设置」按钮矩形。
+pub fn settings_button_rect() -> (f32, f32, f32, f32) {
+    let (sw, sh) = (screen_width(), screen_height());
+    (sw - SIDEBAR_W + 12.0, sh - 46.0, SIDEBAR_W - 24.0, 28.0)
+}
+
+/// 设置面板矩形（居中于游戏区，不压侧栏）。
+pub fn settings_panel_rect() -> (f32, f32, f32, f32) {
+    let (sw, sh) = (screen_width(), screen_height());
+    let (w, h) = (400.0f32, 238.0f32);
+    ((sw - SIDEBAR_W - w) / 2.0, (sh - h) / 2.0, w, h)
+}
+
+/// 倍速按钮矩形（与绘制共用同一套布局）。
+pub fn speed_button_rects() -> [(u64, (f32, f32, f32, f32)); 5] {
+    let (px, py, pw, _ph) = settings_panel_rect();
+    let bw = (pw - 32.0 - 4.0 * 8.0) / 5.0;
+    let mut out = [(0u64, (0.0, 0.0, 0.0, 0.0)); 5];
+    for (i, p) in SPEED_STEPS.iter().enumerate() {
+        let bx = px + 16.0 + i as f32 * (bw + 8.0);
+        out[i] = (*p, (bx, py + 92.0, bw, 40.0));
+    }
+    out
+}
+
+fn speed_label(permille: u64) -> String {
+    if permille % 1000 == 0 {
+        format!("{}×", permille / 1000)
+    } else {
+        format!("{:.1}×", permille as f64 / 1000.0)
+    }
+}
+
+/// 侧栏底部「设置 / 游戏速度」按钮。
+pub fn draw_settings_button(open: bool, lang: Lang, font: Option<&Font>) {
+    let (x, y, w, h) = settings_button_rect();
+    panel(x, y, w, h, if open { 0x2a323c } else { PANEL }, !open);
+    let label = if lang.zh() { "设置 · 游戏速度  [F2]" } else { "SETTINGS · GAME SPEED [F2]" };
+    let dim = l10n::measure(font, label, 13.0);
+    l10n::text(
+        font,
+        label,
+        x + (w - dim.width) / 2.0,
+        y + 19.0,
+        13.0,
+        c(if open { ACCENT } else { TEXT }),
+    );
+}
+
+/// 设置面板：压暗背景 + 游戏速度按钮组 + 提示。
+pub fn draw_settings_panel(open: bool, speed_permille: u64, lang: Lang, font: Option<&Font>) {
+    if !open {
+        return;
+    }
+    let (px, py, pw, ph) = settings_panel_rect();
+    draw_rectangle(
+        0.0,
+        0.0,
+        screen_width(),
+        screen_height(),
+        Color::new(0.0, 0.0, 0.0, 0.42),
+    );
+    panel(px, py, pw, ph, PANEL, false);
+    draw_rectangle_lines(px, py, pw, ph, 2.0, c(EDGE_LIGHT));
+    l10n::text(font, if lang.zh() { "设置" } else { "SETTINGS" }, px + 16.0, py + 32.0, 20.0, c(TEXT));
+    l10n::text(
+        font,
+        if lang.zh() { "游戏速度" } else { "GAME SPEED" },
+        px + 16.0,
+        py + 62.0,
+        15.0,
+        c(TEXT_DIM),
+    );
+    let (mx, my) = mouse_position();
+    for (permille, (bx, by, bw, bh)) in speed_button_rects() {
+        let active = permille == speed_permille;
+        let hot = mx >= bx && mx <= bx + bw && my >= by && my <= by + bh;
+        panel(
+            bx,
+            by,
+            bw,
+            bh,
+            if active {
+                0x33403a
+            } else if hot {
+                0x222a31
+            } else {
+                0x1b2126
+            },
+            !active,
+        );
+        let label = speed_label(permille);
+        let dim = l10n::measure(font, &label, 17.0);
+        l10n::text(
+            font,
+            &label,
+            bx + (bw - dim.width) / 2.0,
+            by + 26.0,
+            17.0,
+            c(if active { 0x8ae09a } else { TEXT }),
+        );
+        if active {
+            draw_rectangle_lines(bx, by, bw, bh, 2.0, c(0x5ac86e));
+        }
+    }
+    let hint = if lang.zh() {
+        "更快 = 生产 / 移动 / 战斗整体按倍数推进（全场同一倍速）"
+    } else {
+        "Faster = production / movement / combat all advance faster"
+    };
+    l10n::text(font, hint, px + 16.0, py + 162.0, 12.5, c(TEXT_DIM));
+    let close = if lang.zh() {
+        "点击框外 / F2 / Esc 关闭"
+    } else {
+        "click outside / F2 / Esc to close"
+    };
+    l10n::text(font, close, px + 16.0, py + ph - 20.0, 12.5, c(TEXT_DIM));
+}
 // ---- 命中测试（输入层用；与绘制共用同一套布局常量）----------------------
 
 pub fn tab_rects() -> [(f32, f32, f32, f32); 3] {
