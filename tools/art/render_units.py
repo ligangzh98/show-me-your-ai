@@ -34,6 +34,13 @@ Poly2 = list[tuple[float, float]]
 @dataclass
 class Mesh:
     prims: list[tuple[Poly2, float, float, str]] = field(default_factory=list)
+    # 任意面（倒角/斜顶等不规则几何）：(顶点3D, 法线, 材质)
+    raw: list[tuple[list[tuple[float, float, float]], tuple[float, float, float], str]] = field(
+        default_factory=list
+    )
+
+    def add_face(self, verts, normal, mat: str) -> None:
+        self.raw.append((verts, normal, mat))
 
     def add_box(self, mn, mx, mat: str) -> None:
         (x0, y0, z0), (x1, y1, z1) = mn, mx
@@ -57,6 +64,9 @@ def _centroid(poly: Poly2) -> tuple[float, float]:
 def _faces(mesh: Mesh, deg: float):
     """把每个棱柱展开成面：(顶点3D列表, 法线, 材质)。已绕质心旋转 deg。"""
     out = []
+    # 任意面（仅建筑用；deg=0 时不旋转）
+    for verts, n, mat in mesh.raw:
+        out.append((list(verts), n, mat))
     for poly, z0, z1, mat in mesh.prims:
         cx, cy = _centroid(poly)
         rp = []
