@@ -70,6 +70,10 @@ pub enum CmdError {
     InsufficientFunds { player: PlayerId },
     /// 该席位无此条目的完成未放置建筑（`pending_placement` 无匹配条目）。
     NoPendingPlacement { player: PlayerId, item: ItemId },
+    /// 建筑类别是**单槽**：已有在建/待放置条目时拒绝再次入队。
+    QueueBusy { player: PlayerId, item: ItemId },
+    /// 该类别队列为空（取消无对象）。
+    QueueEmpty { player: PlayerId },
 }
 
 impl fmt::Display for CmdError {
@@ -91,6 +95,10 @@ impl fmt::Display for CmdError {
                 write!(f, "席位 {player} 无条目 {item} 所属类别的已完成生产建筑（在建不计）")
             }
             CmdError::InsufficientFunds { player } => write!(f, "席位 {player} 资金不足"),
+            CmdError::QueueBusy { player, item } => {
+                write!(f, "席位 {player} 建筑队列已占用（单槽），拒绝条目 {item}")
+            }
+            CmdError::QueueEmpty { player } => write!(f, "席位 {player} 该类别队列为空"),
             CmdError::NoPendingPlacement { player, item } => {
                 write!(f, "席位 {player} 无完成未放置的条目 {item}")
             }

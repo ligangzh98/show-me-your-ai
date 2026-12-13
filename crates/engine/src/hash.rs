@@ -42,7 +42,7 @@ use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIn
 /// `Entity.attack_cooldown` 攻击冷却（Task 15 战斗字段布局变更）→ v8；
 /// 矿车真实行程：`MinerPhase` 阶段载荷改为无 `ticks_left`、`MinerState` 增
 /// `target_refinery`（矿车字段布局变更）→ v9。
-const DOMAIN: &[u8] = b"ra2-world-state-v9";
+const DOMAIN: &[u8] = b"ra2-world-state-v10";
 
 /// 权威状态哈希（blake3，32 字节）。
 pub fn hash_state(state: &WorldState) -> [u8; 32] {
@@ -142,6 +142,14 @@ fn put_command(out: &mut Vec<u8>, c: &CommandKind) {
                     put_grid_pos(out, g);
                 }
             }
+        }
+        CommandKind::CancelProduction { category } => {
+            put_u8(out, 11);
+            put_u8(out, match category {
+                protocol::ProductionCategory::Building => 0,
+                protocol::ProductionCategory::Infantry => 1,
+                protocol::ProductionCategory::Vehicle => 2,
+            });
         }
         CommandKind::Resign => put_u8(out, 10),
     }

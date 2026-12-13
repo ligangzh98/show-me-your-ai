@@ -537,6 +537,11 @@ fn test_enqueue_deducts_cost_per_category_queue_and_validation() {
     );
     assert_eq!(
         apply_enqueue(&mut w, &r, 0, REFINERY),
+        Err(CmdError::QueueBusy { player: 0, item: REFINERY }),
+        "建筑类别单槽：已有在建条目时拒绝再次入队"
+    );
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, INFANTRY),
         Err(CmdError::InsufficientFunds { player: 0 }),
         "资金不足拒绝"
     );
@@ -660,4 +665,48 @@ fn test_ruleset_hash_includes_category_and_produces() {
     let mut r5 = rules();
     r5.items.get_mut(&MINER).unwrap().produces = Some(ItemCategory::Infantry);
     assert_ne!(r5.hash(), h0, "produces None→Some 必须计入 ruleset_hash");
+}
+
+
+/// 取消生产：单位逐条撤回（全额退未开工条目）、建筑单槽撤回并按进度退款。
+#[test]
+fn test_cancel_production_refunds_and_frees_slot() {
+    use engine::economy::production::{apply_cancel_production, apply_enqueue};
+
+    let r = rules();
+    let mut w = world(1_000, vec![ent(1, 0, BARRACKS, 0, 0), conyard_ent(2, 0, CONYARD, 4, 0)]);
+    let funds0 = w.players[&0].funds;
+
+    // 两条步兵入队（各 200）→ 取消最后一条：未开工（progress=0）→ 全额退还 200。
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("步兵 1");
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("步兵 2");
+    assert_eq!(w.players[&0].funds, funds0 - 400);
+    apply_cancel_production(&mut w, &r, 0, ItemCategory::Infantry).expect("取消一条");
+    assert_eq!(w.players[&0].funds, funds0 - 200, "未开工条目全额退款");
+    assert_eq!(
+        w.queues.get(&(0, ItemCategory::Infantry)).map(|q| q.len()),
+        Some(1),
+        "仍保留一条"
+    );
+
+    // 建筑单槽：入队后拒绝第二条；取消后槽位释放，钱退回。
+    apply_enqueue(&mut w, &r, 0, POWER_PLANT).expect("电厂入队");
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, REFINERY),
+        Err(CmdError::QueueBusy { player: 0, item: REFINERY }),
+        "单槽占用中"
+    );
+    let before_cancel = w.players[&0].funds;
+    apply_cancel_production(&mut w, &r, 0, ItemCategory::Building).expect("取消建筑");
+    assert!(w.players[&0].funds > before_cancel, "退款到账");
+    assert!(
+        !w.queues.contains_key(&(0, ItemCategory::Building)),
+        "队列清空即移除键（不变量）"
+    );
+
+    // 空队列取消 → QueueEmpty（语义失败，不动世界）。
+    assert_eq!(
+        apply_cancel_production(&mut w, &r, 0, ItemCategory::Building),
+        Err(CmdError::QueueEmpty { player: 0 })
+    );
 }

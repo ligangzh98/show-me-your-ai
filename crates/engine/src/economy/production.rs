@@ -154,6 +154,17 @@ pub fn apply_enqueue(
     }
     let cost = def.cost;
     let category = def.category;
+    // **建筑单槽**（用户口径）：一次只能造一栋；单位可排队多条。
+    if category == ItemCategory::Building {
+        let busy = world
+            .queues
+            .get(&(player, ItemCategory::Building))
+            .map(|q| !q.is_empty())
+            .unwrap_or(false);
+        if busy {
+            return Err(CmdError::QueueBusy { player, item });
+        }
+    }
     {
         let p = world.players.get_mut(&player).expect("席位已证存在");
         if p.funds < cost {
@@ -303,4 +314,42 @@ pub fn on_building_destroyed(world: &mut WorldState, id: EntityId, rules: &Rules
     if let Some(p) = world.players.get_mut(&player) {
         p.funds = p.funds.saturating_add(refund);
     }
+}
+
+
+/// 取消该类别队列的**最后一条**（单位可重复调用逐条撤；建筑单槽 = 取消在建）。
+///
+/// 退款 `refund = cost × (total − progress) / total`（trunc、i128 中间值 + 饱和）——
+/// 未开打的条目 `progress == 0` → 全额；已完工的条目早已离开队列，不会走到这里。
+/// 队列空 → [`CmdError::QueueEmpty`]（语义失败、整体拒绝，不动世界）。
+pub fn apply_cancel_production(
+    world: &mut WorldState,
+    rules: &Ruleset,
+    player: PlayerId,
+    category: ItemCategory,
+) -> Result<(), CmdError> {
+    if !world.players.contains_key(&player) {
+        return Err(CmdError::NoSuchPlayer { player });
+    }
+    let key = (player, category);
+    let Some(queue) = world.queues.get_mut(&key) else {
+        return Err(CmdError::QueueEmpty { player });
+    };
+    let entry = queue.pop_back().ok_or(CmdError::QueueEmpty { player })?;
+    let empty = queue.is_empty();
+    if empty {
+        world.queues.remove(&key);
+    }
+    let cost = rules.items.get(&entry.item).map(|d| d.cost).unwrap_or(0);
+    let remaining = entry.total.saturating_sub(entry.progress);
+    let refund = if entry.total == 0 {
+        0
+    } else {
+        let v = (i128::from(cost) * i128::from(remaining)) / i128::from(entry.total);
+        v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    };
+    if let Some(p) = world.players.get_mut(&player) {
+        p.funds = p.funds.saturating_add(refund);
+    }
+    Ok(())
 }

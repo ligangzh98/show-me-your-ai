@@ -574,6 +574,14 @@ fn apply_command(
         CommandKind::Build { item } | CommandKind::Train { item } => {
             let _ = crate::economy::production::apply_enqueue(world, rules, player, *item);
         }
+        CommandKind::CancelProduction { category } => {
+            let cat = match category {
+                protocol::ProductionCategory::Building => crate::ruleset::ItemCategory::Building,
+                protocol::ProductionCategory::Infantry => crate::ruleset::ItemCategory::Infantry,
+                protocol::ProductionCategory::Vehicle => crate::ruleset::ItemCategory::Vehicle,
+            };
+            let _ = crate::economy::production::apply_cancel_production(world, rules, player, cat);
+        }
         CommandKind::Place { item, at } => {
             let _ = crate::economy::production::apply_place(
                 world,

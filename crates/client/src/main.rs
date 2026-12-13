@@ -461,24 +461,48 @@ async fn run(cfg: Cfg, map: MapData, rules: Ruleset, net: Net, _hs: Handshake) {
                     consumed = true;
                 }
             }
-            // 图标格 = 点选条目（与 B 菜单同一路径）
+            // 图标格 = 点选条目（与 B 菜单同一路径）；不可建造 → 只提示，不发指令
             if !consumed {
                 let hits: Vec<_> = ui::icon_rects(&rules, ui.active_tab)
                     .into_iter()
                     .filter(|(_, r)| inside(*r))
                     .collect();
                 if let Some((item, _)) = hits.first().copied() {
-                    let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, rules: &rules, screen };
-                    for cmd in ui.pick_item(&view, item) {
-                        if let Some(a) = sfx.as_ref() {
-                            a.play(&a.click);
+                    let (ok, why) = ui::can_enqueue(last_obs.as_ref(), &rules, ui.slot, item);
+                    if ok || ui::icon_rects(&rules, ui.active_tab).is_empty() {
+                        let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, rules: &rules, screen };
+                        for cmd in ui.pick_item(&view, item) {
+                            if let Some(a) = sfx.as_ref() {
+                                a.play(&a.click);
+                            }
+                            let _ = net.cmd_tx.send(cmd);
                         }
-                        let _ = net.cmd_tx.send(cmd);
+                    } else {
+                        ui.status = format!("不可建造：{why}");
                     }
                     consumed = true;
                 }
             }
             sidebar_consumed = consumed;
+        }
+
+        // 右键侧栏图标 = 取消该类别最后一条生产（退款按剩余进度）
+        if is_mouse_button_pressed(MouseButton::Right) {
+            let (mx, my) = mouse_position();
+            let inside = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
+            let hit = ui::icon_rects(&rules, ui.active_tab)
+                .into_iter()
+                .find(|(_, r)| inside(*r));
+            if let Some((item, _)) = hit {
+                let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, rules: &rules, screen };
+                for cmd in ui.cancel_item(&view, item) {
+                    if let Some(a) = sfx.as_ref() {
+                        a.play(&a.click);
+                    }
+                    let _ = net.cmd_tx.send(cmd);
+                }
+                sidebar_consumed = true;
+            }
         }
 
         // 2. 输入 → 抽象事件（每帧无条件推 Ev::Move，含无按键悬停——放置预览逐帧

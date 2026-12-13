@@ -595,6 +595,18 @@ impl UiState {
         }
     }
 
+    /// 右键侧栏图标：取消该条目所属类别的最后一条生产（退款按剩余进度）。
+    pub fn cancel_item(&mut self, view: &View, item: ItemId) -> Vec<PlayerCommand> {
+        let Some(def) = view.rules.items.get(&item) else { return Vec::new() };
+        let category = match def.category {
+            ItemCategory::Building => protocol::ProductionCategory::Building,
+            ItemCategory::Infantry => protocol::ProductionCategory::Infantry,
+            ItemCategory::Vehicle => protocol::ProductionCategory::Vehicle,
+        };
+        self.status = "取消生产（按剩余进度退款）".into();
+        vec![self.cmd(CommandKind::CancelProduction { category })]
+    }
+
     /// 从侧栏图标选条目（与 `B` 菜单同一路径：建筑→放置模式，单位→入队）。
     pub fn pick_item(&mut self, view: &View, item: ItemId) -> Vec<PlayerCommand> {
         self.on_pick_item(view, item)

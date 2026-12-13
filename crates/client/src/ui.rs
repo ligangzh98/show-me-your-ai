@@ -88,6 +88,58 @@ fn category_of(def: &engine::ruleset::ItemDef) -> usize {
     }
 }
 
+/// 该条目现在能不能下单（渲染层预判；引擎仍权威）。
+/// 返回 `(可下单, 不可下单原因)`。
+pub fn can_enqueue(
+    obs: Option<&Observation>,
+    rules: &Ruleset,
+    slot: PlayerId,
+    kind: u32,
+) -> (bool, &'static str) {
+    let Some(def) = rules.items.get(&kind) else {
+        return (false, "未知条目");
+    };
+    if def.build_method().is_some() {
+        return (false, "不可生产");
+    }
+    let obs = match obs {
+        Some(o) => o,
+        None => return (false, "等待观察"),
+    };
+    if obs.economy.funds < def.cost {
+        return (false, "资金不足");
+    }
+    // 生产前置：建筑要建造厂；步兵要兵营；载具要车厂（含矿车）。
+    let has_producer = obs.entities.iter().any(|e| {
+        if e.owner != slot {
+            return false;
+        }
+        let d = match rules.items.get(&e.kind) {
+            Some(d) => d,
+            None => return false,
+        };
+        match def.category {
+            ItemCategory::Building => d.is_conyard,
+            c => d.produces == Some(c),
+        }
+    });
+    if !has_producer {
+        return (false, "缺少生产建筑");
+    }
+    // 建筑单槽：已有在建/待放置就不可再下单。
+    if def.category == ItemCategory::Building {
+        let busy = obs
+            .production
+            .iter()
+            .any(|q| q.category == ProductionCategory::Building)
+            || obs.pending_placement.iter().any(|i| *i == kind);
+        if busy {
+            return (false, "已在建造");
+        }
+    }
+    (true, "")
+}
+
 fn progress_for(obs: Option<&Observation>, category: usize) -> Option<(u32, u64, u64)> {
     let obs = obs?;
     let want = match category {
@@ -197,9 +249,34 @@ pub fn draw_sidebar(
         }
         let cx = gx0 + col * (CELL + GAP);
         let cy = gy0 + row * (CELL + GAP);
-        panel(cx, cy, CELL, CELL, 0x1c2126, true);
+        let (enabled, _why) = can_enqueue(obs, rules, viewer, *kind);
+        panel(cx, cy, CELL, CELL, if enabled { 0x232a31 } else { 0x141a1e }, true);
         draw_icon(*kind, rules, viewer, cx, cy, CELL);
+        if !enabled && !pending.contains(kind) {
+            draw_rectangle(cx + 1.0, cy + 1.0, CELL - 2.0, CELL - 2.0, Color::new(0.04, 0.05, 0.06, 0.58));
+        }
+        // 悬停：可用 = 强调色边框；不可用 = 红框（配合状态栏原因）
+        let (mx, my) = mouse_position();
+        if mx >= cx && mx <= cx + CELL && my >= cy && my <= cy + CELL {
+            let col = if enabled {
+                c(ACCENT)
+            } else {
+                Color::new(0.75, 0.35, 0.35, 0.9)
+            };
+            draw_rectangle_lines(cx, cy, CELL, CELL, 2.0, col);
+        }
         let ready = pending.contains(kind);
+        // 队列角标（单位可多条）——右上角深底 + 数字
+        let queued = obs
+            .map(|o| o.production.iter().filter(|q| q.item == *kind).count())
+            .unwrap_or(0);
+        if queued > 0 {
+            let txt = format!("{queued}");
+            let dim = l10n::measure(font, &txt, 12.0);
+            let (bx, by) = (cx + CELL - dim.width - 12.0, cy + 3.0);
+            draw_rectangle(bx - 2.0, by, dim.width + 6.0, 14.0, Color::new(0.0, 0.0, 0.0, 0.82));
+            l10n::text(font, &txt, bx + 1.0, by + 11.0, 12.0, c(TEXT));
+        }
         if ready {
             draw_rectangle_lines(cx + 1.0, cy + 1.0, CELL - 2.0, CELL - 2.0, 2.0, c(0x5ac86e));
         }
@@ -209,13 +286,21 @@ pub fn draw_sidebar(
         let nm = l10n::measure(font, name, 11.0);
         let cm = l10n::measure(font, &cost, 11.0);
         draw_rectangle(cx + 1.0, cy + CELL - 30.0, CELL - 2.0, 29.0, c(0x14181c));
-        l10n::text(font, name, cx + 3.0, cy + CELL - 18.0, 11.0, c(TEXT));
+        l10n::text(
+            font,
+            name,
+            cx + 3.0,
+            cy + CELL - 18.0,
+            11.0,
+            if enabled || ready { c(TEXT) } else { c(0x5a6470) },
+        );
         if ready {
             let label = if lang.zh() { "可放置" } else { "READY" };
             let lm = l10n::measure(font, label, 11.0);
             l10n::text(font, label, cx + CELL - lm.width - 3.0, cy + CELL - 18.0, 11.0, c(0x5ac86e));
         } else {
-            l10n::text(font, &cost, cx + CELL - cm.width - 3.0, cy + CELL - 18.0, 11.0, c(ACCENT));
+            let cost_col = if enabled { c(ACCENT) } else { c(0x5a6470) };
+            l10n::text(font, &cost, cx + CELL - cm.width - 3.0, cy + CELL - 18.0, 11.0, cost_col);
         }
         let _ = nm;
         if let Some((_item, prog, total)) = produced.iter().find(|(i, _, _)| *i == *kind) {

@@ -75,6 +75,9 @@ pub enum CommandKind {
     Build { item: ItemId },
     Place { item: ItemId, at: GridPos },
     Train { item: ItemId },
+    /// 取消该类别生产队列的**最后一条**（单位可多次点）；按剩余进度比例退款。
+    /// 建筑类别 v1 只有一条（单槽），等价于取消在建建筑。
+    CancelProduction { category: ProductionCategory },
     /// 出兵集结点（设计预留）。**协议 v1 未实现**：引擎收到后无世界效果
     /// （不视为违规），M4/debt——勿在 v1 期待其生效。
     SetRally { at: GridPos },
