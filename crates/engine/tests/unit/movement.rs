@@ -22,10 +22,40 @@ cost = 0
 power = 0
 category = "vehicle"
 speed = 512
+
+[[items]]
+id = 2
+name = "wall"
+build_time = 1
+footprint = [2, 2]
+hp = 500
+cost = 0
+power = 0
+category = "building"
+speed = 0
 "#;
 
 fn rules() -> Ruleset {
     Ruleset::from_toml(RULES_TOML).expect("runner 规则表应可加载")
+}
+
+/// 1×1 实体（`pos` = 占地左上角格）。
+fn entity(id: EntityId, owner: u8, kind: u32, gx: i64, gy: i64) -> Entity {
+    Entity {
+        id,
+        owner,
+        kind,
+        pos_x: Fixed(gx * COORD_SCALE),
+        pos_y: Fixed(gy * COORD_SCALE),
+        hp: 100,
+        move_int: MoveIntegrator { path_param: 0, remainder: Fixed(0) },
+        order: None,
+        move_target: None,
+        attack_target: None,
+        attack_cooldown: 0,
+        deploy: None,
+        miner: None,
+    }
 }
 
 /// 8×8 开阔图，席位 0 一个 runner（item 1）站在 (0,0)。
@@ -53,6 +83,54 @@ fn submit(engine: &mut Engine, seat: &Session, seq: u64, kind: CommandKind) {
             PlayerCommand { player: 0, seq, tick: 0, kind },
         )
         .expect("指令应入队");
+}
+
+/// 建筑是**静态障碍**：单位寻路不能穿过建筑占地（v1 仍无单位间碰撞）。
+#[test]
+fn test_unit_paths_around_buildings() {
+    use engine::{PlayerState, RngState, WorldState};
+    use std::collections::BTreeMap;
+
+    let r = rules();
+    // runner 在 (1,3)，墙（2×2）在 (4,2)..(5,3)——正好挡在去 (7,3) 的直线路上。
+    let mut players = BTreeMap::new();
+    players.insert(0, PlayerState { funds: 0 });
+    let mut entities = BTreeMap::new();
+    let mut runner = entity(1, 0, 1, 1, 3);
+    runner.move_target = None;
+    entities.insert(1, runner);
+    entities.insert(2, entity(2, 0, 2, 4, 2));
+    let world = WorldState {
+        tick: 0,
+        rng: RngState(0),
+        players,
+        queues: BTreeMap::new(),
+        entities,
+        map: MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() },
+        pending_placement: Vec::new(),
+        next_entity_id: 3,
+    };
+    let mut e = Engine::new_with_world(EngineConfig::default(), world, map(), r)
+        .expect("预置世界应可开局");
+    let seat = Session::human_player(0);
+    e.attach_session(seat.clone());
+    submit(&mut e, &seat, 1, CommandKind::Move { units: vec![1], to: GridPos { x: 7, y: 3 } });
+
+    // 墙占地格：(4,2),(5,2),(4,3),(5,3)。
+    let blocked = |x: i64, y: i64| (x == 4 || x == 5) && (y == 2 || y == 3);
+    let mut arrived = false;
+    for _ in 0..40 {
+        e.step();
+        let u = &e.world().entities[&1];
+        let gx = u.pos_x.0.div_euclid(COORD_SCALE);
+        let gy = u.pos_y.0.div_euclid(COORD_SCALE);
+        assert!(!blocked(gx, gy), "单位不得进入建筑占地（({gx},{gy})）");
+        if gx == 7 && gy == 3 {
+            arrived = true;
+            break;
+        }
+    }
+    assert!(arrived, "绕开建筑后必须到达目标 (7,3)");
 }
 
 /// 规约（Task 14 接线）：`Move` 设移动目标且**同 tick 起步**（① 应用 → ② 步进）；

@@ -45,7 +45,7 @@
 use protocol::{CommandKind, EntityId, GridPos, PlayerId, COORD_SCALE};
 
 use crate::deploy::CmdError;
-use crate::move_::{cell_at, find_path};
+use crate::move_::{building_cells, cell_at, find_path_blocked};
 use crate::ruleset::{ItemDef, Ruleset};
 use crate::state::{MinerPhase, MinerState, WorldState};
 
@@ -108,7 +108,8 @@ pub fn apply_miner_order(
                 st.target_refinery = None;
                 st.phase = MinerPhase::Idle;
                 let from = GridPos { x: px, y: py };
-                if find_path(&world.map, from, cell.clone()).is_some() {
+                let blocked = building_cells(world, rules);
+                if find_path_blocked(&world.map, from, cell.clone(), &blocked).is_some() {
                     st.target_ore = Some((cell.x, cell.y));
                     st.phase = MinerPhase::TravelingToOre;
                     travel_to = Some(cell.clone());
@@ -178,15 +179,17 @@ fn tick_miner(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
                 // **回到上次的矿格**：玩家用 `Mine{target}` 指定的矿区、或自动选中的
                 // 同一矿脉，卸货后要回去继续采（不是每次重新选最近的矿）。采空/不可达
                 // 才丢掉旧目标重选。
+                let blocked = building_cells(world, rules);
                 let keep = st.target_ore.filter(|c| {
                     world.map.ore_amounts.get(c).copied().unwrap_or(0) > 0
-                        && find_path(&world.map, cur.clone(), GridPos { x: c.0, y: c.1 }).is_some()
+                        && find_path_blocked(&world.map, cur.clone(), GridPos { x: c.0, y: c.1 }, &blocked)
+                            .is_some()
                 });
                 if let Some(c) = keep {
                     Some(Plan::Ore(c))
                 } else {
                     st.target_ore = None;
-                    select_ore(world, cur).map(Plan::Ore)
+                    select_ore(world, rules, cur).map(Plan::Ore)
                 }
             };
             match plan {
@@ -236,7 +239,7 @@ fn tick_miner(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
                 .and_then(|c| world.map.ore_amounts.get(&c).copied())
                 .unwrap_or(0);
             if left == 0 {
-                match select_ore(world, cur) {
+                match select_ore(world, rules, cur) {
                     Some(cell) => {
                         st.target_ore = Some(cell);
                         st.phase = MinerPhase::TravelingToOre;
@@ -279,7 +282,7 @@ fn tick_miner(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
                     }
                 } else if depleted {
                     // 采空但未满载：立即改投下一矿格（同上，本 tick 无移动推进）。
-                    match select_ore(world, cur) {
+                    match select_ore(world, rules, cur) {
                         Some(next) => {
                             st.target_ore = Some(next);
                             st.phase = MinerPhase::TravelingToOre;
@@ -356,7 +359,7 @@ fn write_stop(world: &mut WorldState, id: EntityId) {
 /// 就近**可达**矿格（[`WorldState::map`] 稀疏储量只存 > 0）：按
 /// `(曼哈顿格距, (x, y) 字典序)` 升序逐候选 `find_path` 探测，首个可达者胜出。
 /// 全部不可达 → `None`（调用方停采，不远程采集）。
-fn select_ore(world: &WorldState, from: GridPos) -> Option<(i32, i32)> {
+fn select_ore(world: &WorldState, rules: &Ruleset, from: GridPos) -> Option<(i32, i32)> {
     let mut candidates: Vec<((i32, i32), u32)> = world
         .map
         .ore_amounts
@@ -365,8 +368,10 @@ fn select_ore(world: &WorldState, from: GridPos) -> Option<(i32, i32)> {
         .collect();
     // 确定性：距离优先，等距按格坐标字典序（与旧 `nearest_ore` 同 tie-break）。
     candidates.sort_by_key(|&(cell, d)| (d, cell.0, cell.1));
+    let blocked = building_cells(world, rules);
     candidates.into_iter().map(|(cell, _)| cell).find(|&cell| {
-        find_path(&world.map, from.clone(), GridPos { x: cell.0, y: cell.1 }).is_some()
+        find_path_blocked(&world.map, from.clone(), GridPos { x: cell.0, y: cell.1 }, &blocked)
+            .is_some()
     })
 }
 
@@ -392,10 +397,13 @@ fn select_refinery(
         candidates.push((d, e.id, cell));
     }
     candidates.sort_by_key(|&(d, id, _)| (d, id));
+    let blocked = building_cells(world, rules);
     candidates
         .into_iter()
         .map(|(_, id, cell)| (id, cell))
-        .find(|(_, cell)| find_path(&world.map, from.clone(), cell.clone()).is_some())
+        .find(|(_, cell)| {
+            find_path_blocked(&world.map, from.clone(), cell.clone(), &blocked).is_some()
+        })
 }
 
 /// 实体定点坐标 → 锚点格（占地矩形左上角格，与 [`crate::map`] / [`crate::deploy`] 同源）。

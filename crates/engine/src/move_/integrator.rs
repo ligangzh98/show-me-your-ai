@@ -35,7 +35,6 @@
 
 use protocol::{Fixed, GridPos, COORD_SCALE};
 
-use crate::move_::path::find_path;
 use crate::ruleset::Ruleset;
 use crate::state::{MoveIntegrator, WorldState};
 
@@ -61,13 +60,20 @@ pub fn step_movement(world: &mut WorldState, rules: &Ruleset) {
         .filter(|e| e.move_target.is_some())
         .map(|e| e.id)
         .collect();
+    // 本 tick 的建筑占地（静态障碍）：每 tick 重算一次，所有单位共用。
+    let blocked = crate::move_::path::building_cells(world, rules);
     for id in ids {
-        step_entity(world, rules, id);
+        step_entity(world, rules, id, &blocked);
     }
 }
 
 /// 单实体推进（不可达/0 速/无规则条目 = 零效果）。
-fn step_entity(world: &mut WorldState, rules: &Ruleset, id: u64) {
+fn step_entity(
+    world: &mut WorldState,
+    rules: &Ruleset,
+    id: u64,
+    blocked: &std::collections::BTreeSet<(i32, i32)>,
+) {
     let (speed, target, mut px, mut py, mut remainder, mut path_param) = {
         let e = &world.entities[&id];
         let Some(target) = e.move_target.clone() else { return };
@@ -87,7 +93,7 @@ fn step_entity(world: &mut WorldState, rules: &Ruleset, id: u64) {
 
     // 路点序列 = find_path 结果第 2 格起的锚点（已在目标格内时 = 目标锚点）。
     let cur = cell_at(Fixed(px), Fixed(py));
-    let wlist: Vec<(i64, i64)> = match find_path(&world.map, cur, target) {
+    let wlist: Vec<(i64, i64)> = match crate::move_::path::find_path_blocked(&world.map, cur, target, blocked) {
         None => return, // 不可达：原地不动、目标保留（每 tick 重算）
         Some(p) if p.len() >= 2 => p[1..]
             .iter()

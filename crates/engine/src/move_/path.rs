@@ -63,12 +63,47 @@ fn heuristic(x: i32, y: i32, to: &GridPos) -> u64 {
     COST_ORTHO * max + (COST_DIAG - COST_ORTHO) * min
 }
 
+/// 建筑占地格（**静态障碍**：单位不能穿建筑）。不含单位——v1 没有单位间碰撞。
+pub fn building_cells(world: &crate::state::WorldState, rules: &crate::ruleset::Ruleset) -> BTreeSet<(i32, i32)> {
+    let mut set: BTreeSet<(i32, i32)> = BTreeSet::new();
+    for e in world.entities.values() {
+        let Some(def) = rules.items.get(&e.kind) else { continue };
+        if def.category != crate::ruleset::ItemCategory::Building {
+            continue;
+        }
+        // 精炼厂不挡路：矿车要「开进」精炼厂卸货（卸货判据是到达其锚点格）。
+        if def.is_refinery {
+            continue;
+        }
+        let x0 = e.pos_x.0.div_euclid(protocol::COORD_SCALE) as i32;
+        let y0 = e.pos_y.0.div_euclid(protocol::COORD_SCALE) as i32;
+        for dy in 0..def.footprint.1.max(1) as i32 {
+            for dx in 0..def.footprint.0.max(1) as i32 {
+                set.insert((x0 + dx, y0 + dy));
+            }
+        }
+    }
+    set
+}
+
 /// 网格 A* 寻路（语义契约见模块文档）。
 pub fn find_path(map: &MapState, from: GridPos, to: GridPos) -> Option<Vec<GridPos>> {
+    find_path_blocked(map, from, to, &BTreeSet::new())
+}
+
+/// 带**额外障碍**的 A*：`blocked` 里的格不可走（建筑占地）。
+/// 起点豁免（单位可能因建筑盖上来而站在障碍里——允许它走出来）；终点不豁免。
+pub fn find_path_blocked(
+    map: &MapState,
+    from: GridPos,
+    to: GridPos,
+    blocked: &BTreeSet<(i32, i32)>,
+) -> Option<Vec<GridPos>> {
     if from == to {
         return Some(vec![from]);
     }
-    if !walkable(map, from.x, from.y) || !walkable(map, to.x, to.y) {
+    let passable = |x: i32, y: i32| walkable(map, x, y) && !blocked.contains(&(x, y));
+    if !walkable(map, from.x, from.y) || !passable(to.x, to.y) {
         return None;
     }
 
@@ -103,11 +138,11 @@ pub fn find_path(map: &MapState, from: GridPos, to: GridPos) -> Option<Vec<GridP
         let cur_g = g[&(x, y)];
         for (i, &(dx, dy)) in NEIGHBOR_ORDER.iter().enumerate() {
             let (nx, ny) = (x + dx, y + dy);
-            if !walkable(map, nx, ny) {
+            if !passable(nx, ny) {
                 continue;
             }
             let diagonal = dx != 0 && dy != 0;
-            if diagonal && (!walkable(map, x + dx, y) || !walkable(map, x, y + dy)) {
+            if diagonal && (!passable(x + dx, y) || !passable(x, y + dy)) {
                 continue; // 禁切角：对角要求两正交邻格均可走
             }
             let step = if diagonal { COST_DIAG } else { COST_ORTHO };
