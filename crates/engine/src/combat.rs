@@ -12,13 +12,19 @@
 //! - **交战循环（v1 极简）**：有攻击目标的实体按 `EntityId` 升序结算（顺序写死
 //!   ——同 tick 内先死者的还击打不出）：目标死亡/丢失 → 清目标（连同追击
 //!   [`crate::state::Entity::move_target`]，防悬空）；射程内 → 站桩开火
-//!   （清追击移动目标），冷却到点打一发；射程外 → **追击**——v1 简化：逐 tick
-//!   把 [`crate::state::Entity::move_target`] 重设为目标**当前格锚点**，复用
-//!   [`crate::move_::step_movement`] 沿 [`crate::move_::find_path`] 路径推进
-//!   （不预测目标移动、无走打微操）。无武器/条目缺失 → 不能交战（清目标）。
+//!   （清追击移动目标），冷却到点打一发；射程外 → **追击**——把
+//!   [`crate::state::Entity::move_target`] 重设为目标的**外围槽位**（见下），
+//!   复用 [`crate::move_::step_movement`] 沿 [`crate::move_::find_path`] 路径
+//!   推进（不预测目标移动、无走打微操）。无武器/条目缺失 → 不能交战（清目标）。
+//! - **围攻槽位（多单位不叠）**：追击目标不是目标锚点格，而是「**能开火**且不在
+//!   目标占地内」的外围格——候选按 `(x, y)` 升序、以 `id % len` 为起点扫描，
+//!   跳过被占（按条目 footprint 判占地）与被**更小 id** 实体认领的格；因此 N 个
+//!   单位围同一目标会各占一格，不会全部挤在目标身上。全部不可用 → 退回锚点格
+//!   （兜底不阻塞）。id 优先级（而非先到先得）避免互相挤走、来回抖。
 //! - **射程口径（v1）**：双方 [`crate::move_::cell_at`] 格的**切比雪夫距离** ≤
 //!   `range`（[`crate::ruleset::WeaponDef::range`]，整数格）；不计占地/朝向
-//!   （footprint 建筑以锚点格计——v1 简化）。
+//!   （footprint 建筑以锚点格计——v1 简化）。槽位候选与射程**同口径**，保证
+//!   到位即可开火（否则会站在射程外干等）。
 //! - **冷却节奏**：开火置 `attack_cooldown = cooldown_ticks`；交战中（有攻击
 //!   目标）每 tick 递减 1、归零方可再开火——`cooldown_ticks = N` 即 **N tick
 //!   一发**（0 = 每 tick 一发）；脱离交战冻结（再交战续用）。
@@ -145,9 +151,15 @@ fn engage(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
             cooldown = weapon.cooldown_ticks;
         }
     } else {
-        // 射程外：追击——move_target 逐 tick 重设为目标当前格（v1 简化），
-        // 换 leg 清路径进度（与 apply_command 的 Move 同口径）。
-        chase(world, id, tc);
+        // 射程外：追击——走到**目标外围的槽位**（按 entity id 分配、避占），
+        // 而不是所有人挤到目标锚点格（多单位围上去会重叠成一坨）。
+        let footprint = rules
+            .items
+            .get(&target.kind)
+            .map(|d| (d.footprint.0 as i32, d.footprint.1 as i32))
+            .unwrap_or((1, 1));
+        let slot = attack_slot(world, rules, id, tc, footprint, weapon.range);
+        chase(world, id, slot);
     }
     if let Some(e) = world.entities.get_mut(&id) {
         e.attack_cooldown = cooldown;
@@ -171,7 +183,92 @@ fn hold(world: &mut WorldState, id: EntityId) {
     }
 }
 
-/// 追击：移动目标重设为目标当前格锚点（未变则不动，路径进度继续累计）。
+/// 攻击槽位：**能开火的外围格**里按 `id` 取一格（单调确定性）。
+///
+/// 候选 = 与目标锚点切比雪夫距离 ≤ `range`（与 `engage` 的射程判定同口径，
+/// 保证到位即能开火）且**不在目标占地内**、可走、未被任何实体占地、未被
+/// 更小 id 的实体认领的格。按 `(x, y)` 升序 + `id % len` 起点扫描。
+/// 全不可用 → 退回目标锚点格（兜底，不阻塞）。
+fn attack_slot(
+    world: &WorldState,
+    rules: &Ruleset,
+    id: EntityId,
+    target_cell: protocol::GridPos,
+    footprint: (i32, i32),
+    range: i64,
+) -> protocol::GridPos {
+    let r = range.max(1).min(i64::from(i32::MAX)) as i32;
+    let (tw, th) = (footprint.0.max(1), footprint.1.max(1));
+    let mut ring: Vec<protocol::GridPos> = Vec::new();
+    for dy in -r..=(th - 1 + r) {
+        for dx in -r..=(tw - 1 + r) {
+            if dx.abs().max(dy.abs()) > r {
+                continue;
+            }
+            // 目标占地内的格不给站（否则单位会画在建筑身上）。
+            if (0..tw).contains(&dx) && (0..th).contains(&dy) {
+                continue;
+            }
+            let c = protocol::GridPos { x: target_cell.x + dx, y: target_cell.y + dy };
+            if walkable(world, &c) && !occupied(world, rules, &c) {
+                ring.push(c);
+            }
+        }
+    }
+    if ring.is_empty() {
+        return target_cell;
+    }
+    ring.sort_by(|a, b| (a.x, a.y).cmp(&(b.x, b.y)));
+    let start = (id as usize) % ring.len();
+    for k in 0..ring.len() {
+        let c = ring[(start + k) % ring.len()].clone();
+        if !claimed_by_lower_id(world, id, &c) {
+            return c;
+        }
+    }
+    ring[start].clone()
+}
+
+fn walkable(world: &WorldState, c: &protocol::GridPos) -> bool {
+    if world.map.cells.is_empty() {
+        return true;
+    }
+    if c.x < 0 || c.y < 0 || c.x as u32 >= world.map.w || c.y as u32 >= world.map.h {
+        return false;
+    }
+    world
+        .map
+        .cells
+        .get(c.y as usize * world.map.w as usize + c.x as usize)
+        .copied()
+        .unwrap_or(0)
+        != 0
+}
+
+/// 该格是否被某实体**占地**（按条目 footprint 判定，不只锚点格）。
+fn occupied(world: &WorldState, rules: &Ruleset, c: &protocol::GridPos) -> bool {
+    world.entities.values().any(|e| {
+        let ex = e.pos_x.0.div_euclid(protocol::COORD_SCALE) as i32;
+        let ey = e.pos_y.0.div_euclid(protocol::COORD_SCALE) as i32;
+        let (fw, fh) = rules
+            .items
+            .get(&e.kind)
+            .map(|d| ((d.footprint.0 as i32).max(1), (d.footprint.1 as i32).max(1)))
+            .unwrap_or((1, 1));
+        c.x >= ex && c.x < ex + fw && c.y >= ey && c.y < ey + fh
+    })
+}
+
+/// 该格已被**更小 id** 的实体认领（正在追击往那里走）→ 让位。
+/// 用 id 优先级而非「先到先得」是为了避免两支部队互相把对方挤走、来回抖。
+fn claimed_by_lower_id(world: &WorldState, id: EntityId, c: &protocol::GridPos) -> bool {
+    world
+        .entities
+        .values()
+        .any(|e| e.id < id && e.move_target.as_ref() == Some(c))
+}
+
+/// 追击：移动目标重设（未变则不动，路径进度继续累计）。
 fn chase(world: &mut WorldState, id: EntityId, target_cell: protocol::GridPos) {
     if let Some(e) = world.entities.get_mut(&id) {
         if e.move_target.as_ref() != Some(&target_cell) {

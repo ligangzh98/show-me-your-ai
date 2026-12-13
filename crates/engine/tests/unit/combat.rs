@@ -208,6 +208,50 @@ fn test_death_cleans_attack_references() {
     assert_eq!(e.move_target, None, "目标丢失必须解除追击");
 }
 
+/// 围攻：多个单位打同一目标 → 各自领**不同**的外围槽位，且不站进目标占地。
+#[test]
+fn test_multi_unit_attack_spreads_slots_outside_target_footprint() {
+    let r = rules();
+    // 目标 = 兵营（2×2，锚点 (4,4)，占地 4..=5 × 4..=5）；三个枪手在远端。
+    let mut w = world(vec![
+        ent(1, 0, 1, 0, 0, 100),
+        ent(2, 0, 1, 1, 7, 100),
+        ent(3, 0, 1, 7, 1, 100),
+        ent(9, 1, 3, 4, 4, 1000),
+    ]);
+    for id in [1, 2, 3] {
+        w.entities.get_mut(&id).unwrap().attack_target = Some(9);
+    }
+    tick_combat(&mut w, &r);
+
+    let slots: Vec<GridPos> = [1, 2, 3]
+        .iter()
+        .filter_map(|id| w.entities[id].move_target.clone())
+        .collect();
+    assert_eq!(slots.len(), 3, "三个单位都进入追击");
+    // 槽位互不相同（不挤在一格）。
+    let uniq: std::collections::BTreeSet<(i32, i32)> =
+        slots.iter().map(|c| (c.x, c.y)).collect();
+    assert_eq!(uniq.len(), 3, "三单位三个不同槽位: {slots:?}");
+    for c in &slots {
+        // 不得站进目标占地 4..=5 × 4..=5。
+        assert!(
+            !(c.x >= 4 && c.x <= 5 && c.y >= 4 && c.y <= 5),
+            "槽位不得落在目标占地内: {c:?}"
+        );
+        // 必须真的在射程内（否则到位也开不了火、会原地干等）。
+        let d = (c.x - 4).abs().max((c.y - 4).abs());
+        assert!(d <= 2, "槽位必须在射程 2 内: {c:?} d={d}");
+    }
+    // 追击目标随 tick 稳定（不会因为别人占位而每 tick 抖动换格）。
+    let before: Vec<Option<GridPos>> =
+        [1, 2, 3].iter().map(|id| w.entities[id].move_target.clone()).collect();
+    tick_combat(&mut w, &r);
+    let after: Vec<Option<GridPos>> =
+        [1, 2, 3].iter().map(|id| w.entities[id].move_target.clone()).collect();
+    assert_eq!(before, after, "追击槽位收敛后不抖动");
+}
+
 /// 规约（Task 12 硬纪律测试钉）：`tick_combat` 杀生产建筑（`produces` 有值）→
 /// **实体移除之前** `on_building_destroyed` → 所产类别队列取消 + 按剩余进度
 /// 退款**到账**。顺序反了（先移除再退款）钩子读不到实体、退款为 0——金额
