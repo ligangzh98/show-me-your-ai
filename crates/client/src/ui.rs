@@ -611,9 +611,12 @@ pub fn push_ai_line(buf: &mut std::collections::VecDeque<String>, line: String) 
     buf.push_back(line);
 }
 
-/// 左侧决策栏矩形（顶到「消息条」上方的整条左缘）。
+/// 左侧决策栏高度占屏幕的比例（2/5；不占满整屏，下面留给地图）。
+pub const AI_PANEL_H_FRAC: f32 = 0.4;
+
+/// 左侧决策栏矩形（左上角起，占屏幕高度 2/5）。
 pub fn ai_panel_rect(sh: f32) -> (f32, f32, f32, f32) {
-    let h = (sh - 8.0 - 50.0).max(140.0);
+    let h = (sh * AI_PANEL_H_FRAC).max(160.0).min((sh - 8.0 - 50.0).max(140.0));
     (8.0, 8.0, AI_PANEL_W, h)
 }
 
@@ -1449,11 +1452,12 @@ mod tests {
     }
 
     #[test]
-    fn test_ai_panel_geometry_fits_screen() {
+    fn test_ai_panel_geometry_is_two_fifths_of_screen() {
         let (x, y, w, h) = ai_panel_rect(720.0);
         assert_eq!((x, y, w), (8.0, 8.0, AI_PANEL_W));
+        assert!((h - 288.0).abs() < 0.01, "720 高时占 2/5 = 288px，实际 {h}");
         assert!(y + h <= 720.0 - 50.0 + 0.01, "不能压到消息条");
-        assert!(ai_panel_visible_rows(720.0) >= 20, "侧栏应该能显示很多行");
+        assert!(ai_panel_visible_rows(720.0) >= 12, "半屏高度仍应能看到十几行");
     }
 
     #[test]
