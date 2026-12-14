@@ -86,6 +86,49 @@ def selftest():
     assert "commands" in msgs[0]["content"]
     assert "power_plant" in msgs[0]["content"]
     assert msgs[1]["role"] == "user" and len(msgs[1]["content"]) > 100
+
+    # ---- 模型输出解析与校验（Task 9）----
+    cmds, errs = commander.parse_model_output(
+        '```json\n{"commands":[{"op":"build","item":"barracks"}]}\n```'
+    )
+    assert errs == [], errs
+    assert cmds[0]["item"] == "barracks"
+
+    cmds, errs = commander.parse_model_output("随便说点话")
+    assert cmds == [] and errs, (cmds, errs)
+
+    cmds, errs = commander.parse_model_output('{"commands":[{"op":"build"}, 3]}')
+    assert errs, (cmds, errs)
+
+    kinds, errs = commander.validate_commands(
+        [
+            {"op": "build", "item": "no_such"},
+            {"op": "move", "units": [999], "x": 1, "y": 1},
+            {"op": "place", "item": "barracks", "x": 300, "y": 40},
+            {"op": "attack", "units": [12], "target": 77},
+        ],
+        obs,
+        rules,
+        (96, 96),
+    )
+    assert kinds == [] and len(errs) == 4, (kinds, errs)
+
+    kinds, errs = commander.validate_commands(
+        [
+            {"op": "build", "item": "barracks"},
+            {"op": "mine", "units": [5]},
+            {"op": "attack", "units": [5], "target": 77},
+            {"op": "place", "item": "barracks", "x": 30, "y": 40},
+        ],
+        obs,
+        rules,
+        (96, 96),
+    )
+    assert errs == [], errs
+    assert kinds[0] == {"Build": {"item": 6}}, kinds
+    assert kinds[1] == {"Mine": {"units": [5], "target": None}}
+    assert kinds[2] == {"Attack": {"units": [5], "target": 77}}
+    assert kinds[3] == {"Place": {"item": 6, "at": {"x": 30, "y": 40}}}
     print("selftest OK")
     return 0
 

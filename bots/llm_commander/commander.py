@@ -4,7 +4,10 @@
 """
 
 import ast
+import json
 import pathlib
+
+import protocol
 
 # ---------------------------------------------------------------------------
 # 规则表（data/factions/first.toml）
@@ -314,6 +317,172 @@ def build_digest(obs, rules, walk, history, map_size):
     if len(text) > 12000:
         text = text[:11900] + "\n…（后略）"
     return text
+
+
+# ---------------------------------------------------------------------------
+# 模型输出解析与校验（只翻译，不决策）
+# ---------------------------------------------------------------------------
+
+VALID_OPS = {
+    "build",
+    "place",
+    "train",
+    "mine",
+    "move",
+    "attack",
+    "stop",
+    "deploy",
+    "cancel_deploy",
+    "repair",
+    "sell",
+    "set_primary",
+}
+
+
+def parse_model_output(text):
+    """从模型回复里抽出 `commands`（容忍 ```json 包裹与前后闲聊）。
+
+    返回 `(commands, errors)`；解析失败时 commands 为空、errors 说明原因。
+    """
+    if not isinstance(text, str):
+        return [], ["模型输出不是字符串"]
+    s = text.strip()
+    if "```" in s:
+        head = s.find("```")
+        rest = s[head + 3 :]
+        if rest.lstrip().lower().startswith("json"):
+            rest = rest.lstrip()[4:]
+        end = rest.rfind("```")
+        if end >= 0:
+            s = rest[:end]
+    i = s.find("{")
+    j = s.rfind("}")
+    if i < 0 or j <= i:
+        return [], ["输出里没有 JSON 对象"]
+    try:
+        obj = json.loads(s[i : j + 1])
+    except Exception as exc:  # noqa: BLE001 - 模型输出不可信，任何解析错误都算失败
+        return [], ["JSON 解析失败：%s" % exc]
+    if not isinstance(obj, dict):
+        return [], ["顶层不是 JSON 对象"]
+    raw = obj.get("commands")
+    if raw is None:
+        return [], ['缺少 "commands"']
+    if not isinstance(raw, list):
+        return [], ['"commands" 必须是数组']
+    cmds = []
+    errors = []
+    for idx, c in enumerate(raw):
+        if isinstance(c, dict):
+            cmds.append(c)
+        else:
+            errors.append("commands[%d] 不是对象" % idx)
+    return cmds, errors
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def validate_commands(cmds, obs, rules, map_size):
+    """把模型指令翻成协议 kind；不合法整条丢弃并给出原因（回喂下一轮）。
+
+    这里**不做**资源/放置合法性判断（引擎是权威，失败靠观察回喂）。
+    """
+    kinds = []
+    errors = []
+    own = {e["id"] for e in obs["entities"] if e["owner"] == obs["you"]}
+    visible = {e["id"] for e in obs["entities"]}
+    w, h = map_size
+
+    def item_id(name):
+        r = rules.get(name) if isinstance(name, str) else None
+        return None if r is None else r["id"]
+
+    def units(cmd):
+        u = cmd.get("units")
+        if not isinstance(u, list) or not u:
+            errors.append("units 必须是非空数组")
+            return None
+        bad = [x for x in u if x not in own]
+        if bad:
+            errors.append("单位 %s 不属于本席位" % bad)
+            return None
+        return u
+
+    def cell(cmd):
+        x, y = cmd.get("x"), cmd.get("y")
+        if not _is_int(x) or not _is_int(y):
+            errors.append("坐标必须是整数：(%r,%r)" % (x, y))
+            return None
+        if not (0 <= x < w and 0 <= y < h):
+            errors.append("坐标越界：(%d,%d)" % (x, y))
+            return None
+        return x, y
+
+    for cmd in cmds:
+        op = cmd.get("op")
+        if op not in VALID_OPS:
+            errors.append("未知 op：%r" % (op,))
+            continue
+        if op in ("build", "train", "place"):
+            iid = item_id(cmd.get("item"))
+            if iid is None:
+                errors.append("未知条目：%r" % (cmd.get("item"),))
+                continue
+        if op == "build":
+            kinds.append(protocol.kind_build(iid))
+        elif op == "train":
+            kinds.append(protocol.kind_train(iid))
+        elif op == "place":
+            at = cell(cmd)
+            if at is None:
+                continue
+            kinds.append(protocol.kind_place(iid, at[0], at[1]))
+        elif op == "mine":
+            u = units(cmd)
+            if u is not None:
+                kinds.append(protocol.kind_mine(u))
+        elif op == "move":
+            u = units(cmd)
+            at = cell(cmd)
+            if u is not None and at is not None:
+                kinds.append(protocol.kind_move(u, at[0], at[1]))
+        elif op == "attack":
+            u = units(cmd)
+            target = cmd.get("target")
+            if u is None:
+                continue
+            if target not in visible:
+                errors.append("attack 目标 %r 不在观察里" % (target,))
+                continue
+            kinds.append(protocol.kind_attack(u, target))
+        elif op == "stop":
+            u = units(cmd)
+            if u is not None:
+                kinds.append(protocol.kind_stop(u))
+        elif op in ("deploy", "cancel_deploy"):
+            unit = cmd.get("unit")
+            if unit not in own:
+                errors.append("单位 %r 不属于本席位" % (unit,))
+                continue
+            kinds.append(
+                protocol.kind_deploy(unit)
+                if op == "deploy"
+                else protocol.kind_cancel_deploy(unit)
+            )
+        elif op in ("repair", "sell", "set_primary"):
+            b = cmd.get("building")
+            if b not in own:
+                errors.append("建筑 %r 不属于本席位" % (b,))
+                continue
+            if op == "repair":
+                kinds.append(protocol.kind_repair(b, bool(cmd.get("on", True))))
+            elif op == "sell":
+                kinds.append(protocol.kind_sell(b))
+            else:
+                kinds.append(protocol.kind_set_primary(b))
+    return kinds, errors
 
 
 # ---------------------------------------------------------------------------
