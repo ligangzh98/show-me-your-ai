@@ -165,10 +165,51 @@ fn scan_maps() -> Vec<PathBuf> {
         }
     }
     out.sort();
+    let mut out = visible_maps(out);
     if out.is_empty() {
         out.push(PathBuf::from("data/maps/duel_64.toml"));
     }
     out
+}
+
+/// 可选地图列表：隐藏随机图落盘文件（`gen_*`，只供本局与回放使用）。
+fn visible_maps(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|p| {
+            !p.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .starts_with("gen_")
+        })
+        .collect()
+}
+
+/// 随机图文件名（含 seed，便于与同 seed 的对局日志配对）。
+fn gen_map_filename(unix_secs: u64, seed: u64) -> String {
+    format!("gen_{unix_secs}-seed{seed}.toml")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 开局时生成随机图并落盘到 `data/maps/`（`load_data` 靠该目录向上找 `factions/`）。
+fn make_random_map(seed: u64) -> Result<PathBuf, String> {
+    let (_, rules) = engine::load_data(std::path::Path::new("data/maps/duel_64.toml"))
+        .map_err(|e| format!("装载规则失败: {e}"))?;
+    let map = engine::mapgen::generate(
+        &engine::mapgen::MapGenParams { seed, ..Default::default() },
+        &rules,
+    )
+    .map_err(|e| format!("生成地图失败: {e}"))?;
+    let path = PathBuf::from("data/maps").join(gen_map_filename(now_secs(), seed));
+    std::fs::write(&path, map.to_toml(&format!("gen-seed{seed}")))
+        .map_err(|e| format!("写地图失败: {e}"))?;
+    Ok(path)
 }
 
 fn pick_port() -> u16 {
@@ -243,7 +284,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
     let mut speed_idx: usize = 1; // 1×
     let port = pick_port();
 
-    let status = error;
+    let mut status = error;
     loop {
         // 菜单用系统光标（游戏内才隐藏并自绘）。
         show_mouse(true);
@@ -284,22 +325,27 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         let rowh = 54.0;
         let mut ry = py + 26.0;
 
-        // ① 地图
+        // ① 地图（内置图 + 末尾「随机地图」伪项）
         l10n::text(font, if zh { "地图" } else { "MAP" }, lx, ry + 24.0, 15.0, art::c(TEXT));
-        let map_name = maps[map_idx]
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("?")
-            .to_string();
+        let total = maps.len() + 1;
+        let map_name = if map_idx == maps.len() {
+            if zh { "随机地图（按种子生成）" } else { "RANDOM MAP (BY SEED)" }.to_string()
+        } else {
+            maps[map_idx]
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("?")
+                .to_string()
+        };
         if button(font, (cx, ry + 2.0, 34.0, 30.0), "<", false, 15.0, mx, my, pressed) {
-            map_idx = (map_idx + maps.len() - 1) % maps.len();
+            map_idx = (map_idx + total - 1) % total;
         }
         let box_r = (cx + 42.0, ry + 2.0, 300.0, 30.0);
         panel(box_r.0, box_r.1, box_r.2, box_r.3, PANEL_DARK);
         let mw = l10n::measure(font, &map_name, 15.0);
         l10n::text(font, &map_name, box_r.0 + (box_r.2 - mw.width) / 2.0, box_r.1 + 21.0, 15.0, art::c(TEXT));
         if button(font, (cx + 350.0, ry + 2.0, 34.0, 30.0), ">", false, 15.0, mx, my, pressed) {
-            map_idx = (map_idx + 1) % maps.len();
+            map_idx = (map_idx + 1) % total;
         }
         ry += rowh;
 
@@ -468,8 +514,22 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
             let tw = l10n::measure(font, t, 22.0);
             l10n::text(font, t, (sw - tw.width) / 2.0, sh / 2.0, 22.0, art::c(TEXT));
             next_frame().await;
+
+            // 选中「随机地图」时即时生成（<5ms），失败回菜单显示原因。
+            let map = if map_idx < maps.len() {
+                maps[map_idx].clone()
+            } else {
+                match make_random_map(seed) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        status = Some(e);
+                        next_frame().await;
+                        continue;
+                    }
+                }
+            };
             return Some(Launch {
-                map: maps[map_idx].clone(),
+                map,
                 seed,
                 speed_permille: crate::ui::SPEED_STEPS[speed_idx],
                 opponent,
@@ -480,5 +540,28 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         }
 
         next_frame().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_maps_hides_generated_files() {
+        let paths: Vec<PathBuf> = ["duel_64", "field_96", "gen_1-seed2"]
+            .iter()
+            .map(|n| PathBuf::from(format!("data/maps/{n}.toml")))
+            .collect();
+        let kept = visible_maps(paths);
+        assert_eq!(kept.len(), 2);
+        assert!(kept
+            .iter()
+            .all(|p| !p.file_stem().unwrap().to_str().unwrap().starts_with("gen_")));
+    }
+
+    #[test]
+    fn generated_filename_carries_seed() {
+        assert_eq!(gen_map_filename(1_700_000_000, 42), "gen_1700000000-seed42.toml");
     }
 }
