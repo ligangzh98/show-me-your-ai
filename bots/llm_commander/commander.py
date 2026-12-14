@@ -694,6 +694,51 @@ def _describe(kind, names):
     return op
 
 
+def status_line(obs, rules):
+    """一行给观战者的「AI 当前在造什么」：生产队列 / 待放置 / 在建 / 部队。
+
+    观战席位的观察里**没有**参赛方的生产队列（协议只把己方生产面发给参赛席位），
+    所以这行由 Bot 自己拼好、随 stdout 发给客户端显示。
+    """
+    names = id_to_name(rules)
+    own = [e for e in obs["entities"] if e["owner"] == obs["you"]]
+
+    def pct(prog, total):
+        return 0 if not total else int(prog * 100 / total)
+
+    queues = []
+    for q in obs.get("production", []):
+        queues.append("%s %d%%" % (_names(names, q["item"]), pct(q["progress"], q["total"])))
+    pending = [_names(names, i) for i in obs.get("pending_placement", [])]
+    building = []
+    for e in own:
+        if e.get("constructing"):
+            prog, total = e["constructing"]
+            building.append("%s %d%%" % (_names(names, e["kind"]), pct(prog, total)))
+
+    infantry = vehicle = miner = 0
+    for e in own:
+        if e.get("constructing"):
+            continue
+        name = names.get(e["kind"], "")
+        r = rules.get(name, {})
+        if r.get("category") == "infantry":
+            infantry += 1
+        elif r.get("category") == "vehicle":
+            if r.get("mine_ore"):
+                miner += 1
+            else:
+                vehicle += 1
+
+    parts = ["生产：" + ("；".join(queues) if queues else "空闲")]
+    if pending:
+        parts.append("待放置：" + "、".join(pending))
+    parts.append("部队：步兵%d 载具%d 矿车%d" % (infantry, vehicle, miner))
+    if building:
+        parts.append("在建：" + "、".join(building))
+    return "[Q] " + " ｜ ".join(parts)
+
+
 def state_line(tick, kinds, errors, names=None, elapsed=None, seconds=None):
     """stdout 一行摘要：第几 tick/几秒、做了什么、被拒了什么、模型花了多久。"""
     parts = [_describe(k, names) for k in kinds]
@@ -955,6 +1000,7 @@ def run(args):
                 seconds=last_tick / float(hs["tick_hz"]),
             )
             safe_print(line)
+            safe_print(status_line(obs, rules))
             if not stdout_ok():
                 # 父进程（客户端）没了：静默退出，让宿主按掉线收尾。
                 link.closed = True

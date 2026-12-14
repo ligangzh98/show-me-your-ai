@@ -225,6 +225,8 @@ struct Net {
     ai_lines: Arc<Mutex<std::collections::VecDeque<String>>>,
     /// Bot 掉线原因（`Some` = 已掉线）。
     ai_dead: Arc<Mutex<Option<String>>>,
+    /// Bot 每轮发来的「当前建造/生产状态」（`[Q] …` 行）。
+    ai_status: Arc<Mutex<Option<String>>>,
     obs: Arc<Mutex<Option<Observation>>>,
     end: Arc<Mutex<Option<EndState>>>,
     closed: Arc<AtomicBool>,
@@ -647,7 +649,12 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         children.push(bot);
         let mut net = spawn_io(conn);
         if let Some(out) = bot_stdout {
-            pump_ai_stdout(out, net.ai_lines.clone(), net.ai_dead.clone());
+            pump_ai_stdout(
+                out,
+                net.ai_lines.clone(),
+                net.ai_dead.clone(),
+                net.ai_status.clone(),
+            );
         }
         if let Err(e) = wait_first_frame(&net, &mut children, &bot_log) {
             kill_children(&mut children);
@@ -714,6 +721,7 @@ fn pump_ai_stdout(
     out: std::process::ChildStdout,
     lines: Arc<Mutex<std::collections::VecDeque<String>>>,
     dead: Arc<Mutex<Option<String>>>,
+    status: Arc<Mutex<Option<String>>>,
 ) {
     thread::spawn(move || {
         use std::io::{BufRead, BufReader};
@@ -721,7 +729,12 @@ fn pump_ai_stdout(
         for line in reader.lines() {
             match line {
                 Ok(l) => {
-                    if let Ok(mut q) = lines.lock() {
+                    if l.starts_with("[Q] ") {
+                        // 状态行常驻面板顶部，不进滚动历史。
+                        if let Ok(mut st) = status.lock() {
+                            *st = Some(l);
+                        }
+                    } else if let Ok(mut q) = lines.lock() {
                         ui::push_ai_line(&mut q, l);
                     }
                 }
@@ -921,6 +934,7 @@ fn spawn_embedded(cfg: &Cfg, map: &MapData, rules: &Ruleset) -> Result<Net, Stri
     Ok(Net {
         ai_lines: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         ai_dead: Arc::new(Mutex::new(None)),
+        ai_status: Arc::new(Mutex::new(None)),
         obs: obs_slot,
         end: end_slot,
         closed,
@@ -963,6 +977,7 @@ fn spawn_io(mut conn: Connection) -> Net {
     Net {
         ai_lines: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         ai_dead: Arc::new(Mutex::new(None)),
+        ai_status: Arc::new(Mutex::new(None)),
         obs: obs_slot,
         end: end_slot,
         closed,
@@ -1641,13 +1656,15 @@ async fn run(
         if cfg.llm.is_some() {
             let lines = net.ai_lines.lock().expect("ai lines");
             let dead = net.ai_dead.lock().expect("ai dead");
+            let status = net.ai_status.lock().expect("ai status").clone();
             // 注意：`end_guard` 已在上面持锁到本帧结束，这里**不能**再锁一次
             // （std::sync::Mutex 不可重入 → 会当场死锁，表现为窗口卡在启动画面）。
             let finished = end_guard.is_some();
             let (px, py, pw, ph) = ui::ai_panel_rect(screen_height());
             let (mxp, myp) = mouse_position();
             let hover = mxp >= px && mxp <= px + pw && myp >= py && myp <= py + ph;
-            let visible = ui::ai_panel_visible_rows(screen_height());
+            let status_rows = ui::ai_panel_status_rows(status.as_deref());
+            let visible = ui::ai_panel_visible_rows(screen_height(), status_rows);
             let total = ui::ai_panel_row_count(&lines);
             if hover {
                 // macroquad 0.4 的 mouse_wheel 返回 (x, y)；只用纵向。
@@ -1665,6 +1682,7 @@ async fn run(
             }
             ai_view_end = ui::draw_ai_panel(
                 ui::ai_panel_state(&lines, ui::panel_dead(dead.as_deref(), finished), true),
+                status.as_deref(),
                 ai_view_end,
                 lang,
                 cjk_font.as_ref(),

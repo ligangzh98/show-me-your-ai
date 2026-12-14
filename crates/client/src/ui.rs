@@ -620,10 +620,21 @@ pub fn ai_panel_rect(sh: f32) -> (f32, f32, f32, f32) {
     (8.0, 8.0, AI_PANEL_W, h)
 }
 
-/// 一屏能显示多少行（给滚动钳制用）。
-pub fn ai_panel_visible_rows(sh: f32) -> usize {
+/// 状态块（`[Q] …`）折行后占几行；`None`/空 = 0。
+pub fn ai_panel_status_rows(status: Option<&str>) -> usize {
+    match status {
+        Some(s) if !s.trim().is_empty() => {
+            wrap_for_panel(s.trim_start_matches("[Q] ").trim(), AI_PANEL_COLS).len()
+        }
+        _ => 0,
+    }
+}
+
+/// 一屏能显示多少条**历史**（扣掉标题与状态块）。
+pub fn ai_panel_visible_rows(sh: f32, status_rows: usize) -> usize {
     let (_, _, _, h) = ai_panel_rect(sh);
-    (((h - 44.0) / AI_PANEL_LINE_H).floor() as usize).max(1)
+    let used = 38.0 + status_rows as f32 * AI_PANEL_LINE_H + if status_rows > 0 { 6.0 } else { 0.0 };
+    (((h - used - 10.0) / AI_PANEL_LINE_H).floor() as usize).max(1)
 }
 
 /// 显示宽度：ASCII 记 1，CJK/全角记 2。
@@ -754,6 +765,7 @@ pub fn ai_panel_state<'a>(
 /// `scroll_from_bottom` = 0 跟随最新；> 0 表示往上翻了多少行（历史）。
 pub fn draw_ai_panel(
     state: AiPanelState<'_>,
+    status: Option<&str>,
     view_end: Option<usize>,
     lang: Lang,
     font: Option<&Font>,
@@ -770,11 +782,26 @@ pub fn draw_ai_panel(
     draw_rectangle_lines(x, y, w, h, 1.0, c(EDGE_DARK));
     l10n::text(font, l10n::ui(lang, "ai_panel"), x + 10.0, y + 20.0, 13.0, c(ACCENT));
 
+    // 「AI 当前状态」固定块：观战席位拿不到参赛方的生产队列，这行由 Bot 自己发来。
+    let status_rows: Vec<String> = status
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| wrap_for_panel(s.trim_start_matches("[Q] ").trim(), AI_PANEL_COLS))
+        .unwrap_or_default();
+    let mut sy = y + 38.0;
+    for row in &status_rows {
+        l10n::text(font, row, x + 10.0, sy, 12.0, c(TEXT));
+        sy += AI_PANEL_LINE_H;
+    }
+    if !status_rows.is_empty() {
+        draw_line(x + 10.0, sy + 2.0, x + w - 10.0, sy + 2.0, 1.0, c(EDGE_DARK));
+        sy += 6.0;
+    }
+
     let rows: Vec<String> = lines
         .iter()
         .flat_map(|l| wrap_for_panel(l, AI_PANEL_COLS))
         .collect();
-    let visible = ai_panel_visible_rows(sh);
+    let visible = ai_panel_visible_rows(sh, status_rows.len());
     let len = rows.len();
     let end = match view_end {
         None => len,
@@ -798,7 +825,7 @@ pub fn draw_ai_panel(
     );
 
     let start = end.saturating_sub(visible);
-    let mut ty = y + 38.0;
+    let mut ty = sy;
     if rows.is_empty() {
         l10n::text(
             font,
@@ -818,7 +845,7 @@ pub fn draw_ai_panel(
         let hint = l10n::ui(lang, "ai_panel_scroll_hint");
         l10n::text(font, hint, x + 10.0, y + h - 8.0, 11.0, c(0x5a6470));
         // 细滚动条（右缘）：滑块位置 = 当前视图在历史中的比例。
-        let track_y = y + 30.0;
+        let track_y = y + 30.0 + status_rows.len() as f32 * AI_PANEL_LINE_H;
         let track_h = h - 58.0;
         let frac = (end as f32 / rows.len() as f32).clamp(0.0, 1.0);
         let thumb_h = (track_h * visible as f32 / rows.len() as f32).max(12.0);
@@ -1457,7 +1484,8 @@ mod tests {
         assert_eq!((x, y, w), (8.0, 8.0, AI_PANEL_W));
         assert!((h - 288.0).abs() < 0.01, "720 高时占 2/5 = 288px，实际 {h}");
         assert!(y + h <= 720.0 - 50.0 + 0.01, "不能压到消息条");
-        assert!(ai_panel_visible_rows(720.0) >= 12, "半屏高度仍应能看到十几行");
+        assert!(ai_panel_visible_rows(720.0, 0) >= 12, "半屏高度仍应能看到十几行");
+        assert!(ai_panel_visible_rows(720.0, 3) < ai_panel_visible_rows(720.0, 0));
     }
 
     #[test]

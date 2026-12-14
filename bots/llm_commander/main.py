@@ -199,6 +199,11 @@ def selftest():
     line = commander.state_line(1240, [], ["未知条目：'foo'"], names)
     assert "拒绝" in line and "foo" in line, line
 
+    q = commander.status_line(obs, rules)
+    assert q.startswith("[Q] ") and "生产：" in q and "部队：" in q, q
+    assert "power_plant" in q and "war_factory" in q, q
+    assert "0%" in q, q
+
     # ---- 检测（--check）对着本机假端点（Task 11）----
     srv = commander.start_fake_openai(models=["m1"], chat_body='{"ok":true}')
     try:
