@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use engine::{load_data, m0_map, m0_rules, run_headless, EngineConfig};
+use engine::{load_data, m0_map, m0_rules, run_headless, EngineConfig, TeamAssignment};
 
 fn usage() -> &'static str {
     "用法: headless --seed <u64> --ticks <N> --log <out.ndjson> [--map <map.toml>]"
@@ -28,6 +28,7 @@ fn main() -> ExitCode {
     let mut ticks: Option<u64> = None;
     let mut log: Option<PathBuf> = None;
     let mut map: Option<PathBuf> = None;
+    let mut teams_csv: Option<String> = None;
 
     let take = |i: usize, flag: &str| -> Result<String, String> {
         args.get(i + 1).cloned().ok_or_else(|| format!("{flag} 缺参数值"))
@@ -44,6 +45,7 @@ fn main() -> ExitCode {
             "--ticks" => parse_u64(i, "--ticks").map(|v| ticks = Some(v)),
             "--log" => take(i, "--log").map(|v| log = Some(PathBuf::from(v))),
             "--map" => take(i, "--map").map(|v| map = Some(PathBuf::from(v))),
+            "--teams" => take(i, "--teams").map(|v| teams_csv = Some(v)),
             other => Err(format!("未知旗标: {other}")),
         };
         if let Err(e) = parsed {
@@ -65,7 +67,20 @@ fn main() -> ExitCode {
         },
     };
 
-    match run_headless(EngineConfig::default(), seed, ticks, &log, Vec::new(), map, rules) {
+    let seats = map
+        .initial
+        .iter()
+        .map(|e| e.owner)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let teams = match teams_csv {
+        Some(csv) => match TeamAssignment::from_csv(&csv) {
+            Ok(t) => t,
+            Err(e) => return fail(&format!("--teams 非法: {e}")),
+        },
+        None => TeamAssignment::ffa(seats),
+    };
+    match run_headless(EngineConfig::default(), seed, ticks, &log, Vec::new(), map, rules, teams) {
         Ok(summary) => {
             println!("ticks: {}", summary.ticks);
             let final_hash =

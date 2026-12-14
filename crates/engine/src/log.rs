@@ -7,7 +7,7 @@
 //!   = 本 tick 生效的席位离场事件，空数组常态）。头部元数据**先落盘**（[`CommandLog::create`]），
 //!   再逐 tick [`CommandLog::append_tick`] 追加 + `flush`——崩溃/断电最多留残行。
 //!   **格式扩键**（`disconnected`，2026-12 终局裁决修正）：格式变更即升
-//!   [`LOG_FORMAT`]（= 2）与 crate 版本——旧格式日志在版本门禁处即拒
+//!   [`LOG_FORMAT`]（= 3）与 crate 版本——旧格式日志在版本门禁处即拒
 //!   （`MissingField`/`VersionMismatch`），不会误报 [`LogError::Truncated`]。
 //! - **头部 8 字段缺一即拒**（[`LogError::MissingField`]）：`seed` /
 //!   `engine_version` / `ruleset_hash` / `map_hash` / `tick_hz` / `coord_scale` /
@@ -63,6 +63,7 @@ use crate::intake::NoOpRecord;
 use crate::map::MapData;
 use crate::ruleset::Ruleset;
 use crate::session::Session;
+use crate::teams::TeamAssignment;
 
 /// 日志头部元数据（8 字段，缺一即 [`LogError::MissingField`]）。
 /// 字段序列化顺序即头部键序（规约口径）；`log_format` 恒为**末字段**。
@@ -77,6 +78,9 @@ pub struct LogMeta {
     pub coord_scale: u32,
     /// 数值换算表版本（HP/资金/坐标换算契约的版本号）。
     pub unit_table_version: u32,
+    /// 席位 → 队伍映射（规范形；空 = 每席一队 FFA）。回放据此重建队伍。
+    #[serde(default)]
+    pub teams: Vec<PlayerId>,
     /// **日志格式版本**（[`LOG_FORMAT`]）：显式字段，独立于 crate 版本的隐式
     /// 纪律。旧格式（= 1，行内无 `disconnected` 键）本来就会被拒——**先判版本
     /// 再判截断**：旧格式日志报 [`LogError::VersionMismatch`]，不得被行级判定
@@ -86,7 +90,8 @@ pub struct LogMeta {
 
 /// 日志格式版本（头部 `log_format` 字段的当前值）。
 ///
-/// - **2**（当前）：tick 行 `{"t","cmds","no_ops","disconnected","crc"}`
+/// - **3**（当前）：头部新增 `teams`（多席位队伍配置；旧日志拒绝）。
+/// - 2：tick 行 `{"t","cmds","no_ops","disconnected","crc"}`
 ///   （离场事件入账本，终局裁决 Task 17 修正）。
 /// - 1：行内无 `disconnected` 键的旧格式（无 `log_format` 头字段——旧日志一律
 ///   [`LogError::MissingField`] / [`LogError::VersionMismatch`] 拒绝）。
@@ -94,7 +99,7 @@ pub struct LogMeta {
 /// **纪律（写死）**：日志格式或哈希域（[`crate::hash`]）变更必须**同步升
 /// `LOG_FORMAT` 与 crate 版本**——两者是格式契约的显式门禁，不依赖
 /// `engine_version` 的隐式纪律。
-pub const LOG_FORMAT: u32 = 2;
+pub const LOG_FORMAT: u32 = 3;
 
 /// 数值换算表版本（日志头 `unit_table_version` 口径；HP/资金/坐标换算契约的
 /// 版本号）。换算常量变更须升本值（与 `ruleset_hash` 双闸）。
@@ -258,7 +263,21 @@ pub fn replay(
     {
         return Err(LogError::VersionMismatch);
     }
-    let mut engine = Engine::new(*cfg, log.meta.seed, map.clone(), rules.clone())
+    let seats = map
+        .initial
+        .iter()
+        .map(|e| e.owner)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let teams = if log.meta.teams.is_empty() {
+        TeamAssignment::ffa(seats)
+    } else {
+        TeamAssignment::new(log.meta.teams.clone()).map_err(|_| LogError::VersionMismatch)?
+    };
+    if teams.len() != seats {
+        return Err(LogError::VersionMismatch);
+    }
+    let mut engine = Engine::new_with_teams(*cfg, log.meta.seed, map.clone(), rules.clone(), teams)
         .map_err(|e| LogError::Io(io::Error::new(io::ErrorKind::InvalidInput, e.to_string())))?;
     // 回放走唯一生效路径 `submit`（Task 6：submit 校验挂载会话）：日志只含合法
     // 参赛席位的生效指令，回放为每个出现的席位挂载 Bot 会话（宽限 0ms；回放逻辑
@@ -381,6 +400,19 @@ fn parse_header(line: &[u8], expect: &LogMeta) -> Result<LogMeta, LogError> {
         .ok_or(LogError::VersionMismatch)?;
     let log_format =
         get("log_format")?.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or(LogError::VersionMismatch)?;
+    let teams = match obj.get("teams") {
+        Some(v) => v
+            .as_array()
+            .ok_or(LogError::VersionMismatch)?
+            .iter()
+            .map(|x| {
+                x.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or(LogError::VersionMismatch)
+            })
+            .collect::<Result<Vec<PlayerId>, _>>()?,
+        None => Vec::new(),
+    };
 
     let meta = LogMeta {
         seed,
@@ -390,6 +422,7 @@ fn parse_header(line: &[u8], expect: &LogMeta) -> Result<LogMeta, LogError> {
         tick_hz,
         coord_scale,
         unit_table_version,
+        teams,
         log_format,
     };
     if &meta != expect {

@@ -105,7 +105,7 @@ fn run_and_log(path: &Path) -> (Vec<[u8; 32]>, Engine) {
     let (s0, s1) = (Session::bot_player(0), Session::bot_player(1));
     engine.attach_session(s0.clone());
     engine.attach_session(s1.clone());
-    let mut log = CommandLog::create(path, &game_meta(SEED, &cfg, &m, &r)).expect("创建日志不应失败");
+    let mut log = CommandLog::create(path, &game_meta(SEED, &cfg, &m, &r, &engine::TeamAssignment::ffa(2))).expect("创建日志不应失败");
 
     let mut hashes = Vec::with_capacity(BUDGET as usize);
     let mut seq = [0u64; 2];
@@ -175,7 +175,7 @@ fn test_m2_replay_combat_log() {
     assert!(defender_loss >= 1, "防守方必须有战损（被近距还击优先攻击）");
 
     // 日志账本：移动/交战全谱可见（**不得用经济日志或空日志**充当 M2 证据）。
-    let meta = game_meta(SEED, &EngineConfig::default(), &battle_map(), &rules());
+    let meta = game_meta(SEED, &EngineConfig::default(), &battle_map(), &rules(), &engine::TeamAssignment::ffa(2));
     let log = CommandLog::open(&path_a, &meta).expect("日志应可加载（头部/完整性校验通过）");
     let records: Vec<_> = log.ticks().into_iter().map(|r| r.expect("open 已全量校验")).collect();
     let applied: Vec<_> = records.iter().flat_map(|r| r.applied.iter().cloned()).collect();

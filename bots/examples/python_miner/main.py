@@ -112,6 +112,7 @@ HS_FIELDS = (
     "hp_scale",
     "money_scale",
     "tick_hz",
+    "teams",
     "slot",
     "role",
 )
@@ -127,6 +128,12 @@ def decode_handshake(obj):
     for name in ("coord_scale", "hp_scale", "money_scale", "tick_hz"):
         strict_int(obj[name], "handshake.%s" % name)
     strict_int(obj["slot"], "handshake.slot")
+    if not isinstance(obj["teams"], list):
+        raise ValueError("handshake.teams 必须是数组")
+    for i, team in enumerate(obj["teams"]):
+        strict_int(team, "handshake.teams[%d]" % i)
+        if team < 0 or team > 255:
+            raise ValueError("handshake.teams[%d] 越界: %r" % (i, team))
     for name in ("engine_version", "ruleset_hash", "map_hash", "role"):
         if not isinstance(obj[name], str):
             raise ValueError("handshake.%s 必须是字符串" % name)
@@ -143,6 +150,7 @@ def verify_handshake(local, remote):
         "hp_scale",
         "money_scale",
         "tick_hz",
+        "teams",
         "slot",
         "role",
     ):
@@ -536,7 +544,7 @@ def selftest():
     hs = decode_handshake(
         decode_line(
             '{"engine_version":"0.2.0","ruleset_hash":"abc","map_hash":"def",'
-            '"coord_scale":512,"hp_scale":256,"money_scale":1,"tick_hz":20,"slot":1,"role":"Player"}'
+            '"coord_scale":512,"hp_scale":256,"money_scale":1,"tick_hz":20,"teams":[0,1],"slot":1,"role":"Player"}'
         )
     )
     assert hs["coord_scale"] == 512

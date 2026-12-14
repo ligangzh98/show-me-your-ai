@@ -72,6 +72,8 @@ impl std::error::Error for BotError {
 /// Bot 连接（TCP 或内存直连）。
 pub struct Connection {
     inner: Inner,
+    /// 远端握手回执（TCP 连接有；内存直连无）。客户端据此取 `teams` 等配置。
+    remote: Option<Handshake>,
 }
 
 enum Inner {
@@ -111,7 +113,7 @@ pub fn connect(addr: &str, hs: &Handshake) -> Result<Connection, BotError> {
     }
     let remote: Handshake = decode_line(&line)?;
     verify_handshake(hs, &remote).map_err(BotError::Handshake)?;
-    Ok(Connection { inner: Inner::Tcp { reader, writer } })
+    Ok(Connection { inner: Inner::Tcp { reader, writer }, remote: Some(remote) })
 }
 
 /// 内存直连（**集成测试主路径**，薄包装直调 [`engine::Engine`] API）：
@@ -125,10 +127,16 @@ pub fn connect_memory(engine: &mut Engine, session: Session) -> Result<Connectio
     engine.attach_session(session.clone());
     Ok(Connection {
         inner: Inner::Memory(MemoryConn { session, queue, sent: VecDeque::new() }),
+        remote: None,
     })
 }
 
 impl Connection {
+    /// 远端握手回执（TCP = `Some`；内存直连 = `None`）。
+    pub fn remote_handshake(&self) -> Option<&Handshake> {
+        self.remote.as_ref()
+    }
+
     /// 收一帧观察（**无参**：内存连接已绑席位 [`engine::ObsQueue`]、TCP 连接读
     /// socket——两个模式同方法名、编译期无误用面）。
     ///
@@ -216,6 +224,7 @@ mod tests {
             hp_scale: 256,
             money_scale: 1,
             tick_hz: 20,
+            teams: vec![],
             slot: 0,
             role: Role::Player,
         }
@@ -241,6 +250,20 @@ mod tests {
         let line = encode_line(&hs()).expect("编码不应失败");
         let back: Handshake = decode_line(&line).expect("解码不应失败");
         assert_eq!(back, hs());
+    }
+
+    /// 内存直连没有真实握手回执；TCP 才有（客户端据此取 `teams`）。
+    #[test]
+    fn test_memory_connection_has_no_remote_handshake() {
+        let mut e = engine::Engine::new(
+            engine::EngineConfig::default(),
+            1,
+            engine::m0_map(),
+            engine::m0_rules(),
+        )
+        .expect("M0 引擎");
+        let c = connect_memory(&mut e, engine::Session::bot_player(0)).expect("内存连接");
+        assert!(c.remote_handshake().is_none());
     }
 
     /// 行尾 `\n` / `\r\n` 均可剥离（socket 行读取语义）。

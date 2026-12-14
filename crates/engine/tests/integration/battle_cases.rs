@@ -341,7 +341,7 @@ fn test_disconnect_in_middle_game_produce_disconnect_reason() {
     let cfg = EngineConfig::default();
     let (m, r) = (battle_map(), rules());
     let mut log_w =
-        CommandLog::create(&path, &game_meta(SEED, &cfg, &m, &r)).expect("创建日志不应失败");
+        CommandLog::create(&path, &game_meta(SEED, &cfg, &m, &r, &engine::TeamAssignment::ffa(2))).expect("创建日志不应失败");
     let (engine, hashes) = run_battle(Some(&mut log_w), Some(T_DISCONNECT));
     drop(log_w);
 
@@ -375,7 +375,7 @@ fn test_disconnect_in_middle_game_produce_disconnect_reason() {
     assert_eq!(rec.disconnected, vec![1], "离场事件必须记入该 tick 的账本（随 append_tick 落盘）");
 
     // 穿 replay 断言可复现（整局语境）：逐 tick 哈希全等 + 终局 EndState 相等。
-    let meta = game_meta(SEED, &cfg, &m, &r);
+    let meta = game_meta(SEED, &cfg, &m, &r, &engine::TeamAssignment::ffa(2));
     let log = CommandLog::open(&path, &meta).expect("日志应可加载（头部/完整性校验通过）");
     let out = replay(&log, &cfg, &m, &r).expect("回放不应失败");
     assert_eq!(out.hashes, hashes, "回放必须逐 tick 哈希全等（整局对战日志）");

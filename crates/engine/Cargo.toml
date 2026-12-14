@@ -1,6 +1,6 @@
 [package]
 name = "engine"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2021"
 
 [dependencies]
@@ -21,6 +21,10 @@ official = { path = "../../bots/official" }
 [[test]]
 name = "unit_deterministic"
 path = "tests/unit/deterministic.rs"
+
+[[test]]
+name = "unit_teams"
+path = "tests/unit/teams.rs"
 
 [[test]]
 name = "unit_map"
@@ -59,8 +63,16 @@ name = "unit_rout_judge"
 path = "tests/unit/rout_judge.rs"
 
 [[test]]
+name = "unit_verdict_n"
+path = "tests/unit/verdict_n.rs"
+
+[[test]]
 name = "unit_final_verdict"
 path = "tests/unit/final_verdict.rs"
+
+[[test]]
+name = "integration_multi_seat"
+path = "tests/integration/multi_seat.rs"
 
 [[test]]
 name = "integration_tick_loop"

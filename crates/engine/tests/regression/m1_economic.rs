@@ -108,7 +108,7 @@ fn run_and_log(path: &Path, ticks: u64) -> (Vec<[u8; 32]>, i64) {
     let mut engine = Engine::new(cfg, SEED, m.clone(), r.clone()).expect("构造引擎不应失败");
     let s0 = Session::bot_player(0);
     engine.attach_session(s0.clone());
-    let mut log = CommandLog::create(path, &game_meta(SEED, &cfg, &m, &r)).expect("创建日志不应失败");
+    let mut log = CommandLog::create(path, &game_meta(SEED, &cfg, &m, &r, &engine::TeamAssignment::ffa(2))).expect("创建日志不应失败");
 
     let mut hashes = Vec::with_capacity(ticks as usize);
     let mut seq = 0u64;
@@ -147,7 +147,7 @@ fn test_m1_replay_economic_log() {
     );
 
     // 日志账本：非空且经济指令全谱可见（**不再允许空日志**充当 M1 证据）。
-    let meta = game_meta(SEED, &EngineConfig::default(), &map(), &rules());
+    let meta = game_meta(SEED, &EngineConfig::default(), &map(), &rules(), &engine::TeamAssignment::ffa(2));
     let log = CommandLog::open(&path_a, &meta).expect("日志应可加载（头部/完整性校验通过）");
     let records: Vec<_> = log.ticks().into_iter().map(|r| r.expect("open 已全量校验")).collect();
     assert_eq!(records.len(), TICKS as usize);

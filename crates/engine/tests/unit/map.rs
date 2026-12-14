@@ -566,29 +566,61 @@ fn test_validate_map_rejects_blocked_cell_and_overlap() {
 // 开局配置：席位数 / 时基单真源
 // ===========================================================================
 
-/// 第一版只支持 1v1：地图初始实体 `owner` 去重后 > 2 → 明确拒绝开局
-///（不静默让决策表永不终局）。
+/// 多席位上限 5：6 席必须明确拒绝开局。
 #[test]
-fn test_validate_map_rejects_more_than_two_players() {
+fn test_validate_map_rejects_more_than_five_players() {
+    let r = rules();
+    let mut map = blank_map(24, 24);
+    map.initial = (0..6)
+        .map(|i| InitialEntity {
+            owner: i,
+            item: MCV,
+            at: GridPos { x: 1 + i32::from(i) * 3, y: 1 },
+        })
+        .collect();
+    assert_eq!(
+        validate_map(&map, &r),
+        Err(MapError::TooManyPlayers { got: 6 }),
+        "6 席位必须明确拒绝"
+    );
+    let err = match Engine::new(EngineConfig::default(), 7, map, r.clone()) {
+        Err(e) => e,
+        Ok(_) => panic!("6 席位必须拒绝开局（Engine::new）"),
+    };
+    assert!(
+        matches!(err, InitError::Map(MapError::TooManyPlayers { got: 6 })),
+        "Engine::new 须返回 InitError::Map(TooManyPlayers)：{err:?}"
+    );
+}
+
+/// 5 席合法（每席 1 台 MCV）。
+#[test]
+fn test_validate_map_accepts_five_seats() {
+    let r = rules();
+    let mut map = blank_map(24, 24);
+    map.initial = (0..5)
+        .map(|i| InitialEntity {
+            owner: i,
+            item: MCV,
+            at: GridPos { x: 1 + i32::from(i) * 4, y: 1 },
+        })
+        .collect();
+    assert_eq!(validate_map(&map, &r), Ok(()));
+}
+
+/// 席位号必须连续：{0,2} 缺 1 → SeatGap。
+#[test]
+fn test_validate_map_rejects_seat_gap() {
     let r = rules();
     let mut map = blank_map(16, 16);
     map.initial = vec![
         InitialEntity { owner: 0, item: MCV, at: GridPos { x: 1, y: 1 } },
-        InitialEntity { owner: 1, item: MCV, at: GridPos { x: 8, y: 8 } },
-        InitialEntity { owner: 2, item: MCV, at: GridPos { x: 12, y: 12 } },
+        InitialEntity { owner: 2, item: MCV, at: GridPos { x: 8, y: 8 } },
     ];
     assert_eq!(
         validate_map(&map, &r),
-        Err(MapError::TooManyPlayers { got: 3 }),
-        "3 席位必须明确拒绝"
-    );
-    let err = match Engine::new(EngineConfig::default(), 7, map, r.clone()) {
-        Err(e) => e,
-        Ok(_) => panic!("3 席位必须拒绝开局（Engine::new）"),
-    };
-    assert!(
-        matches!(err, InitError::Map(MapError::TooManyPlayers { got: 3 })),
-        "Engine::new 须返回 InitError::Map(TooManyPlayers)：{err:?}"
+        Err(MapError::SeatGap { expected: 1, got: 2 }),
+        "席位不连续必须拒绝"
     );
 }
 

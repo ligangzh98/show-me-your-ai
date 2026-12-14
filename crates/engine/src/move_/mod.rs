@@ -19,5 +19,5 @@
 pub mod integrator;
 pub mod path;
 
-pub use integrator::{cell_at, step_movement, DIAG_UNIT_FACTOR};
+pub use integrator::{cell_at, step_movement, step_movement_with_cache, MoveCache, DIAG_UNIT_FACTOR};
 pub use path::{building_cells, find_path, find_path_blocked, COST_DIAG, COST_ORTHO, NEIGHBOR_ORDER};

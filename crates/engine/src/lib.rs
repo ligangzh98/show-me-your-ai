@@ -29,9 +29,10 @@ pub mod ruleset;
 pub mod session;
 pub mod state;
 pub mod tcp_host;
+pub mod teams;
 pub mod verdict;
 
-pub use combat::{apply_damage, damage_after_armor, tick_combat};
+pub use combat::{apply_damage, damage_after_armor, tick_combat, tick_combat_with_teams};
 pub use deploy::{
     advance_construction, apply_cancel_deploy, apply_deploy, complete_construction,
     initial_deploy_state, tick_construction, CmdError,
@@ -55,7 +56,7 @@ pub use intake::{DropReason, NoOpRecord, SubmitError};
 pub use log::{replay, CommandLog, LogError, LogMeta, Replay, LOG_FORMAT};
 pub use map::{can_place, validate_map, InitialEntity, MapData, MapError, PlaceError};
 pub use mapgen::{generate, MapGenParams, MAPGEN_VERSION};
-pub use move_::{cell_at, find_path, step_movement};
+pub use move_::{cell_at, find_path, step_movement, step_movement_with_cache, MoveCache};
 pub use observe::{build_observation, visible, VisionState};
 pub use protocol::*;
 pub use rng::RngState;
@@ -69,6 +70,7 @@ pub use state::{
     WorldState,
 };
 pub use tcp_host::run_tcp_host;
+pub use teams::{TeamAssignment, TeamError};
 pub use verdict::rout::has_build_means;
 pub use verdict::{
     describe_end_state, evaluate, result_label, timeout_score, EndState, Outcome, PlayerResult,

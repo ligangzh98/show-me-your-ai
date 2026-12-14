@@ -32,17 +32,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use protocol::{CommandKind, EntityId, PlayerCommand, PlayerId};
+use protocol::{CommandKind, EntityId, PlayerCommand, PlayerId, MAX_SEATS};
 
 use crate::economy::power::{settle_power, PowerState};
 use crate::hash::hash_state;
 use crate::intake::{self, NoOpRecord, PendingMap};
 use crate::map::{validate_map, MapData, MapError};
+use crate::move_::MoveCache;
 use crate::rng::RngState;
 use crate::ruleset::Ruleset;
 use crate::session::Session;
+use crate::teams::{TeamAssignment, TeamError};
 use crate::state::{PlayerState, WorldState};
-use crate::verdict::{self, EndState};
+use crate::verdict::{self, EndState, PlayerResult};
 
 /// 引擎配置。默认值为协议常量：20 Hz、256 条/tick/席位、软超时 24000 tick。
 /// **`tick_hz` 必须等于 [`crate::ruleset::Ruleset::tick_hz`]**（时基单真源；
@@ -71,6 +73,8 @@ pub enum InitError {
     InvalidConfig(&'static str),
     /// 地图校验失败（[`validate_map`]；地图/规则表不自洽一律拒开局）。
     Map(MapError),
+    /// 队伍映射非法（长度与席位数不符等）。
+    InvalidTeams(TeamError),
 }
 
 impl fmt::Display for InitError {
@@ -78,6 +82,7 @@ impl fmt::Display for InitError {
         match self {
             InitError::InvalidConfig(what) => write!(f, "引擎配置非法: {what}"),
             InitError::Map(e) => write!(f, "地图校验失败（拒绝开局）: {e}"),
+            InitError::InvalidTeams(e) => write!(f, "队伍配置非法: {e}"),
         }
     }
 }
@@ -165,6 +170,14 @@ pub struct Engine {
     /// **冻结**（不重裁、不翻案）；`None` = 对局未终。非权威状态（终局事件属
     /// 日志/事件流，不入 [`WorldState`]、不入状态哈希）。
     end_state: Option<EndState>,
+    /// 队伍映射（**比赛配置**，整局固定）：不进 `WorldState`、不入状态哈希；
+    /// 经握手/日志头传递，回放按日志头恢复。空映射在构造时按席位数展开成 FFA。
+    teams: TeamAssignment,
+    /// 多席位移动路径缓存（**派生状态**，不入世界哈希；1v1 不用）。
+    move_cache: MoveCache,
+    /// 已出局席位（席位 → (出局 tick, 该席个人结果)）。**派生状态**：由世界 +
+    /// 败因集合 + 队伍每 tick 重算，不入 `WorldState`/状态哈希；观察/终局/指令闸门消费。
+    eliminated: BTreeMap<PlayerId, (u64, PlayerResult)>,
 }
 
 impl Engine {
@@ -183,6 +196,18 @@ impl Engine {
         seed: u64,
         map: MapData,
         rules: Ruleset,
+    ) -> Result<Engine, InitError> {
+        Self::new_with_teams(cfg, seed, map, rules, TeamAssignment::default())
+    }
+
+    /// 同 [`Engine::new`]，显式队伍映射（空映射 = 每席一队 FFA）。
+    /// 队伍是**比赛配置**：长度必须等于地图建立的席位数（0 席空图除外）。
+    pub fn new_with_teams(
+        cfg: EngineConfig,
+        seed: u64,
+        map: MapData,
+        rules: Ruleset,
+        teams: TeamAssignment,
     ) -> Result<Engine, InitError> {
         validate_map(&map, &rules).map_err(InitError::Map)?;
         let mut world = WorldState {
@@ -204,19 +229,27 @@ impl Engine {
         // id 分配水位：初始实体 id = `initial` 文件内序号，水位取最大 id + 1。
         world.next_entity_id =
             world.entities.keys().next_back().map(|&id| id.saturating_add(1)).unwrap_or(0);
-        Self::new_with_world(cfg, world, map, rules)
+        Self::new_with_world_and_teams(cfg, world, map, rules, teams)
     }
 
-    /// 预置世界构造：与 [`Engine::new`] 同校验（`tick_hz` > 0、`validate_map` 失败
-    /// [`InitError::Map`] 拒绝开局）、同字段构造，仅世界初值由调用方预置——
-    /// 回放起点、测试夹具的缝合入口（`map` 仍必填：放置/部署地形校验的真源）。
-    /// 世界内 `tick`/`rng`/`next_entity_id` 等权威初值的自洽由调用方负责
-    ///（确定性 = 种子 + 预置状态共同决定）。
+    /// 预置世界构造（FFA 队伍默认）。
     pub fn new_with_world(
         cfg: EngineConfig,
         world: WorldState,
         map: MapData,
         rules: Ruleset,
+    ) -> Result<Engine, InitError> {
+        Self::new_with_world_and_teams(cfg, world, map, rules, TeamAssignment::default())
+    }
+
+    /// 预置世界 + 显式队伍。与 [`Engine::new_with_world`] 同校验；队伍空 = FFA，
+    /// 非空时长度必须等于 `world.players.len()`。
+    pub fn new_with_world_and_teams(
+        cfg: EngineConfig,
+        world: WorldState,
+        map: MapData,
+        rules: Ruleset,
+        teams: TeamAssignment,
     ) -> Result<Engine, InitError> {
         if cfg.tick_hz == 0 {
             return Err(InitError::InvalidConfig("tick_hz 必须 > 0"));
@@ -228,9 +261,24 @@ impl Engine {
                 "cfg.tick_hz 必须等于 rules.tick_hz（时基单真源）",
             ));
         }
-        // 第一版决策表只覆盖 1v1（两席位）：> 2 席位明确拒绝开局，不静默永不终局。
-        if world.players.len() > 2 {
-            return Err(InitError::InvalidConfig("席位至多 2（v1 仅支持 1v1）"));
+        // 多席位：上限 5（M0 空图/测试夹具可有 0/1 席）。
+        let seats = world.players.len();
+        if seats > MAX_SEATS as usize {
+            return Err(InitError::InvalidConfig("席位超过上限 5（1 真人 + 4 AI）"));
+        }
+        let teams = if teams.is_empty() { TeamAssignment::ffa(seats) } else { teams };
+        if teams.len() != seats {
+            return Err(InitError::InvalidTeams(TeamError::LengthMismatch {
+                teams: teams.len(),
+                seats,
+            }));
+        }
+        // 2 席以上必须至少 2 队；单队配置没有对手，既不会淘汰也无法超时终局。
+        if seats >= 2 {
+            let distinct: BTreeSet<PlayerId> = teams.as_slice().iter().copied().collect();
+            if distinct.len() < 2 {
+                return Err(InitError::InvalidTeams(TeamError::SingleTeam));
+            }
         }
         validate_map(&map, &rules).map_err(InitError::Map)?;
         Ok(Engine {
@@ -251,7 +299,20 @@ impl Engine {
             disconnected: BTreeSet::new(),
             pending_disconnected: Vec::new(),
             end_state: None,
+            teams,
+            move_cache: MoveCache::default(),
+            eliminated: BTreeMap::new(),
         })
+    }
+
+    /// 队伍映射（整局固定；观察/裁决/宿主读取）。
+    pub fn teams(&self) -> &TeamAssignment {
+        &self.teams
+    }
+
+    /// 已出局席位（派生状态；观察/终局/客户端失败判定读取）。
+    pub fn eliminated(&self) -> &BTreeMap<PlayerId, (u64, PlayerResult)> {
+        &self.eliminated
     }
 
     /// 提交指令入队（N = 1：不即时生效，下一 `step()` 的应用阶段按序生效）。
@@ -342,7 +403,15 @@ impl Engine {
         disconnected.sort_unstable();
         disconnected.dedup();
         for cmd in &applied {
-            apply_command(&mut self.world, &self.map_data, &self.rules, &mut self.resigned, cmd);
+            apply_command(
+                &mut self.world,
+                &self.map_data,
+                &self.rules,
+                &self.teams,
+                &self.eliminated,
+                &mut self.resigned,
+                cmd,
+            );
         }
         self.applied_log.push(TickRecord { tick, applied, no_ops, disconnected });
 
@@ -364,8 +433,16 @@ impl Engine {
         //    出兵创建实体 / 进 pending_placement——实体/放置都在 ⓪ 之后出现，
         //    自下一 tick 的 ⓪ 计入电力）；随后推进 tick 计数与 RNG 一次——每 tick
         //    都动 RNG，空指令局哈希也逐 tick 前进。
-        crate::combat::tick_combat(&mut self.world, &self.rules);
-        crate::move_::step_movement(&mut self.world, &self.rules);
+        crate::combat::tick_combat_with_teams(&mut self.world, &self.rules, &self.teams);
+        if self.world.players.len() > 2 {
+            crate::move_::step_movement_with_cache(
+                &mut self.world,
+                &self.rules,
+                &mut self.move_cache,
+            );
+        } else {
+            crate::move_::step_movement(&mut self.world, &self.rules);
+        }
         crate::deploy::tick_construction(&mut self.world, &self.rules);
         crate::economy::mining::tick_miners(&mut self.world, &self.rules);
         crate::economy::production::tick_production(&mut self.world, &self.rules, &power);
@@ -381,12 +458,14 @@ impl Engine {
         //    上限时走计分。裁决结果缓存**冻结**（终局不重裁、不翻案——后续 tick
         //    不改变已定裁决）；裁决逻辑单点在 [`crate::verdict::decision_table`]。
         if self.end_state.is_none() {
-            self.end_state = verdict::evaluate(
-                &self.world,
+            self.end_state = verdict::update(
+                &mut self.world,
                 &self.rules,
                 &self.resigned,
                 &self.disconnected,
                 self.cfg.soft_timeout_ticks,
+                &self.teams,
+                &mut self.eliminated,
             );
         }
 
@@ -500,10 +579,16 @@ fn apply_command(
     world: &mut WorldState,
     map: &MapData,
     rules: &Ruleset,
+    teams: &TeamAssignment,
+    eliminated: &BTreeMap<PlayerId, (u64, PlayerResult)>,
     resigned: &mut BTreeSet<PlayerId>,
     cmd: &PlayerCommand,
 ) {
     let player = cmd.player;
+    // 指令闸门：≥3 席世界里已出局席位不再生效（2 席出局即终局；实际对局无差异）。
+    if world.players.len() > 2 && eliminated.contains_key(&player) {
+        return;
+    }
     let owns = |world: &WorldState, id: EntityId| {
         world.entities.get(&id).map_or(false, |e| e.owner == player)
     };
@@ -522,6 +607,15 @@ fn apply_command(
             for id in units {
                 if !owns(world, id) {
                     continue; // 归属过滤：越权/不存在 → 静默跳过
+                }
+                // 队伍纪律：攻击指令指向同队目标 → 静默无效（双保险，自动索敌也排除队友）。
+                if let CommandKind::Attack { target, .. } = k {
+                    if let Some(t) = world.entities.get(target) {
+                        // 只拦队友；2 席 1v1 的自伤口径保持旧行为（不改变既有规则）。
+                        if t.owner != player && teams.same_team(player, t.owner) {
+                            continue;
+                        }
+                    }
                 }
                 // 干预边界（方案 A）：Move/Stop 接管、Mine 恢复/指定矿区。
                 let _ = crate::economy::mining::apply_miner_order(world, rules, id, k);

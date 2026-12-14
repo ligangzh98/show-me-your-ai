@@ -517,7 +517,7 @@ fn test_disconnect_event_recorded_and_replay_reproduces_endstate() {
     let seed = 7u64;
     let path = std::env::temp_dir()
         .join(format!("engine_final_verdict_disconnect_{}.jsonl", std::process::id()));
-    let meta = game_meta(seed, &cfg, &map, &r);
+    let meta = game_meta(seed, &cfg, &map, &r, &engine::TeamAssignment::ffa(2));
 
     // 原局：tick 0-1 无事件；step 前上报 B 断开 → 事件归入 tick 2 账本、③ 齐套裁决。
     let mut e = Engine::new(cfg, seed, map.clone(), r.clone()).expect("构造引擎不应失败");
@@ -590,7 +590,7 @@ fn test_replay_rejects_map_rules_and_scale_mismatch() {
     let map = duel_map();
     let cfg = EngineConfig::default();
     let seed = 11u64;
-    let meta = game_meta(seed, &cfg, &map, &r);
+    let meta = game_meta(seed, &cfg, &map, &r, &engine::TeamAssignment::ffa(2));
     let path = std::env::temp_dir().join(format!(
         "engine_final_verdict_replay_gate_{}.jsonl",
         std::process::id()
@@ -611,6 +611,22 @@ fn test_replay_rejects_map_rules_and_scale_mismatch() {
         other => panic!("换规则集回放必须 VersionMismatch，得到 {other:?}"),
     }
     drop(log);
+
+    // 队伍配置与地图席位数不符 → 拒绝（多席位回放的配置门禁）。
+    {
+        let mut bad_meta = meta.clone();
+        bad_meta.teams = vec![0, 1, 1];
+        let bad_path = std::env::temp_dir().join(format!(
+            "engine_final_verdict_replay_gate_teams_{}.jsonl",
+            std::process::id()
+        ));
+        let bad_log = CommandLog::create(&bad_path, &bad_meta).expect("建日志");
+        match replay(&bad_log, &cfg, &map, &r) {
+            Err(LogError::VersionMismatch) => {}
+            other => panic!("队伍配置不符必须 VersionMismatch，得到 {other:?}"),
+        }
+        let _ = std::fs::remove_file(&bad_path);
+    }
 
     // 换算口径不符（coord_scale / unit_table_version）→ 拒绝。
     for (name, mutate) in [

@@ -30,6 +30,7 @@ fn main() -> ExitCode {
     let mut slot: Option<u8> = None;
     let mut map_path: Option<PathBuf> = None;
     let mut level = AiLevel::Weak;
+    let mut teams_csv: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -44,6 +45,7 @@ fn main() -> ExitCode {
                 }
             }
             ("--map", Some(v)) => map_path = Some(PathBuf::from(v)),
+            ("--teams", Some(v)) => teams_csv = Some(v),
             ("--level", Some(v)) => match AiLevel::parse(&v) {
                 Some(l) => level = l,
                 None => return fail(&format!("--level 需要 weak|medium|master: {v}")),
@@ -62,6 +64,19 @@ fn main() -> ExitCode {
         Ok(d) => d,
         Err(e) => return fail(&format!("装载数据表失败: {e}")),
     };
+    let owner_count = map
+        .initial
+        .iter()
+        .map(|e| e.owner)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let teams = match teams_csv {
+        Some(csv) => match engine::TeamAssignment::from_csv(&csv) {
+            Ok(t) => t,
+            Err(e) => return fail(&format!("--teams 非法: {e}")),
+        },
+        None => engine::TeamAssignment::ffa(owner_count),
+    };
     let hs = Handshake {
         engine_version: ENGINE_VERSION.to_string(),
         ruleset_hash: rules.hash(),
@@ -70,6 +85,7 @@ fn main() -> ExitCode {
         hp_scale: HP_SCALE as u32,
         money_scale: MONEY_SCALE as u32,
         tick_hz: rules.tick_hz,
+        teams: teams.as_slice().to_vec(),
         slot,
         role: Role::Player,
     };

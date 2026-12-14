@@ -20,10 +20,10 @@
 //! - 地图为**静态定义**（[`MapData`]），不是权威状态（[`crate::state::MapState`]）
 //!   ——本文件不新增任何哈希覆盖字段。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use protocol::{Fixed, GridPos, ItemId, PlayerId, COORD_SCALE};
+use protocol::{Fixed, GridPos, ItemId, PlayerId, COORD_SCALE, MAX_SEATS};
 
 use crate::ruleset::{Footprint, Ruleset};
 use crate::state::{Entity, MapState, MoveIntegrator, WorldState};
@@ -87,8 +87,10 @@ pub enum MapError {
     UnknownItem { item: ItemId, at: GridPos },
     /// 同席位建造手段类初始实体超限（`build_method().is_some()` 计数，第一版每席位 ≤ 1）。
     ExtraDeployableFactory { owner: PlayerId },
-    /// 席位数超限（第一版决策表只覆盖 1v1：初始实体 `owner` 去重后 > 2 拒开局）。
+    /// 席位数超限（多席位上限 [`MAX_SEATS`]）。
     TooManyPlayers { got: usize },
+    /// 席位号不连续（必须恰为 `0..N-1`）。
+    SeatGap { expected: PlayerId, got: PlayerId },
 }
 
 /// 放置校验失败。
@@ -128,7 +130,10 @@ impl fmt::Display for MapError {
                 write!(f, "席位 {owner} 建造手段类初始实体超限（每席位 ≤ 1）")
             }
             MapError::TooManyPlayers { got } => {
-                write!(f, "席位数 {got} 超限（第一版仅支持 1v1，至多 2 席位）")
+                write!(f, "席位数 {got} 超限（至多 {MAX_SEATS} 席位）")
+            }
+            MapError::SeatGap { expected, got } => {
+                write!(f, "席位号不连续：期望 {expected}，得到 {got}")
             }
         }
     }
@@ -169,14 +174,20 @@ pub fn validate_map(map: &MapData, rules: &Ruleset) -> Result<(), MapError> {
         }
     }
 
+    // 席位集合先整体收集：上限 + 连续 `0..N-1`（与初始实体文件顺序无关）。
+    let owners: BTreeSet<PlayerId> = map.initial.iter().map(|e| e.owner).collect();
+    if owners.len() > MAX_SEATS as usize {
+        return Err(MapError::TooManyPlayers { got: owners.len() });
+    }
+    for (expected, &owner) in owners.iter().enumerate() {
+        if owner != expected as PlayerId {
+            return Err(MapError::SeatGap { expected: expected as PlayerId, got: owner });
+        }
+    }
+
     let mut rects: Vec<(i64, i64, i64, i64)> = Vec::with_capacity(map.initial.len());
     let mut deploy_count: BTreeMap<PlayerId, u32> = BTreeMap::new();
-    let mut owners: BTreeMap<PlayerId, ()> = BTreeMap::new();
     for e in &map.initial {
-        owners.insert(e.owner, ());
-        if owners.len() > 2 {
-            return Err(MapError::TooManyPlayers { got: owners.len() });
-        }
         let def = rules
             .items
             .get(&e.item)
