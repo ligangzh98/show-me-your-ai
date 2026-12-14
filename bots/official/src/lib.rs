@@ -394,7 +394,12 @@ impl OfficialBot {
         false
     }
 
-    /// 训练：矿车优先（经济底线），其后步兵/载具交替攒队。
+    /// 训练：前 2 台矿车优先保经济；之后按“当前是否卡钱”决定：
+    /// - 卡钱（资金低于 MINER_COST + 缓冲）→ 优先补矿车；
+    /// - 不卡钱 → 优先作战单位；额外矿车等经济压力出现再补。
+    ///
+    /// 这样中/大师不会因为盲目补第 3/4 台矿车而把早期部队拖空，也不会在
+    /// 资金紧绷时只出兵、经济永远起不来。
     fn tick_train(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
         if obs.tick < self.next_train {
             return;
@@ -408,12 +413,16 @@ impl OfficialBot {
             obs.production.iter().any(|q| q.category == ProductionCategory::Vehicle);
         let miner_target = self.level.miner_target() as u64;
         let army = counts.get(INFANTRY) + counts.get(VEHICLE);
-        // 前 2 台矿车优先；之后先攒 6 个兵再看经济，避免中/大师档把资金全压在
-        // 矿车上、被弱版的早期 3 兵推线直接打死。
-        let miner_goal = if army < 6 { miner_target.min(2) } else { miner_target };
+        // 经济压力阈值：低于“一台矿车 + 一点训练余量”就视为卡钱。
+        // 与等级无关——弱版目标本身就是 2 台，不会触发额外矿车。
+        let cash_tight = funds < MINER_COST + 400;
+        let early_miner_goal = miner_target.min(2);
+        let want_miner = counts.get(MINER) < early_miner_goal
+            || (counts.get(MINER) < miner_target && cash_tight);
+
         // ① 矿车（Train Vehicle：战车工厂产载具类）。
         if counts.get(WAR_FACTORY) > 0
-            && counts.get(MINER) < miner_goal
+            && want_miner
             && !vehicle_busy
             && funds >= MINER_COST + 200
         {
@@ -421,8 +430,9 @@ impl OfficialBot {
             self.next_train = obs.tick + TRAIN_EVERY;
             return;
         }
-        // ② 军备：矿车未达当前目标前留足矿车预算（reserve），达标后正常攒。
-        let reserve = if counts.get(MINER) < miner_goal { MINER_COST * 2 } else { 800 };
+        // ② 军备：正在等矿车钱时留出预算，避免把最后一点钱拿去出兵；
+        //    不卡钱时正常攒兵（额外矿车让位给作战单位）。
+        let reserve = if want_miner { MINER_COST + 200 } else { 800 };
         let (item, cost, ok) = if army % 2 == 0 {
             (INFANTRY, INFANTRY_COST, counts.get(BARRACKS) > 0 && !infantry_busy)
         } else {
@@ -682,6 +692,63 @@ mod tests {
         assert!(
             !cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == POWER_PLANT)),
             "低电恢复后不得继续补电厂：{cmds:?}"
+        );
+    }
+
+    /// 经济决策：有 2 台矿车时，卡钱优先补矿车；不卡钱优先作战单位。
+    #[test]
+    fn medium_trains_miner_when_cash_tight_else_army() {
+        let view = |id: u64, kind: u32| EntityView {
+            id,
+            owner: 0,
+            kind,
+            pos_x: 10 * COORD_SCALE,
+            pos_y: 10 * COORD_SCALE,
+            hp: 1000,
+            repairing: false,
+            primary: false,
+            constructing: None,
+        };
+        let obs = |funds: i64| Observation {
+            tick: 1000,
+            you: 0,
+            entities: vec![
+                view(0, BARRACKS),
+                view(1, WAR_FACTORY),
+                view(2, MINER),
+                view(3, MINER),
+            ],
+            economy: EconomySummary {
+                funds,
+                power_supply: 200,
+                power_demand: 150,
+            },
+            production: Vec::new(),
+            pending_placement: Vec::new(),
+            ore: Vec::new(),
+            spectator_economy: None,
+            end_state: None,
+            delta: None,
+        };
+        let mut bot = OfficialBot::with_level(0, AiLevel::Medium);
+        bot.stage = bot.level.build_order().len();
+
+        let cmds = bot.on_observation(&obs(1_700));
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == MINER)),
+            "卡钱时优先补矿车：{cmds:?}"
+        );
+
+        let mut bot = OfficialBot::with_level(0, AiLevel::Medium);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs(5_000));
+        assert!(
+            !cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == MINER)),
+            "不卡钱时不应继续补矿车：{cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == INFANTRY)),
+            "不卡钱时优先作战单位：{cmds:?}"
         );
     }
 
