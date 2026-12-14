@@ -89,6 +89,8 @@ def selftest():
     assert "commands" in msgs[0]["content"]
     assert "power_plant" in msgs[0]["content"]
     assert msgs[1]["role"] == "user" and len(msgs[1]["content"]) > 100
+    sysmsg = msgs[0]["content"]
+    assert "plan_build" in sysmsg and "建造规则" in sysmsg and "一律" in sysmsg, sysmsg[:400]
 
     # ---- 模型输出解析与校验（Task 9）----
     cmds, errs = commander.parse_model_output(
