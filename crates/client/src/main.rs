@@ -589,15 +589,19 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
             .and_then(|s| s.to_str())
             .unwrap_or("match");
         let bot_log = PathBuf::from("out/llm").join(format!("{stem}.log"));
-        let bot = match spawn_ai_bot(&addr, &meta, &launch.map, llm, &bot_log) {
+        let mut bot = match spawn_ai_bot(&addr, &meta, &launch.map, llm, &bot_log) {
             Ok(c) => c,
             Err(e) => {
                 kill_children(&mut children);
                 return Err(e);
             }
         };
+        let bot_stdout = bot.stdout.take();
         children.push(bot);
         let mut net = spawn_io(conn);
+        if let Some(out) = bot_stdout {
+            pump_ai_stdout(out, net.ai_lines.clone(), net.ai_dead.clone());
+        }
         if let Err(e) = wait_first_frame(&net, &mut children) {
             kill_children(&mut children);
             return Err(e);
@@ -645,6 +649,31 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
     Ok((cfg, map, rules, net))
 }
 
+/// 把 Bot 的 stdout 逐行搬进面板缓冲；EOF 即视为掉线。
+fn pump_ai_stdout(
+    out: std::process::ChildStdout,
+    lines: Arc<Mutex<std::collections::VecDeque<String>>>,
+    dead: Arc<Mutex<Option<String>>>,
+) {
+    thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let reader = BufReader::new(out);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if let Ok(mut q) = lines.lock() {
+                        ui::push_ai_line(&mut q, l);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if let Ok(mut d) = dead.lock() {
+            *d = Some("进程已退出".to_string());
+        }
+    });
+}
+
 /// 拉起本地 AI 替身 Bot（密钥走环境变量，不进 argv）。
 fn spawn_ai_bot(
     addr: &str,
@@ -662,7 +691,7 @@ fn spawn_ai_bot(
     let args = llm::llm_bot_argv(addr, meta_arg, map_arg, llm.cadence_secs, log_arg);
     let mut cmd = Command::new("python3");
     cmd.args(args)
-        .stdout(Stdio::inherit())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     for (k, v) in llm::check_env(&llm.api_key) {
         cmd.env(k, v);
@@ -1509,6 +1538,15 @@ async fn run(
             cjk_font.as_ref(),
             sprites.as_ref(),
         );
+        if cfg.llm.is_some() {
+            let lines = net.ai_lines.lock().expect("ai lines");
+            let dead = net.ai_dead.lock().expect("ai dead");
+            ui::draw_ai_panel(
+                ui::ai_panel_state(&lines, dead.as_deref(), true),
+                lang,
+                cjk_font.as_ref(),
+            );
+        }
         ui::draw_message_bar(&ui.status, lang, cjk_font.as_ref());
         ui::draw_settings_button(ui.settings_open, lang, cjk_font.as_ref());
         ui::draw_settings_panel(&ui, lang, cjk_font.as_ref());

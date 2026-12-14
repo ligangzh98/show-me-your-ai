@@ -519,6 +519,84 @@ pub fn draw_selection_panel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 本地 AI 决策面板（底部左侧；只在本地 AI 代打时显示）
+// ---------------------------------------------------------------------------
+
+/// AI 决策摘要缓冲上限（行）。
+pub const AI_PANEL_CAP: usize = 64;
+
+/// 追加一行 AI 摘要（超过上限丢最旧）。
+pub fn push_ai_line(buf: &mut std::collections::VecDeque<String>, line: String) {
+    if buf.len() >= AI_PANEL_CAP {
+        buf.pop_front();
+    }
+    buf.push_back(line);
+}
+
+/// 面板单行截断（按字符，UTF-8 安全）。
+pub fn truncate_for_panel(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// 面板状态（隐藏 / 正常 / 掉线）。
+pub enum AiPanelState<'a> {
+    Hidden,
+    Live(&'a std::collections::VecDeque<String>),
+    Dead {
+        lines: &'a std::collections::VecDeque<String>,
+        reason: &'a str,
+    },
+}
+
+/// 由「开关 + 缓冲 + 掉线原因」推导面板状态（纯函数，便于单测）。
+pub fn ai_panel_state<'a>(
+    lines: &'a std::collections::VecDeque<String>,
+    dead: Option<&'a str>,
+    enabled: bool,
+) -> AiPanelState<'a> {
+    if !enabled {
+        return AiPanelState::Hidden;
+    }
+    match dead {
+        Some(reason) => AiPanelState::Dead { lines, reason },
+        None => AiPanelState::Live(lines),
+    }
+}
+
+/// 画 AI 决策面板：底部左侧、消息条上方，最多 4 行。
+pub fn draw_ai_panel(state: AiPanelState<'_>, lang: Lang, font: Option<&Font>) {
+    let (lines, dead) = match state {
+        AiPanelState::Hidden => return,
+        AiPanelState::Live(l) => (l, None),
+        AiPanelState::Dead { lines, reason } => (lines, Some(reason)),
+    };
+    let sw = screen_width();
+    let sh = screen_height();
+    let shown: Vec<String> = lines
+        .iter()
+        .rev()
+        .take(4)
+        .rev()
+        .map(|s| truncate_for_panel(s, 60))
+        .collect();
+    let rows = shown.len().max(1) + 1;
+    let h = 12.0 + rows as f32 * 16.0;
+    let w = (sw - SIDEBAR_W - 24.0).max(240.0);
+    let y = sh - 42.0 - 8.0 - h;
+    panel(12.0, y, w, h, 0x0b0f12, true);
+    l10n::text(font, l10n::ui(lang, "ai_panel"), 20.0, y + 16.0, 12.5, c(ACCENT));
+    let mut ty = y + 32.0;
+    for line in &shown {
+        l10n::text(font, line, 20.0, ty, 12.5, c(TEXT_DIM));
+        ty += 16.0;
+    }
+    if let Some(reason) = dead {
+        let txt = format!("{}（{}）", l10n::ui(lang, "ai_dead"), reason);
+        l10n::text(font, &txt, 20.0, ty, 12.5, c(0xe06a6a));
+    }
+}
+
 /// 底部消息条（EVA 文本）。
 pub fn draw_message_bar(text: &str, lang: Lang, font: Option<&Font>) {
     let sw = screen_width();
@@ -1046,6 +1124,38 @@ pub fn icon_rects(rules: &Ruleset, active_tab: usize) -> Vec<(u32, (f32, f32, f3
 mod tests {
     use super::*;
     use engine::ruleset::ItemDef;
+
+    // ---- 本地 AI 决策面板（Task 6）--------------------------------------
+
+    #[test]
+    fn test_push_ai_line_caps_at_64() {
+        let mut b = std::collections::VecDeque::new();
+        for i in 0..70 {
+            push_ai_line(&mut b, format!("{i}"));
+        }
+        assert_eq!(b.len(), 64);
+        assert_eq!(b.front().unwrap(), "6");
+        assert_eq!(b.back().unwrap(), "69");
+    }
+
+    #[test]
+    fn test_truncate_for_panel_is_char_safe() {
+        assert_eq!(truncate_for_panel("abcdef", 3), "abc");
+        assert_eq!(truncate_for_panel("中文中文", 3), "中文中");
+        assert_eq!(truncate_for_panel("ab", 5), "ab");
+    }
+
+    #[test]
+    fn test_ai_panel_state_reports_dead() {
+        let mut b = std::collections::VecDeque::new();
+        push_ai_line(&mut b, "T=1 造电厂".into());
+        assert!(matches!(
+            ai_panel_state(&b, Some("AI 掉线"), true),
+            AiPanelState::Dead { .. }
+        ));
+        assert!(matches!(ai_panel_state(&b, None, false), AiPanelState::Hidden));
+        assert!(matches!(ai_panel_state(&b, None, true), AiPanelState::Live(_)));
+    }
     use protocol::{ConstructionView, EconomySummary, EntityView};
 
     fn def(
