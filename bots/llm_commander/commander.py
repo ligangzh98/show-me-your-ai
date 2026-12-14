@@ -11,6 +11,7 @@ import socket
 import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import protocol
 
@@ -344,13 +345,10 @@ VALID_OPS = {
 }
 
 
-def parse_model_output(text):
-    """从模型回复里抽出 `commands`（容忍 ```json 包裹与前后闲聊）。
-
-    返回 `(commands, errors)`；解析失败时 commands 为空、errors 说明原因。
-    """
+def _extract_json_obj(text):
+    """从文本里抽出第一个 `{...}`（容忍 ```json 包裹与前后闲聊）。失败返回 None。"""
     if not isinstance(text, str):
-        return [], ["模型输出不是字符串"]
+        return None
     s = text.strip()
     if "```" in s:
         head = s.find("```")
@@ -363,11 +361,23 @@ def parse_model_output(text):
     i = s.find("{")
     j = s.rfind("}")
     if i < 0 or j <= i:
-        return [], ["输出里没有 JSON 对象"]
+        return None
     try:
-        obj = json.loads(s[i : j + 1])
-    except Exception as exc:  # noqa: BLE001 - 模型输出不可信，任何解析错误都算失败
-        return [], ["JSON 解析失败：%s" % exc]
+        return json.loads(s[i : j + 1])
+    except Exception:  # noqa: BLE001 - 模型输出不可信，任何解析错误都算失败
+        return None
+
+
+def parse_model_output(text):
+    """从模型回复里抽出 `commands`（容忍 ```json 包裹与前后闲聊）。
+
+    返回 `(commands, errors)`；解析失败时 commands 为空、errors 说明原因。
+    """
+    if not isinstance(text, str):
+        return [], ["模型输出不是字符串"]
+    obj = _extract_json_obj(text)
+    if obj is None:
+        return [], ["输出里没有可解析的 JSON 对象"]
     if not isinstance(obj, dict):
         return [], ["顶层不是 JSON 对象"]
     raw = obj.get("commands")
@@ -854,3 +864,154 @@ def run(args):
 def _addr(addr):
     host, _, port = addr.rpartition(":")
     return (host or "127.0.0.1", int(port))
+
+
+# ---------------------------------------------------------------------------
+# 检测（--check）：两步真实请求，返回一行结果
+# ---------------------------------------------------------------------------
+
+
+def _http_json(url, data=None, api_key="", timeout=5.0):
+    """GET/POST 一小段 JSON；返回 `(obj, error)`。"""
+    req = urllib.request.Request(
+        url,
+        data=None if data is None else json.dumps(data).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    if api_key:
+        req.add_header("Authorization", "Bearer " + api_key)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except Exception as exc:  # noqa: BLE001 - 任何网络/状态错误都是失败
+        return None, str(exc)
+    try:
+        return json.loads(raw), ""
+    except Exception:  # noqa: BLE001
+        return None, "返回的不是 JSON（可能不是 OpenAI 兼容端点）"
+
+
+def check_endpoint(base_url, model, api_key, timeout_list=5.0, timeout_chat=10.0):
+    """两步探活：列模型（含密钥）+ 一次 JSON 合规补全。"""
+    started = time.time()
+    base = base_url.rstrip("/")
+
+    models, err = _http_json(base + "/models", None, api_key, timeout_list)
+    if err:
+        return {
+            "ok": False,
+            "step": "models",
+            "error": "连接失败：%s" % err,
+            "hint": "Ollama 未启动？先 `ollama serve`；地址一般以 /v1 结尾",
+        }
+    ids = []
+    for row in (models or {}).get("data", []) or []:
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            ids.append(row["id"])
+    if not ids:
+        return {
+            "ok": False,
+            "step": "models",
+            "error": "端点没有列出任何模型",
+            "hint": "先 `ollama pull <模型>`",
+        }
+    chosen = model or ids[0]
+    if model and model not in ids:
+        return {
+            "ok": False,
+            "step": "model_missing",
+            "error": "端点没有这个模型：%s" % model,
+            "hint": "可用：" + ", ".join(ids[:8]),
+        }
+
+    payload = {
+        "model": chosen,
+        "messages": [
+            {"role": "system", "content": "只输出 JSON，不要代码块"},
+            {"role": "user", "content": '输出 {"ok":true}'},
+        ],
+        "temperature": 0,
+        "max_tokens": 32,
+    }
+    obj, err = _http_json(base + "/chat/completions", payload, api_key, timeout_chat)
+    if err:
+        return {
+            "ok": False,
+            "step": "chat",
+            "error": "补全请求失败：%s" % err,
+            "hint": "检查模型名/参数；部分端点不支持 chat/completions",
+        }
+    content = ""
+    try:
+        content = obj["choices"][0]["message"]["content"]
+    except Exception:  # noqa: BLE001
+        return {
+            "ok": False,
+            "step": "chat_json",
+            "error": "响应缺少 choices[0].message.content",
+            "hint": "端点不是 OpenAI 兼容格式",
+        }
+    obj2 = _extract_json_obj(content)
+    if not isinstance(obj2, dict) or "ok" not in obj2:
+        return {
+            "ok": False,
+            "step": "chat_json",
+            "error": "模型没有按约定返回 JSON（可能返回了 HTML 或闲聊）",
+            "hint": "换一个 instruct 模型，或检查是否被反向代理替换了响应",
+        }
+    return {
+        "ok": True,
+        "model": chosen,
+        "latency_ms": int((time.time() - started) * 1000),
+        "json_ok": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 假端点（仅 selftest 用；也给 scripts/run_llm_match.py 复用）
+# ---------------------------------------------------------------------------
+
+
+class _FakeHandler(BaseHTTPRequestHandler):
+    def _send(self, code, body, ctype="application/json"):
+        raw = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):  # noqa: N802 - stdlib 命名
+        srv = self.server
+        if srv.status != 200:
+            self._send(srv.status, "")
+            return
+        self._send(200, json.dumps({"data": [{"id": m} for m in srv.models]}))
+
+    def do_POST(self):  # noqa: N802
+        srv = self.server
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length:
+            self.rfile.read(length)
+        if srv.status != 200:
+            self._send(srv.status, "")
+            return
+        self._send(
+            200,
+            json.dumps({"choices": [{"message": {"content": srv.chat_body}}]}),
+        )
+
+    def log_message(self, *args):  # 安静
+        pass
+
+
+def start_fake_openai(models, chat_body='{"ok":true}', status=200):
+    """本机假 OpenAI 端点（127.0.0.1 随机端口；调用方负责 `shutdown()`）。"""
+    srv = HTTPServer(("127.0.0.1", 0), _FakeHandler)
+    srv.models = list(models)
+    srv.chat_body = chat_body
+    srv.status = status
+    host, port = srv.server_address
+    srv.base_url = "http://%s:%d/v1" % (host, port)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv

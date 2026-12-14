@@ -144,6 +144,43 @@ def selftest():
     assert "造" in line and "power_plant" in line, line
     line = commander.state_line(1240, [], ["未知条目：'foo'"], names)
     assert "拒绝" in line and "foo" in line, line
+
+    # ---- 检测（--check）对着本机假端点（Task 11）----
+    srv = commander.start_fake_openai(models=["m1"], chat_body='{"ok":true}')
+    try:
+        r = commander.check_endpoint(srv.base_url, "m1", "")
+        assert r["ok"] is True and r["model"] == "m1", r
+
+        r = commander.check_endpoint(srv.base_url, "", "")
+        assert r["ok"] is True and r["model"] == "m1", r
+
+        r = commander.check_endpoint(srv.base_url, "zzz", "")
+        assert r["ok"] is False and r["step"] == "model_missing", r
+    finally:
+        srv.shutdown()
+
+    srv = commander.start_fake_openai(models=["m1"], chat_body="<html>proxy error</html>")
+    try:
+        r = commander.check_endpoint(srv.base_url, "m1", "")
+        assert r["ok"] is False and r["step"] == "chat_json", r
+    finally:
+        srv.shutdown()
+
+    srv = commander.start_fake_openai(models=["m1"], status=401)
+    try:
+        r = commander.check_endpoint(srv.base_url, "m1", "sk-x")
+        assert r["ok"] is False and r["step"] == "models", r
+    finally:
+        srv.shutdown()
+
+    srv = commander.start_fake_openai(models=["a", "b"], chat_body='```json\n{"ok":true}\n```')
+    try:
+        assert commander.check_endpoint(srv.base_url, "b", "")["ok"] is True
+    finally:
+        srv.shutdown()
+
+    r = commander.check_endpoint("http://127.0.0.1:1/v1", "m", "", timeout_list=0.5)
+    assert r["ok"] is False and r["step"] in ("models", "connect"), r
     print("selftest OK")
     return 0
 
