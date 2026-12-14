@@ -13,7 +13,7 @@
 | `low_power.wav` | 电力不足 | 供需翻转（只播一次） |
 | `base_attacked.wav` | 我方基地遭到攻击 | 己方实体掉血（限流 1.2s） |
 | `enemy_conyard_down.wav` | 敌方建造厂已被摧毁 | 敌方建造厂消失 |
-| `enemy_incoming.wav` | 敌军来袭 | 新敌方单位出现（限流 5s） |
+| `enemy_incoming.wav` | 敌军来袭 | 敌方**作战单位**（带武器）进入己方实体 8 格内；只报新进入的，限流 8s |
 | `victory.wav` | 战斗胜利 | 终局己方胜 |
 | `defeat.wav` | 战斗失败 | 终局己方负 |
 

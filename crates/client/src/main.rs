@@ -75,6 +75,9 @@ fn end_from_wire(wire: &EndStateView) -> EndState {
     EndState { outcome, detail }
 }
 
+/// 「敌军来袭」的判定半径（格）：敌方作战单位进入己方任意实体这么近才播报。
+const THREAT_RADIUS: f32 = 8.0;
+
 /// 客户端配置（命令行）。
 struct Cfg {
     /// TCP 宿主地址（`None` = `--embedded` 内嵌宿主）。
@@ -755,6 +758,8 @@ async fn run(
     let mut last_damage_sfx = Instant::now() - std::time::Duration::from_secs(10);
     let mut low_power_announced = false;
     let mut last_incoming_sfx = Instant::now() - std::time::Duration::from_secs(10);
+    // 当前进入「威胁圈」的敌方作战单位（只有新进入的才播「敌军来袭」）。
+    let mut threat_ids: std::collections::BTreeSet<u64> = Default::default();
     let mut last_nofunds_sfx = Instant::now() - std::time::Duration::from_secs(20);
     let mut last_shot_sfx = Instant::now() - std::time::Duration::from_secs(5);
     let mut last_harvest_sfx = Instant::now() - std::time::Duration::from_secs(5);
@@ -1119,15 +1124,6 @@ async fn run(
                     continue;
                 }
                 if e.owner != ui.slot {
-                    if matches!(
-                        rules.items.get(&e.kind).map(|d| d.category),
-                        Some(engine::ruleset::ItemCategory::Infantry)
-                            | Some(engine::ruleset::ItemCategory::Vehicle)
-                    ) && last_incoming_sfx.elapsed().as_secs_f32() > 5.0
-                    {
-                        last_incoming_sfx = Instant::now();
-                        a.eva(&a.enemy_incoming);
-                    }
                     continue;
                 }
                 let Some(def) = rules.items.get(&e.kind) else { continue };
@@ -1138,6 +1134,52 @@ async fn run(
                 } else {
                     a.eva(&a.unit_ready);
                 }
+            }
+            // 敌军来袭：只有敌方**作战单位**（带武器）进入己方实体 8 格内才报。
+            // 之前是「任何新敌方单位出现就报」——AI 一造兵就不停播，与实际交战无关。
+            if !ui.spectator {
+                let mine: Vec<(f32, f32)> = obs
+                    .entities
+                    .iter()
+                    .filter(|e| e.owner == ui.slot)
+                    .map(|e| {
+                        (
+                            e.pos_x as f32 / COORD_SCALE as f32,
+                            e.pos_y as f32 / COORD_SCALE as f32,
+                        )
+                    })
+                    .collect();
+                let mut threats: std::collections::BTreeSet<u64> = Default::default();
+                if !mine.is_empty() {
+                    for e in obs.entities.iter().filter(|e| e.owner != ui.slot) {
+                        let armed = rules
+                            .items
+                            .get(&e.kind)
+                            .map(|d| d.weapon.is_some())
+                            .unwrap_or(false);
+                        if !armed {
+                            continue;
+                        }
+                        let (ex, ey) = (
+                            e.pos_x as f32 / COORD_SCALE as f32,
+                            e.pos_y as f32 / COORD_SCALE as f32,
+                        );
+                        if mine
+                            .iter()
+                            .any(|(mx, my)| (ex - mx).hypot(ey - my) <= THREAT_RADIUS)
+                        {
+                            threats.insert(e.id);
+                        }
+                    }
+                }
+                // 只在「有新的敌人进入威胁圈」时播；持续贴近不重复刷屏。
+                let fresh = threats.difference(&threat_ids).next().is_some();
+                if fresh && last_incoming_sfx.elapsed().as_secs_f32() > 8.0 {
+                    last_incoming_sfx = Instant::now();
+                    trace(&format!("EVA 敌军来袭（威胁 {} 个）", threats.len()));
+                    a.eva(&a.enemy_incoming);
+                }
+                threat_ids = threats;
             }
             if !announced_end {
                 if let Some(end) = net.end.lock().expect("end").as_ref() {
@@ -1395,7 +1437,7 @@ fn save_sprite_sheet(dir: &std::path::Path, sprites: Option<&sprites::Sprites>) 
             let (cx, cy) = (640.0, 300.0);
             let px = cx + (gx as f32 - gy as f32) * 32.0;
             let py = cy + (gx as f32 + gy as f32) * 16.0;
-            if py < 120.0 || py > 700.0 {
+            if !(120.0..=700.0).contains(&py) {
                 continue;
             }
             let dark = (gx + gy) % 2 == 0;
