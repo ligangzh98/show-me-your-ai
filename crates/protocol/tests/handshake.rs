@@ -15,6 +15,7 @@ fn local() -> Handshake {
         hp_scale: 256,
         money_scale: 1,
         tick_hz: 20,
+        teams: vec![],
         slot: 0,
         role: Role::Player,
     }
@@ -73,4 +74,46 @@ fn test_handshake_every_field_checked() {
     expect_err(|h| h.tick_hz = 30, HandshakeError::ScaleMismatch);
     expect_err(|h| h.slot = 1, HandshakeError::RoleDenied);
     expect_err(|h| h.role = Role::Spectator, HandshakeError::RoleDenied);
+}
+
+/// 多席位：队伍映射进握手；不一致必须拒连（含一空一非空）。
+#[test]
+fn test_handshake_teams_mismatch_rejected() {
+    let mut host = local();
+    host.teams = vec![0, 1, 1, 1, 1];
+    let mut bot = host.clone();
+    bot.teams = vec![0, 1, 2, 3, 4];
+    assert_eq!(
+        verify_handshake(&host, &bot),
+        Err(HandshakeError::TeamsMismatch),
+        "teams 不一致必须拒连"
+    );
+
+    // 对端为空、宿主非空：旧 Bot 不能误入 1v4。
+    assert_eq!(
+        verify_handshake(&host, &local_without_teams(&host)),
+        Err(HandshakeError::TeamsMismatch)
+    );
+    // 双方都空视为一致（M0/旧式 FFA）。
+    let mut a = local();
+    let mut b = local();
+    a.teams.clear();
+    b.teams.clear();
+    assert_eq!(verify_handshake(&a, &b), Ok(()));
+}
+
+fn local_without_teams(h: &Handshake) -> Handshake {
+    let mut out = h.clone();
+    out.teams.clear();
+    out
+}
+
+/// 缺 `teams` 键的旧线格式可解码（缺省空）；新宿主总是序列化该键。
+#[test]
+fn test_handshake_teams_default_empty() {
+    let json = r#"{"engine_version":"0.1.0","ruleset_hash":"r","map_hash":"m","coord_scale":1024,"hp_scale":256,"money_scale":1,"tick_hz":20,"slot":0,"role":"Player"}"#;
+    assert_eq!(
+        serde_json::from_str::<Handshake>(json).expect("缺 teams 应可解码").teams,
+        Vec::<u8>::new()
+    );
 }

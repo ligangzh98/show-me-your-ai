@@ -12,7 +12,16 @@ use macroquad::prelude::*;
 
 use engine::ruleset::{ItemCategory, Ruleset};
 use engine::MapData;
-use protocol::{Observation, PlayerId, ProductionCategory};
+use protocol::{Observation, PlayerId, PlayerResultView, ProductionCategory};
+
+/// 自己是否已出局：不在 `alive_players` 且 `eliminated` 有自己 → 返回个人结果。
+/// `alive_players` 为空（旧宿主/尚未收到帧）一律 `None`（不误判失败）。
+pub fn own_elimination(obs: &Observation, slot: PlayerId) -> Option<PlayerResultView> {
+    if obs.alive_players.is_empty() || obs.alive_players.contains(&slot) {
+        return None;
+    }
+    obs.eliminated.iter().find(|(seat, _)| *seat == slot).map(|(_, r)| *r)
+}
 
 use crate::art;
 use crate::l10n::{self, Lang};
@@ -415,6 +424,21 @@ pub fn draw_sidebar(
     );
     l10n::text(font, l10n::ui(lang, "credits"), x + 12.0, py + 62.0, 13.0, c(TEXT_DIM));
     l10n::text(font, &format!("{funds}"), x + 12.0, py + 84.0, 22.0, c(ACCENT));
+    // 旁观：第 2..N 席经济（第一席已在上面的主块）。
+    if spectator {
+        if let Some(rows) = obs.and_then(|o| o.spectator_economy.as_ref()) {
+            for (i, (seat, e)) in rows.iter().enumerate().skip(1) {
+                l10n::text(
+                    font,
+                    &format!("S{seat}  ${}  {}/{}", e.funds, e.power_supply, e.power_demand),
+                    x + 12.0,
+                    py + 108.0 + (i - 1) as f32 * 15.0,
+                    11.0,
+                    c(TEXT_DIM),
+                );
+            }
+        }
+    }
 }
 
 /// 选中面板里的「维修 / 出售」按钮矩形（仅建筑显示）。
@@ -1116,7 +1140,29 @@ mod tests {
             spectator_economy: None,
             end_state: None,
             delta: None,
+            allies: vec![],
+            alive_players: vec![],
+            eliminated: vec![],
         }
+    }
+
+    #[test]
+    fn test_own_elimination_detection() {
+        let r = PlayerResultView {
+            verdict: protocol::VerdictView::Lose,
+            reason: protocol::ReasonView::Rout,
+        };
+        let mut o = obs(vec![]);
+        assert!(own_elimination(&o, 0).is_none(), "旧宿主/空 alive 不误判");
+
+        o.alive_players = vec![0, 1];
+        o.eliminated = vec![];
+        assert!(own_elimination(&o, 0).is_none(), "存活中");
+
+        o.alive_players = vec![1];
+        o.eliminated = vec![(0, r)];
+        assert_eq!(own_elimination(&o, 0), Some(r), "自己已出局");
+        assert!(own_elimination(&o, 1).is_none(), "别人出局不影响我");
     }
 
     /// 电力三档（绿/黄/红）：缺电红 + 比例、紧张黄、充足绿；无负载灰。

@@ -606,3 +606,78 @@ fn test_observation_reports_turret_facing() {
         assert_eq!(gunner.turret, None, "没有目标时不下发炮塔朝向");
     }
 }
+
+// ---- 多席位：队友不自动索敌 / 攻击指令打队友无效 ----
+
+use engine::{tick_combat_with_teams, TeamAssignment};
+
+fn world3(entities: Vec<Entity>) -> WorldState {
+    let mut w = world(entities);
+    w.players.insert(2, PlayerState { funds: 1_000 });
+    w
+}
+
+#[test]
+fn test_ally_is_not_auto_acquired() {
+    let r = rules();
+    // 0 与 1 同队；敌人 2 在射程 2 内。若按 owner 判定会锁最近的队友 1。
+    let mut w = world3(vec![
+        ent(1, 0, GUNNER, 0, 0, 100),
+        ent(2, 1, GUNNER, 1, 0, 100),
+        ent(3, 2, DUCK, 2, 0, 1_000),
+    ]);
+    let teams = TeamAssignment::new(vec![0, 0, 1]).expect("队伍映射");
+    tick_combat_with_teams(&mut w, &r, &teams);
+    assert_eq!(
+        w.entities[&1].attack_target,
+        Some(3),
+        "必须锁敌人 3，而不是同队的 2"
+    );
+}
+
+#[test]
+fn test_enemy_is_still_acquired_in_team_game() {
+    let r = rules();
+    let mut w = world3(vec![
+        ent(1, 0, GUNNER, 0, 0, 100),
+        ent(2, 1, DUCK, 2, 0, 1_000),
+        ent(3, 2, GUNNER, 7, 7, 100),
+    ]);
+    let teams = TeamAssignment::new(vec![0, 1, 1]).expect("队伍映射");
+    tick_combat_with_teams(&mut w, &r, &teams);
+    assert_eq!(w.entities[&1].attack_target, Some(2), "敌人仍必须被索敌");
+}
+
+#[test]
+fn test_attack_order_on_ally_ignored() {
+    let mut e = Engine::new_with_world_and_teams(
+        EngineConfig::default(),
+        world3(vec![
+            ent(1, 0, GUNNER, 0, 0, 100),
+            ent(2, 1, GUNNER, 1, 0, 100),
+            ent(3, 2, DUCK, 7, 7, 1_000),
+        ]),
+        map(),
+        rules(),
+        TeamAssignment::new(vec![0, 0, 1]).expect("队伍映射"),
+    )
+    .expect("预置世界应可开局");
+    let seat = Session::human_player(0);
+    e.attach_session(seat.clone());
+    e.submit(
+        &seat,
+        PlayerCommand {
+            player: 0,
+            seq: 1,
+            tick: 0,
+            kind: CommandKind::Attack { units: vec![1], target: 2 },
+        },
+    )
+    .expect("指令应入队");
+    e.step();
+    assert_eq!(
+        e.world().entities[&1].attack_target,
+        None,
+        "打队友的 Attack 必须静默无效（目标在射程外，不会被自动索敌重新锁定）"
+    );
+}

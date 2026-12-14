@@ -14,6 +14,7 @@ use macroquad::prelude::*;
 
 use crate::art;
 use crate::l10n::{self, Lang};
+use engine::TeamAssignment;
 
 const PANEL: u32 = 0x14181c;
 const PANEL_DARK: u32 = 0x0c0e10;
@@ -87,6 +88,67 @@ impl AiLevel {
     }
 }
 
+/// 对局模式（决定席位数/队伍/真人位置）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GameMode {
+    /// 传统 1v1：真人席位 1、AI 席位 0。
+    Duel,
+    /// 自由混战：5 席各一队，真人席位 0。
+    Ffa5,
+    /// 1v4：真人席位 0（地图中心）对 4 个结盟 AI。
+    OneVFour,
+}
+
+impl GameMode {
+    pub fn seats(self) -> u8 {
+        match self {
+            GameMode::Duel => 2,
+            _ => 5,
+        }
+    }
+
+    pub fn teams(self) -> TeamAssignment {
+        match self {
+            GameMode::Duel => TeamAssignment::new(vec![0, 1]).expect("1v1 队伍"),
+            GameMode::Ffa5 => TeamAssignment::ffa(5),
+            GameMode::OneVFour => TeamAssignment::new(vec![0, 1, 1, 1, 1]).expect("1v4 队伍"),
+        }
+    }
+
+    pub fn human_slot(self) -> u8 {
+        match self {
+            GameMode::Duel => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn bot_slots(self) -> Vec<u8> {
+        match self {
+            GameMode::Duel => vec![0],
+            _ => vec![1, 2, 3, 4],
+        }
+    }
+
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (GameMode::Duel, true) => "1v1",
+            (GameMode::Duel, false) => "1V1",
+            (GameMode::Ffa5, true) => "自由混战(5)",
+            (GameMode::Ffa5, false) => "FFA (5)",
+            (GameMode::OneVFour, true) => "1v4",
+            (GameMode::OneVFour, false) => "1V4",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            GameMode::Duel => GameMode::Ffa5,
+            GameMode::Ffa5 => GameMode::OneVFour,
+            GameMode::OneVFour => GameMode::Duel,
+        }
+    }
+}
+
 /// 菜单产出的开局参数（全部会变成子进程命令行参数）。
 pub struct Launch {
     pub map: PathBuf,
@@ -94,6 +156,7 @@ pub struct Launch {
     pub speed_permille: u64,
     pub opponent: Opponent,
     pub ai_level: AiLevel,
+    pub mode: GameMode,
     pub port: u16,
     pub log_path: PathBuf,
 }
@@ -154,6 +217,26 @@ fn button(
     hover && pressed
 }
 
+/// 地图席位数（初始实体 owner 去重；解析失败/无初始实体 → `None`）。
+pub fn map_seat_count(path: &std::path::Path) -> Option<u8> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let map = engine::MapData::from_toml(&text).ok()?;
+    let owners: std::collections::BTreeSet<u8> = map.initial.iter().map(|e| e.owner).collect();
+    if owners.is_empty() {
+        None
+    } else {
+        Some(owners.len() as u8)
+    }
+}
+
+/// 只保留与模式席位数一致的地图（解析失败/席位数不符都跳过）。
+pub fn maps_for_mode(paths: Vec<PathBuf>, mode: GameMode) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|p| map_seat_count(p) == Some(mode.seats()))
+        .collect()
+}
+
 fn scan_maps() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = std::fs::read_dir("data/maps") {
@@ -198,11 +281,12 @@ fn now_secs() -> u64 {
 }
 
 /// 开局时生成随机图并落盘到 `data/maps/`（`load_data` 靠该目录向上找 `factions/`）。
-fn make_random_map(seed: u64) -> Result<PathBuf, String> {
+fn make_random_map(seed: u64, mode: GameMode) -> Result<PathBuf, String> {
     let (_, rules) = engine::load_data(std::path::Path::new("data/maps/duel_64.toml"))
         .map_err(|e| format!("装载规则失败: {e}"))?;
+    let (w, h) = if mode.seats() == 5 { (128, 128) } else { (64, 64) };
     let map = engine::mapgen::generate(
-        &engine::mapgen::MapGenParams { seed, ..Default::default() },
+        &engine::mapgen::MapGenParams { seed, w, h, players: mode.seats(), ..Default::default() },
         &rules,
     )
     .map_err(|e| format!("生成地图失败（请换一个种子重试）: {e}"))?;
@@ -248,8 +332,8 @@ fn log_path_for(seed: u64) -> PathBuf {
 
 /// 默认开局参数（`--quick` 跳过菜单时用）：第一张地图 / 官方 AI / 随机种子 / 1×。
 pub fn default_launch() -> Launch {
-    // 默认用更大的 field_96（96×96）；没有它才退回第一张图。
-    let maps = scan_maps();
+    // 默认用更大的 field_96（96×96）；没有它才退回第一张 2 席图（不能落到 5 席图）。
+    let maps = maps_for_mode(scan_maps(), GameMode::Duel);
     let map = maps
         .iter()
         .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some("field_96"))
@@ -263,6 +347,7 @@ pub fn default_launch() -> Launch {
         speed_permille: 1000,
         opponent: Opponent::OfficialAi,
         ai_level: AiLevel::Weak,
+        mode: GameMode::Duel,
         port: pick_port(),
         log_path: log_path_for(seed),
     }
@@ -272,7 +357,9 @@ pub fn default_launch() -> Launch {
 /// `error` = 上一次启动失败的提示（返回菜单继续改配置）。
 pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Option<Launch> {
     let zh = lang.zh();
-    let maps = scan_maps();
+    let all_maps = scan_maps();
+    let mut mode = GameMode::Duel;
+    let mut maps = maps_for_mode(all_maps.clone(), mode);
     // 菜单默认停在 field_96（大图）；没有就第一张。
     let mut map_idx: usize = maps
         .iter()
@@ -349,9 +436,37 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         }
         ry += rowh;
 
-        // ② 对手
+        // ② 模式（1v1 / 自由混战 5 / 1v4）
+        l10n::text(font, if zh { "模式" } else { "MODE" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        if button(font, (cx, ry + 2.0, 170.0, 30.0), mode.label(zh), true, 15.0, mx, my, pressed) {
+            mode = mode.cycle();
+            maps = maps_for_mode(all_maps.clone(), mode);
+            map_idx = 0;
+            if mode != GameMode::Duel {
+                opponent = Opponent::OfficialAi;
+            }
+        }
+        l10n::text(
+            font,
+            if zh { "5 席 = 1 真人 + 4 AI" } else { "5 seats = 1 human + 4 AI" },
+            cx + 180.0,
+            ry + 23.0,
+            12.5,
+            art::c(DIM),
+        );
+        ry += rowh;
+
+        // ③ 对手
         l10n::text(font, if zh { "对手" } else { "OPPONENT" }, lx, ry + 24.0, 15.0, art::c(TEXT));
-        if button(font, (cx, ry + 2.0, 160.0, 30.0), opponent.label(zh), true, 15.0, mx, my, pressed) {
+        let opponent_on = mode == GameMode::Duel;
+        let opp_label = if !opponent_on {
+            if zh { "官方 AI ×4" } else { "OFFICIAL AI ×4" }
+        } else {
+            opponent.label(zh)
+        };
+        if button(font, (cx, ry + 2.0, 160.0, 30.0), opp_label, opponent_on, 15.0, mx, my, pressed)
+            && opponent_on
+        {
             opponent = opponent.cycle();
         }
         let level_on = opponent == Opponent::OfficialAi;
@@ -387,7 +502,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         l10n::text(font, hint, cx + 318.0, ry + 23.0, 12.5, art::c(DIM));
         ry += rowh;
 
-        // ③ 种子
+        // ④ 种子
         l10n::text(font, if zh { "种子" } else { "SEED" }, lx, ry + 24.0, 15.0, art::c(TEXT));
         if button(font, (cx, ry + 2.0, 52.0, 30.0), "-100", false, 13.0, mx, my, pressed) {
             seed = seed.saturating_sub(100);
@@ -418,7 +533,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         }
         ry += rowh;
 
-        // ④ 初始速度
+        // ⑤ 初始速度
         l10n::text(font, if zh { "初始速度" } else { "SPEED" }, lx, ry + 24.0, 15.0, art::c(TEXT));
         for (i, permille) in crate::ui::SPEED_STEPS.iter().enumerate() {
             let bx = cx + i as f32 * 74.0;
@@ -519,7 +634,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
             let map = if map_idx < maps.len() {
                 maps[map_idx].clone()
             } else {
-                match make_random_map(seed) {
+                match make_random_map(seed, mode) {
                     Ok(p) => p,
                     Err(e) => {
                         status = Some(e);
@@ -534,6 +649,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
                 speed_permille: crate::ui::SPEED_STEPS[speed_idx],
                 opponent,
                 ai_level,
+                mode,
                 port,
                 log_path: log_path_for(seed),
             });
@@ -558,6 +674,35 @@ mod tests {
         assert!(kept
             .iter()
             .all(|p| !p.file_stem().unwrap().to_str().unwrap().starts_with("gen_")));
+    }
+
+    #[test]
+    fn test_mode_presets() {
+        assert_eq!(GameMode::Duel.teams().as_slice(), &[0, 1]);
+        assert_eq!(GameMode::Ffa5.teams().as_slice(), &[0, 1, 2, 3, 4]);
+        assert_eq!(GameMode::OneVFour.teams().as_slice(), &[0, 1, 1, 1, 1]);
+        assert_eq!(GameMode::Duel.human_slot(), 1);
+        assert_eq!(GameMode::Ffa5.human_slot(), 0);
+        assert_eq!(GameMode::OneVFour.human_slot(), 0);
+        assert_eq!(GameMode::Duel.bot_slots(), vec![0]);
+        assert_eq!(GameMode::OneVFour.bot_slots(), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_map_seat_count_reads_initial_owners() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/maps");
+        assert_eq!(map_seat_count(&root.join("duel_64.toml")), Some(2));
+        assert_eq!(map_seat_count(&root.join("arena_128_5p.toml")), Some(5));
+        assert_eq!(map_seat_count(&root.join("does-not-exist.toml")), None);
+    }
+
+    #[test]
+    fn test_maps_for_mode_filters_by_seats() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/maps");
+        let all = vec![root.join("duel_64.toml"), root.join("arena_128_5p.toml")];
+        assert_eq!(maps_for_mode(all.clone(), GameMode::Duel).len(), 1);
+        assert_eq!(maps_for_mode(all.clone(), GameMode::Ffa5).len(), 1);
+        assert_eq!(maps_for_mode(all, GameMode::OneVFour).len(), 1);
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub enum HandshakeError {
     ScaleMismatch,
     /// 席位归属不符：`slot` 或 `role`（含旁观冒充参赛）。
     RoleDenied,
+    /// 队伍配置不符：`teams`（空与非空视为不同；内容不等即拒）。
+    TeamsMismatch,
 }
 
 impl fmt::Display for HandshakeError {
@@ -42,6 +44,7 @@ impl fmt::Display for HandshakeError {
             HandshakeError::MapMismatch => "握手拒连：地图哈希不匹配",
             HandshakeError::ScaleMismatch => "握手拒连：换算/时基字段不匹配",
             HandshakeError::RoleDenied => "握手拒连：席位/角色不匹配",
+            HandshakeError::TeamsMismatch => "握手拒连：队伍配置不匹配",
         };
         f.write_str(s)
     }
@@ -52,7 +55,7 @@ impl std::error::Error for HandshakeError {}
 /// 逐字段比对本地权威握手（`local`）与远端握手（`remote`），任一不符即
 /// [`HandshakeError`]（拒连）。比对顺序 = 字段契约序（`engine_version` →
 /// `ruleset_hash` → `map_hash` → `coord_scale` → `hp_scale` → `money_scale`
-/// → `tick_hz` → `slot` → `role`），先不符先报。
+/// → `tick_hz` → `teams` → `slot` → `role`），先不符先报。
 pub fn verify_handshake(local: &Handshake, remote: &Handshake) -> Result<(), HandshakeError> {
     if local.engine_version != remote.engine_version {
         return Err(HandshakeError::VersionMismatch);
@@ -74,6 +77,15 @@ pub fn verify_handshake(local: &Handshake, remote: &Handshake) -> Result<(), Han
     }
     if local.tick_hz != remote.tick_hz {
         return Err(HandshakeError::ScaleMismatch);
+    }
+    // 队伍：两边都空 = 一致；一空一非空或内容不等 = 拒连。
+    let teams_match = if local.teams.is_empty() && remote.teams.is_empty() {
+        true
+    } else {
+        local.teams == remote.teams
+    };
+    if !teams_match {
+        return Err(HandshakeError::TeamsMismatch);
     }
     if local.slot != remote.slot {
         return Err(HandshakeError::RoleDenied);

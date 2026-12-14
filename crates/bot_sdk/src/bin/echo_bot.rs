@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         hp_scale: HP_SCALE as u32,
         money_scale: MONEY_SCALE as u32,
         tick_hz: EngineConfig::default().tick_hz,
+        teams: Vec::new(),
         slot,
         role: Role::Player,
     };

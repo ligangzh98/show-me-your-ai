@@ -108,6 +108,9 @@ fn obs(tick: u64) -> Observation {
         spectator_economy: None,
         end_state: None,
         delta: None,
+        allies: vec![],
+        alive_players: vec![],
+        eliminated: vec![],
     }
 }
 

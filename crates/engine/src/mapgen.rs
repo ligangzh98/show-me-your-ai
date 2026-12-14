@@ -16,7 +16,7 @@ use crate::ruleset::Ruleset;
 
 /// 生成器版本：改动算法（噪声/阈值/矿田布局/出生点规则）必须 +1。
 /// 版本进入回放复现约定，升级 = 旧种子不再得到同一张图。
-pub const MAPGEN_VERSION: u32 = 1;
+pub const MAPGEN_VERSION: u32 = 2;
 
 /// 边框宽度（格）：不可走、不可建（渲染器视为水域边框）。
 const BORDER: i64 = 2;
@@ -37,13 +37,15 @@ pub struct MapGenParams {
     pub w: u32,
     pub h: u32,
     pub seed: u64,
-    /// 初始实体条目（两席各 1 个，点对称放置）。
+    /// 初始实体条目（两席各 1 个，点对称放置；5 席图每席 1 个）。
     pub start_item: ItemId,
+    /// 席位数（2 = 旧点对称图；5 = 中心 + 四向中点，启发式公平）。
+    pub players: u8,
 }
 
 impl Default for MapGenParams {
     fn default() -> Self {
-        Self { w: 64, h: 64, seed: 0, start_item: 1 }
+        Self { w: 64, h: 64, seed: 0, start_item: 1, players: 2 }
     }
 }
 
@@ -56,7 +58,12 @@ pub fn generate(p: &MapGenParams, rules: &Ruleset) -> Result<MapData, MapError> 
     }
     let mut last = MapError::Parse("mapgen: 未生成".to_string());
     for salt in 0..MAX_TRIES {
-        match generate_once(p, rules, salt) {
+        let got = match p.players {
+            2 => generate_two(p, rules, salt),
+            5 => generate_five(p, rules, salt),
+            n => Err(MapError::Parse(format!("mapgen: 不支持的席位数 {n}（仅 2/5）"))),
+        };
+        match got {
             Ok(m) => return Ok(m),
             Err(e) => last = e,
         }
@@ -64,7 +71,7 @@ pub fn generate(p: &MapGenParams, rules: &Ruleset) -> Result<MapData, MapError> 
     Err(last)
 }
 
-fn generate_once(p: &MapGenParams, rules: &Ruleset, salt: u64) -> Result<MapData, MapError> {
+fn generate_two(p: &MapGenParams, rules: &Ruleset, salt: u64) -> Result<MapData, MapError> {
     let (w, h) = (p.w as i64, p.h as i64);
     let n = (p.w * p.h) as usize;
     let (mut walk, mut build) = terrain(p.seed, salt, w, h);
@@ -119,6 +126,169 @@ fn generate_once(p: &MapGenParams, rules: &Ruleset, salt: u64) -> Result<MapData
     };
     validate_map(&map, rules)?;
     Ok(map)
+}
+
+/// 5 席图：中心 + 四向中点附近各搜一个 15×15 净区；每席一块等量矿区；
+/// 地形沿用现有噪声（保留原有 180° 点对称；不额外做对称工程），靠净区/矿量/连通性保证启发式公平。
+fn generate_five(p: &MapGenParams, rules: &Ruleset, salt: u64) -> Result<MapData, MapError> {
+    let (w, h) = (p.w as i64, p.h as i64);
+    let n = (p.w * p.h) as usize;
+    let (mut walk, mut build) = terrain(p.seed, salt, w, h);
+    let def = rules.items.get(&p.start_item).ok_or(MapError::UnknownItem {
+        item: p.start_item,
+        at: GridPos { x: 0, y: 0 },
+    })?;
+    let (fw, fh) = (i64::from(def.footprint.0), i64::from(def.footprint.1));
+
+    // 中心先，环点后：seat0 中心、seat1..4 环（上/右/下/左）。
+    let anchors = [
+        (w / 2, h / 2),
+        (w / 2, h / 4),
+        (3 * w / 4, h / 2),
+        (w / 2, 3 * h / 4),
+        (w / 4, h / 2),
+    ];
+    // 5 席基地需要放下建造厂 + 电厂 + 精炼 + 兵营 + 车厂：给 15×15 净区，
+    // 否则 AI 的摆放候选会撞到矿格/岩地，精炼厂永远放不下去（实测卡死建造序）。
+    let mut spawns = Vec::with_capacity(5);
+    for &(ax, ay) in &anchors {
+        let (sx, sy) = find_clear_near(&walk, &build, w, h, (ax, ay), fw, fh, 15)?;
+        spawns.push((sx, sy));
+    }
+
+    // 每席一块半径 3 的等量矿：从出生点向外偏移 18 格，保证全圆在边框内且不压净区。
+    let mut ore = vec![0u32; n];
+    for (i, &(sx, sy)) in spawns.iter().enumerate() {
+        // 固定轴向**向外**偏：矿田离自己出生点比离其他席位更近（中心 +x）。
+        let (dx, dy) = match i {
+            0 => (1i64, 0i64),
+            1 => (0, -1),
+            2 => (1, 0),
+            3 => (0, 1),
+            _ => (-1, 0),
+        };
+        // 矿田离基地 18 格，避免压住 15×15 净区里 ±6 的摆放候选。
+        let cx = (sx + dx * 18).clamp(BORDER + 3, w - BORDER - 4);
+        let cy = (sy + dy * 18).clamp(BORDER + 3, h - BORDER - 4);
+        for oy in -3..=3i64 {
+            for ox in -3..=3i64 {
+                if ox * ox + oy * oy > 9 {
+                    continue;
+                }
+                let (x, y) = (cx + ox, cy + oy);
+                let idx = (y * w + x) as usize;
+                ore[idx] = ORE_PER_CELL;
+                walk[idx] = 1;
+                build[idx] = 0;
+            }
+        }
+    }
+
+    // 矿田刻完后重新校验基地净区（矿格 build=0，若钳位后压进净区必须重试）。
+    for &(sx, sy) in &spawns {
+        for dy in -6..=8i64 {
+            for dx in -6..=8i64 {
+                let (x, y) = (sx + dx, sy + dy);
+                if x < 0 || y < 0 || x >= w || y >= h {
+                    return Err(MapError::Parse("mapgen: 5 席基地净区越界".to_string()));
+                }
+                let idx = (y * w + x) as usize;
+                if walk[idx] != 1 || build[idx] != 1 {
+                    return Err(MapError::Parse("mapgen: 5 席基地净区被矿/岩地占用".to_string()));
+                }
+            }
+        }
+    }
+
+    // 5 个出生点两两连通（洪泛从 seat0 出发）。
+    if !all_connected(&walk, w, h, &spawns) {
+        return Err(MapError::Parse("mapgen: 5 席无法保证连通".to_string()));
+    }
+
+    let map = MapData {
+        w: p.w,
+        h: p.h,
+        walk,
+        build,
+        ore,
+        ore_regen_per_tick: 0,
+        initial: spawns
+            .iter()
+            .enumerate()
+            .map(|(owner, &(x, y))| crate::map::InitialEntity {
+                owner: owner as u8,
+                item: p.start_item,
+                at: GridPos { x: x as i32, y: y as i32 },
+            })
+            .collect(),
+    };
+    validate_map(&map, rules)?;
+    Ok(map)
+}
+
+/// 在锚点附近环形搜索 `clear×clear` 全可走可建净区，返回净区内居中的占地锚点。
+#[allow(clippy::too_many_arguments)]
+fn find_clear_near(
+    walk: &[u8],
+    build: &[u8],
+    w: i64,
+    h: i64,
+    anchor: (i64, i64),
+    fw: i64,
+    fh: i64,
+    clear: i64,
+) -> Result<(i64, i64), MapError> {
+    let half = clear / 2;
+    for r in 0..=24i64 {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs().max(dy.abs()) != r {
+                    continue;
+                }
+                let (bx, by) = (anchor.0 + dx - half, anchor.1 + dy - half);
+                if bx < BORDER || by < BORDER || bx + clear > w - BORDER || by + clear > h - BORDER {
+                    continue;
+                }
+                let ok = (0..clear).all(|yy| {
+                    (0..clear).all(|xx| {
+                        let idx = ((by + yy) * w + (bx + xx)) as usize;
+                        walk[idx] == 1 && build[idx] == 1
+                    })
+                });
+                if ok {
+                    return Ok((bx + (clear - fw) / 2, by + (clear - fh) / 2));
+                }
+            }
+        }
+    }
+    Err(MapError::Parse("mapgen: 找不到 5 席出生净区".to_string()))
+}
+
+/// 4 邻洪泛：从首个出生点可达全部出生点（含自身格）。
+fn all_connected(walk: &[u8], w: i64, h: i64, spawns: &[(i64, i64)]) -> bool {
+    let n = (w * h) as usize;
+    let mut seen = vec![false; n];
+    let Some(&(sx, sy)) = spawns.first() else { return true };
+    let start = (sy * w + sx) as usize;
+    if walk[start] != 1 {
+        return false;
+    }
+    let mut stack = vec![start];
+    seen[start] = true;
+    while let Some(idx) = stack.pop() {
+        let (x, y) = ((idx as i64) % w, (idx as i64) / w);
+        for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                continue;
+            }
+            let ni = (ny * w + nx) as usize;
+            if !seen[ni] && walk[ni] == 1 {
+                seen[ni] = true;
+                stack.push(ni);
+            }
+        }
+    }
+    spawns.iter().all(|&(x, y)| seen[(y * w + x) as usize])
 }
 
 /// 地形层：2 格边框 + seed 自适应岩地，然后把主半区镜像到另一半。

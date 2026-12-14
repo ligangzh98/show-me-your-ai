@@ -140,3 +140,16 @@ python3 scripts/spectate.py \
 ```
 
 > 旁观席位号必须 >= 对局席位数（默认 `--slot 99`）；只读，不能发指令。
+
+## 多席位（2–5）/ 1v4
+
+```bash
+# 5 席自由混战（默认 arena_128_5p）
+python3 scripts/run_multi_matches.py --players 5 --mode ffa --seeds 1 2 3 --jobs 3 --speed 20
+# 1v4：席位 0 是「真人位」（用官方 Bot 代打做端到端），1–4 同队
+python3 scripts/run_multi_matches.py --players 5 --mode 1v4 --seeds 1 --jobs 1 --speed 20
+# 旧 1v1 不变
+python3 scripts/run_multi_matches.py --players 2 --seeds 1 --jobs 1 --speed 20
+```
+
+宿主/客户端/Bot 都接受 `--teams "0,1,1,1,1"`（席位→队伍；缺省按地图席位数 FFA）。

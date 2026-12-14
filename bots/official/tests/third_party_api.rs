@@ -126,8 +126,11 @@ fn test_third_party_bot_follows_public_observation_api() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["economy", "entities", "ore", "pending_placement", "production", "tick", "you"],
-        "参赛帧键集恰为过滤面（实体 + 己方经济 + 己方生产面 + 矿脉地形；无聚合面）"
+        [
+            "alive_players", "allies", "economy", "eliminated", "entities", "ore",
+            "pending_placement", "production", "tick", "you",
+        ],
+        "参赛帧键集恰为过滤面（实体 + 己方经济 + 己方生产面 + 矿脉地形 + 多席位存活面；无聚合面）"
     );
 
     // ================= (b) 行为走同一校验：越权/非法被拒或空转、不崩 =================

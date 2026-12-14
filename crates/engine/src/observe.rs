@@ -103,6 +103,28 @@ pub fn build_observation(
     role: Role,
     vision: &VisionState,
 ) -> Observation {
+    build_observation_with_teams(
+        world,
+        rules,
+        viewer,
+        role,
+        vision,
+        &crate::teams::TeamAssignment::ffa(world.players.len()),
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+/// 队伍/出局感知的观察构建（引擎真实路径）：填 `allies` / `alive_players` /
+/// `eliminated`。空 `/` 空地图照常构建（FFA、全员存活）。
+pub fn build_observation_with_teams(
+    world: &WorldState,
+    rules: &Ruleset,
+    viewer: PlayerId,
+    role: Role,
+    vision: &VisionState,
+    teams: &crate::teams::TeamAssignment,
+    eliminated: &std::collections::BTreeMap<PlayerId, (u64, crate::verdict::PlayerResult)>,
+) -> Observation {
     // 电力供需按当前世界派生（与 economy::power 同口径核心；观察是非权威快照）。
     let power = power_by_player(world, rules);
     let economy_of = |player: PlayerId| {
@@ -135,6 +157,9 @@ pub fn build_observation(
             spectator_economy: None,
             end_state: None,
             delta: None,
+            allies: teams.allies_of(viewer),
+            alive_players: alive_players(world, eliminated),
+            eliminated: eliminated_view(eliminated),
         },
         // 上帝分支 = **角色权限**（不是过滤开关的副作用）：旁观不经参赛过滤
         // 入口、直接全量可见——加真雾战后旁观仍是全图（参赛 Bot 仍走 visible）。
@@ -156,6 +181,9 @@ pub fn build_observation(
             ),
             end_state: None,
             delta: None,
+            allies: Vec::new(),
+            alive_players: alive_players(world, eliminated),
+            eliminated: eliminated_view(eliminated),
         },
     }
 }
@@ -243,18 +271,56 @@ impl Engine {
     /// 的角色传入——观察分级是**角色权限**，防伪造边界在宿主会话层/进程隔离
     /// （同 `submit` 的会话校验口径），本函数不重复校验、纯读构建。
     pub fn observation(&self, viewer: PlayerId, role: Role) -> Observation {
-        let mut obs = build_observation(
+        let mut obs = build_observation_with_teams(
             self.world(),
             self.rules(),
             viewer,
             role,
             &VisionState::all_visible(),
+            self.teams(),
+            self.eliminated(),
         );
         // 终局帧：终局后每条观察都携带 EndState（宿主在终局时仍会强制推送
         // 最后一条，保证客户端能看到合法终局而不只是连接关闭）。
         obs.end_state = self.end_state().map(end_state_view);
         obs
     }
+}
+
+/// 存活席位（升序）。
+fn alive_players(
+    world: &WorldState,
+    eliminated: &std::collections::BTreeMap<PlayerId, (u64, crate::verdict::PlayerResult)>,
+) -> Vec<PlayerId> {
+    world.players.keys().filter(|seat| !eliminated.contains_key(seat)).copied().collect()
+}
+
+/// 已出局席位（按出局 tick、席位升序）。
+fn eliminated_view(
+    eliminated: &std::collections::BTreeMap<PlayerId, (u64, crate::verdict::PlayerResult)>,
+) -> Vec<(PlayerId, PlayerResultView)> {
+    let mut rows: Vec<(u64, PlayerId, PlayerResultView)> = eliminated
+        .iter()
+        .map(|(&seat, &(tick, result))| (tick, seat, result_view(result)))
+        .collect();
+    rows.sort_unstable_by_key(|(tick, seat, _)| (*tick, *seat));
+    rows.into_iter().map(|(_, seat, view)| (seat, view)).collect()
+}
+
+fn result_view(result: crate::verdict::PlayerResult) -> PlayerResultView {
+    use crate::verdict::{Reason, Verdict};
+    let verdict = match result.verdict {
+        Verdict::Win => protocol::VerdictView::Win,
+        Verdict::Lose => protocol::VerdictView::Lose,
+        Verdict::Draw => protocol::VerdictView::Draw,
+    };
+    let reason = match result.reason {
+        Reason::Rout => protocol::ReasonView::Rout,
+        Reason::Timeout => protocol::ReasonView::Timeout,
+        Reason::Resign => protocol::ReasonView::Resign,
+        Reason::Disconnect => protocol::ReasonView::Disconnect,
+    };
+    PlayerResultView { verdict, reason }
 }
 
 /// 矿脉剩余储量（稀疏：只列 > 0 的格；`BTreeMap` 键序 `(x, y)` 升序，确定性）。

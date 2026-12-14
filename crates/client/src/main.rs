@@ -38,7 +38,7 @@ use macroquad::prelude::*;
 
 use bot_sdk::{connect, connect_memory, Connection};
 use engine::ruleset::Ruleset;
-use engine::{load_data, EndState, Engine, EngineConfig, HeadlessBot, MapData, Session, ENGINE_VERSION};
+use engine::{load_data, EndState, Engine, EngineConfig, HeadlessBot, MapData, Session, TeamAssignment, ENGINE_VERSION};
 use protocol::{
     EndStateView, Handshake, Observation, OutcomeView, PlayerCommand, PlayerId, ReasonView, Role,
     VerdictView, COORD_SCALE, HP_SCALE, MONEY_SCALE,
@@ -95,6 +95,8 @@ struct Cfg {
     map: PathBuf,
     /// 席位。
     slot: PlayerId,
+    /// 队伍映射（比赛配置；空 = 按地图席位数 FFA）。
+    teams: TeamAssignment,
     /// 旁观（只读）。
     spectator: bool,
     /// 内嵌宿主种子。
@@ -112,7 +114,7 @@ struct Cfg {
 fn usage() -> &'static str {
     "用法: client                       # 无参数 = 启动器菜单（选地图/对手/种子/速度，一键开局）\n\
      \tclient [--connect <host:port> | --embedded] [--map <map.toml>] [--slot <u8>]\n\
-     \t[--spectate] [--seed <u64>] [--echo-bots <n>] [--demo] [--shot-dir <dir>]\n\
+     \t[--spectate] [--teams 0,1,1,1,1] [--seed <u64>] [--echo-bots <n>] [--demo] [--shot-dir <dir>]\n\
      \t[--sprite-sheet <dir>]\n\
      \t--connect 走 TCP 连宿主；--embedded 内嵌宿主（调试用）；--quick 跳过菜单直接开局。\n\
      \t键位: 左键拖拽=框选 左键点地=移动/攻击 右键=取消选中 B=建造菜单 D=部署 Esc=取消/设置 F10=投降\n\
@@ -129,6 +131,7 @@ fn parse_args() -> Result<Cfg, String> {
         initial_speed_permille: 1000,
         map: PathBuf::from("data/maps/duel_64.toml"),
         slot: 0,
+        teams: TeamAssignment::default(),
         spectator: false,
         seed: 1,
         echo_bots: 1,
@@ -150,6 +153,14 @@ fn parse_args() -> Result<Cfg, String> {
             "--spectate" => {
                 cfg.spectator = true;
                 i += 1;
+            }
+            "--teams" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--teams 缺参数值".to_string())?;
+                cfg.teams = TeamAssignment::from_csv(v)
+                    .map_err(|e| format!("--teams 非法: {e}"))?;
+                i += 2;
             }
             "--demo" => {
                 cfg.demo = true;
@@ -309,7 +320,7 @@ fn main() -> ExitCode {
 }
 
 /// 窗口根任务：菜单模式（默认）先配好开局，再进游戏循环；显式模式直接开局。
-async fn app(cfg: Cfg) {
+async fn app(mut cfg: Cfg) {
     // 地形是一整张顶点着色网格（一次 draw call）：默认批次上限 10000 顶点 / 5000
     // 索引会把它截断，这里放大（u16 索引 ⇒ 顶点数仍 < 65536）。
     macroquad::window::gl_set_drawcall_buffer_capacity(65_536, 262_144);
@@ -366,6 +377,17 @@ async fn app(cfg: Cfg) {
         cfg.slot
     ));
 
+    // 队伍：手动 `--teams` 优先；否则按地图席位数 FFA。
+    let seats = map
+        .initial
+        .iter()
+        .map(|e| e.owner)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    if cfg.teams.is_empty() {
+        cfg.teams = TeamAssignment::ffa(seats);
+    }
+
     // 握手（TCP 模式与 echo_bot 同口径；内嵌模式仅作显示）。
     let hs = Handshake {
         engine_version: ENGINE_VERSION.to_string(),
@@ -375,6 +397,7 @@ async fn app(cfg: Cfg) {
         hp_scale: HP_SCALE as u32,
         money_scale: MONEY_SCALE as u32,
         tick_hz: rules.tick_hz,
+        teams: cfg.teams.as_slice().to_vec(),
         slot: cfg.slot,
         role: if cfg.spectator { Role::Spectator } else { Role::Player },
     };
@@ -448,12 +471,23 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
     let host_bin = resolve_bin("tcp_host").ok_or_else(|| {
         "找不到 tcp_host：请先 `cargo build --release --workspace`（或用 scripts/play.sh）".to_string()
     })?;
+    let mode = launch.mode;
+    let teams = mode.teams();
+    let seats = mode.seats().to_string();
+    let teams_csv = teams
+        .as_slice()
+        .iter()
+        .map(|t| t.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     let mut children: Vec<Child> = Vec::new();
     let host = Command::new(&host_bin)
         .arg("--listen")
         .arg(&addr)
         .arg("--seats")
-        .arg("2")
+        .arg(&seats)
+        .arg("--teams")
+        .arg(&teams_csv)
         .arg("--seed")
         .arg(launch.seed.to_string())
         .arg("--ticks")
@@ -479,7 +513,8 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         hp_scale: HP_SCALE as u32,
         money_scale: MONEY_SCALE as u32,
         tick_hz: rules.tick_hz,
-        slot: 1,
+        teams: teams.as_slice().to_vec(),
+        slot: mode.human_slot(),
         role: Role::Player,
     };
     let mut last = String::new();
@@ -506,57 +541,59 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         return Err(format!("连接宿主失败: {last}"));
     };
 
-    // **先连上宿主再拉对手**：96×96 大图宿主启动更慢，若同时拉起对手，对手
+    // **先连上宿主再拉对手**：大图宿主启动更慢，若同时拉起对手，对手
     // 可能比宿主先监听而连接被拒（一次性进程直接退出）。
-    match launch.opponent {
-        menu::Opponent::OfficialAi => {
-            let bin = resolve_bin("official").ok_or_else(|| {
-                "找不到 official：请先 `cargo build --release --workspace`".to_string()
-            })?;
-            let child = Command::new(bin)
+    // 1v1 可选手 Python 示例；5 席模式拉起 4 个官方 AI。
+    let official_bin = || {
+        resolve_bin("official")
+            .ok_or_else(|| "找不到 official：请先 `cargo build --release --workspace`".to_string())
+    };
+    if mode == menu::GameMode::Duel && launch.opponent == menu::Opponent::PythonDemo {
+        let meta = launch.log_path.with_extension("handshake.json");
+        let meta_arg = meta
+            .to_str()
+            .ok_or_else(|| "meta 路径非 UTF-8".to_string())?
+            .to_string();
+        for _ in 0..60 {
+            if meta.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let child = Command::new("python3")
+            .arg("bots/examples/python_miner/main.py")
+            .arg("--addr")
+            .arg(&addr)
+            .arg("--slot")
+            .arg("0")
+            .arg("--meta")
+            .arg(&meta_arg)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("启动 python3 失败: {e}"))?;
+        children.push(child);
+    } else {
+        let bin = official_bin()?;
+        for slot in mode.bot_slots() {
+            let child = Command::new(&bin)
                 .arg("--addr")
                 .arg(&addr)
                 .arg("--slot")
-                .arg("0")
+                .arg(slot.to_string())
                 .arg("--map")
                 .arg(&map_arg)
                 .arg("--level")
                 .arg(launch.ai_level.cli())
+                .arg("--teams")
+                .arg(&teams_csv)
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .spawn()
                 .map_err(|e| format!("启动 official 失败: {e}"))?;
             children.push(child);
         }
-        menu::Opponent::PythonDemo => {
-            // Python 示例 Bot 需要宿主落盘的握手元数据（宿主启动即写）。
-            let meta = launch.log_path.with_extension("handshake.json");
-            let meta_arg = meta
-                .to_str()
-                .ok_or_else(|| "meta 路径非 UTF-8".to_string())?
-                .to_string();
-            for _ in 0..60 {
-                if meta.exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let child = Command::new("python3")
-                .arg("bots/examples/python_miner/main.py")
-                .arg("--addr")
-                .arg(&addr)
-                .arg("--slot")
-                .arg("0")
-                .arg("--meta")
-                .arg(&meta_arg)
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .map_err(|e| format!("启动 python3 失败: {e}"))?;
-            children.push(child);
-        }
     }
-
 
     if let Some(st) = children.iter_mut().skip(1).find_map(|c| match c.try_wait() {
         Ok(Some(st)) => Some(st),
@@ -565,7 +602,11 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         kill_children(&mut children);
         return Err(format!("对手 Bot 启动失败（{st}）"));
     }
-    trace(&format!("开局: TCP 已连接 {addr}（席位 1，{map_arg}）"));
+    trace(&format!(
+        "开局: TCP 已连接 {addr}（席位 {} / {}，{map_arg}）",
+        mode.human_slot(),
+        mode.label(true)
+    ));
 
     let mut net = spawn_io(conn);
     net.children = children;
@@ -576,7 +617,8 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         quick: false,
         initial_speed_permille: launch.speed_permille,
         map: launch.map,
-        slot: 1,
+        slot: mode.human_slot(),
+        teams,
         spectator: false,
         seed: launch.seed,
         echo_bots: 0,
@@ -598,8 +640,14 @@ fn spawn_tcp(addr: &str, hs: &Handshake) -> Result<Net, String> {
 /// 人类席位走 [`connect_memory`]（与 TCP 同一套 [`Connection`] API），
 /// 对手席位为 echo Bot 占位（官方 Bot 在后续任务接管）。
 fn spawn_embedded(cfg: &Cfg, map: &MapData, rules: &Ruleset) -> Result<Net, String> {
-    let mut engine = Engine::new(EngineConfig::default(), cfg.seed, map.clone(), rules.clone())
-        .map_err(|e| format!("Engine::new: {e:?}"))?;
+    let mut engine = Engine::new_with_teams(
+        EngineConfig::default(),
+        cfg.seed,
+        map.clone(),
+        rules.clone(),
+        cfg.teams.clone(),
+    )
+    .map_err(|e| format!("Engine::new: {e:?}"))?;
     let my_session = if cfg.spectator {
         Session::spectator(cfg.slot)
     } else {
@@ -812,6 +860,14 @@ async fn run(
                 let idx = cell.y as usize * map.w as usize + cell.x as usize;
                 if let Some(slot) = ore_now.get_mut(idx) {
                     *slot = cell.amount.min(u32::MAX as u64) as u32;
+                }
+            }
+            // 多席位：自己已出局 → 停止发指令并显示 DEFEAT（1v4/FFA；1v1 走终局横幅）。
+            // 只对 ≥3 席（1v4/FFA）用失败覆盖层；1v1 保留终局横幅（不改变既有手感）。
+            if ui.defeated.is_none() && !cfg.spectator && cfg.teams.len() > 2 {
+                if let Some(r) = ui::own_elimination(&o, cfg.slot) {
+                    ui.defeated = Some(r);
+                    ui.spectator = true;
                 }
             }
             last_obs = Some(o);
@@ -1341,6 +1397,7 @@ async fn run(
             lang,
             font: cjk_font.as_ref(),
             end: end_guard.as_ref(),
+            teams: &cfg.teams,
             closed: net.closed.load(Ordering::SeqCst),
         };
         if let Some(dir) = &cfg.shot_dir {
@@ -1380,6 +1437,9 @@ async fn run(
         ui::draw_message_bar(&ui.status, lang, cjk_font.as_ref());
         ui::draw_settings_button(ui.settings_open, lang, cjk_font.as_ref());
         ui::draw_settings_panel(&ui, lang, cjk_font.as_ref());
+        if let Some(result) = ui.defeated {
+            render::draw_defeat_overlay(result);
+        }
         // 用「画这一帧时」的状态再判一次：本帧刚按 Esc 开面板也能立刻还回系统光标
         if !ui.settings_open && pointer_in_window() {
             ui::draw_custom_cursor(scene.obs, scene.rules, scene.ui);

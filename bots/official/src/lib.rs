@@ -205,6 +205,10 @@ pub struct OfficialBot {
     push_army_len: usize,
     /// 最后一次见到的敌方格位（无敌可见时的推进退路；第一版全图可见少走）。
     last_enemy: Option<(i32, i32)>,
+    /// 主对手顺序（按 slot 轮转的确定性排列；开局构建一次）。
+    primary_order: Vec<PlayerId>,
+    /// 当前主对手；出局后切下一个。
+    primary: Option<PlayerId>,
 }
 
 impl OfficialBot {
@@ -245,11 +249,17 @@ impl OfficialBot {
             push_target: None,
             push_army_len: 0,
             last_enemy: None,
+            primary_order: Vec::new(),
+            primary: None,
         }
     }
 
     /// 收一帧观察，产出本 tick 要发的指令（可多条；`seq` 严格递增）。
     pub fn on_observation(&mut self, obs: &Observation) -> Vec<PlayerCommand> {
+        // 已出局（多席位模式）：不再发指令（引擎也会忽略，双保险）。
+        if !obs.alive_players.is_empty() && !obs.alive_players.contains(&self.player) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let counts = own_counts(obs, self.player);
         self.tick_deploy(obs, &counts, &mut out);
@@ -532,6 +542,36 @@ impl OfficialBot {
         }
     }
 
+    /// 主对手出局/无实体 → 切到顺序里的下一个（清掉旧目标/锚点）。
+    fn refresh_primary(&mut self, obs: &Observation) {
+        loop {
+            let current = match self.primary {
+                Some(p) => p,
+                None => {
+                    self.primary = self.primary_order.first().copied();
+                    if self.primary.is_none() {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            let alive = obs.alive_players.is_empty()
+                || obs.alive_players.contains(&current);
+            let has_entities = obs.entities.iter().any(|e| e.owner == current);
+            if alive && has_entities {
+                return;
+            }
+            // 当前主对手没了：从顺序里取它的下一个。
+            let pos = self.primary_order.iter().position(|&p| p == current).unwrap_or(0);
+            self.primary = self.primary_order.get(pos + 1).copied();
+            self.last_enemy = None;
+            self.push_target = None;
+            if self.primary.is_none() {
+                return;
+            }
+        }
+    }
+
     /// 推进：攒队后向**观察到的**最近敌方实体 `Attack`（交战系统自行追击开火）；
     /// 目标死亡/队容变化才重发（刷新间隔兜底）。
     fn tick_push(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
@@ -541,15 +581,33 @@ impl OfficialBot {
             .filter(|e| e.owner == self.player && (e.kind == INFANTRY || e.kind == VEHICLE))
             .map(|e| e.id)
             .collect();
-        if counts.get(INFANTRY) + counts.get(VEHICLE) < self.level.push_min() as u64 {
+        // 5 席（多席位）早一点推线：基地到对手更远，等 3 个单位时对手已经成型。
+        let push_min = if obs.alive_players.len() > 2 {
+            2
+        } else {
+            self.level.push_min() as u64
+        };
+        if counts.get(INFANTRY) + counts.get(VEHICLE) < push_min {
             self.push_target = None;
             return;
         }
+        // 主对手：开局按 slot 轮转排序（FFA 不再全员挤同一家）；出局即切下一个。
+        if self.primary_order.is_empty() {
+            self.primary_order = enemy_primary_order(obs, self.player);
+        }
+        self.refresh_primary(obs);
+        let Some(primary) = self.primary else {
+            self.push_target = None;
+            return;
+        };
         let anchor = self.last_enemy.unwrap_or_else(|| self.base_anchor(obs));
-        // 中/大师：优先锁定敌方**作战单位**（步兵/载具），没有单位才打建筑/矿车；
-        // 弱版维持「最近的实体」。
-        let enemies: Vec<&EntityView> =
-            obs.entities.iter().filter(|e| e.owner != self.player).collect();
+        // 中/大师：优先锁定**主对手**的作战单位（步兵/载具），没有单位才打建筑/矿车；
+        // 弱版维持「主对手最近的实体」。
+        let enemies: Vec<&EntityView> = obs
+            .entities
+            .iter()
+            .filter(|e| e.owner == primary && is_enemy(obs, self.player, e.owner))
+            .collect();
         let army_enemies: Vec<&EntityView> = enemies
             .iter()
             .copied()
@@ -624,13 +682,15 @@ impl OfficialBot {
     /// footprint 3×2），按曼哈顿距离、(y, x) 字典序稳定排序，游标循环。
     /// 地形/占地非法的格由引擎拒绝（保留待放条目），换格重试即收敛。
     fn next_cell(&mut self, (ax, ay): (i32, i32)) -> GridPos {
-        let mut cells = Vec::with_capacity(24);
-        for dy in -2i32..=2 {
-            for dx in -2i32..=2 {
+        // 2 格步长铺满 ±6（49 个候选）：5 席基地要放 5 栋建筑，±3/±6 的
+        // 24 个稀疏候选容易全部撞在一起，精炼/车厂会永远放不下。
+        let mut cells = Vec::with_capacity(49);
+        for dy in -3i32..=3 {
+            for dx in -3i32..=3 {
                 if dx == 0 && dy == 0 {
                     continue;
                 }
-                cells.push((ax + dx * 3, ay + dy * 3));
+                cells.push((ax + dx * 2, ay + dy * 2));
             }
         }
         if self.map_w > 0 && self.map_h > 0 {
@@ -658,6 +718,31 @@ impl Counts {
     fn get(&self, item: ItemId) -> u64 {
         self.0.get(&item).copied().unwrap_or(0)
     }
+}
+
+/// 敌我判定：不同 owner 且不在 `allies` 里（同队不互相索敌）。
+fn is_enemy(obs: &Observation, player: PlayerId, owner: PlayerId) -> bool {
+    owner != player && !obs.allies.contains(&owner)
+}
+
+/// 敌方主对手顺序：所有可见/存活的非己方、非盟友席位，按 `player` 轮转。
+/// 确定性（同 slot 同顺序），不是每 tick 随机。
+fn enemy_primary_order(obs: &Observation, player: PlayerId) -> Vec<PlayerId> {
+    let mut seats: std::collections::BTreeSet<PlayerId> = if obs.alive_players.is_empty() {
+        obs.entities.iter().map(|e| e.owner).collect()
+    } else {
+        obs.alive_players.iter().copied().collect()
+    };
+    seats.remove(&player);
+    for ally in &obs.allies {
+        seats.remove(ally);
+    }
+    let mut out: Vec<PlayerId> = seats.into_iter().collect();
+    if !out.is_empty() {
+        let k = player as usize % out.len();
+        out.rotate_left(k);
+    }
+    out
 }
 
 fn own_counts(obs: &Observation, player: PlayerId) -> Counts {
@@ -705,6 +790,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_primary_order_rotates_by_slot() {
+        let obs = Observation {
+            tick: 0,
+            you: 0,
+            entities: vec![],
+            economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+            production: vec![],
+            pending_placement: vec![],
+            ore: vec![],
+            spectator_economy: None,
+            end_state: None,
+            delta: None,
+            allies: vec![],
+            alive_players: vec![0, 1, 2, 3, 4],
+            eliminated: vec![],
+        };
+        assert_eq!(enemy_primary_order(&obs, 0), vec![1, 2, 3, 4]);
+        assert_eq!(enemy_primary_order(&obs, 1), vec![2, 3, 4, 0]);
+        assert_eq!(enemy_primary_order(&obs, 4), vec![0, 1, 2, 3]);
+
+        let mut one_v_four = obs.clone();
+        one_v_four.allies = vec![2, 3, 4];
+        assert_eq!(enemy_primary_order(&one_v_four, 1), vec![0]);
+    }
+
+    #[test]
+    fn test_official_bot_skips_allies() {
+        let obs = Observation {
+            tick: 1,
+            you: 0,
+            entities: vec![],
+            economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+            production: vec![],
+            pending_placement: vec![],
+            ore: vec![],
+            spectator_economy: None,
+            end_state: None,
+            delta: None,
+            allies: vec![2],
+            alive_players: vec![0, 1, 2],
+            eliminated: vec![],
+        };
+        assert!(is_enemy(&obs, 0, 1), "非同队席位是敌人");
+        assert!(!is_enemy(&obs, 0, 2), "盟友不是目标");
+        assert!(!is_enemy(&obs, 0, 0), "自己不是目标");
+    }
+
+    #[test]
+    fn test_official_bot_stops_after_elimination() {
+        let mut bot = OfficialBot::with_level(0, AiLevel::Master);
+        let obs = Observation {
+            tick: 1,
+            you: 0,
+            entities: vec![],
+            economy: EconomySummary { funds: 10_000, power_supply: 0, power_demand: 0 },
+            production: vec![],
+            pending_placement: vec![],
+            ore: vec![],
+            spectator_economy: None,
+            end_state: None,
+            delta: None,
+            allies: vec![],
+            alive_players: vec![1, 2],
+            eliminated: vec![],
+        };
+        assert!(bot.on_observation(&obs).is_empty(), "已出局席位不再发指令");
+    }
+
     /// 低电应急：正常建造序已走完、建筑队列空闲时，应独立发 Build 电厂。
     #[test]
     fn low_power_rebuilds_power_plant() {
@@ -737,6 +891,9 @@ mod tests {
             spectator_economy: None,
             end_state: None,
             delta: None,
+            allies: vec![],
+            alive_players: vec![],
+            eliminated: vec![],
         };
         let cmds = bot.on_observation(&obs);
         assert!(
@@ -776,6 +933,9 @@ mod tests {
             spectator_economy: None,
             end_state: None,
             delta: None,
+            allies: vec![],
+            alive_players: vec![],
+            eliminated: vec![],
         };
         let cmds = bot.on_observation(&obs2);
         assert!(bot.power_st.is_none(), "低电恢复后应急阶段必须结束");
@@ -820,6 +980,9 @@ mod tests {
             spectator_economy: None,
             end_state: None,
             delta: None,
+            allies: vec![],
+            alive_players: vec![],
+            eliminated: vec![],
         };
         let mut bot = OfficialBot::with_level(0, AiLevel::Medium);
         bot.stage = bot.level.build_order().len();
@@ -883,6 +1046,9 @@ mod tests {
             spectator_economy: None,
             end_state: None,
             delta: None,
+            allies: vec![],
+            alive_players: vec![],
+            eliminated: vec![],
         };
         let mut bot = OfficialBot::with_level(0, AiLevel::Medium);
         bot.stage = bot.level.build_order().len();
@@ -948,6 +1114,9 @@ mod tests {
                 spectator_economy: None,
                 end_state: None,
                 delta: None,
+                allies: vec![],
+                alive_players: vec![],
+                eliminated: vec![],
             }
         };
         let mut bot = OfficialBot::with_level(0, AiLevel::Master);
