@@ -595,6 +595,11 @@ class FailurePolicy:
         return self.consecutive >= self.max_consecutive
 
 
+def should_count_failure(http_err, kinds):
+    """只有传输/解析失败计入「掉线」计数；校验错误只是回喂，不算模型掉线。"""
+    return bool(http_err)
+
+
 def _names(names, item_id):
     if names is None:
         return "#%s" % item_id
@@ -780,8 +785,10 @@ def handshake(sock, slot, meta):
 def _log(path, text):
     if not path:
         return
+    target = pathlib.Path(path)
     try:
-        with open(path, "a", encoding="utf-8") as fh:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "a", encoding="utf-8") as fh:
             fh.write(text.rstrip() + "\n")
     except OSError:
         pass
@@ -842,9 +849,9 @@ def run(args):
                     "== tick %d ==\nPROMPT\n%s\nRESPONSE\n%s\nKINDS %s\nERRORS %s\n"
                     % (last_tick, digest[:4000], content[:4000], kinds, errors),
                 )
-            if errors and not kinds:
-                if policy.fail(errors[0]):
-                    print("[llm] AI 掉线：%s" % errors[0], flush=True)
+            if should_count_failure(bool(err), kinds):
+                if policy.fail(err):
+                    print("[llm] AI 掉线：%s" % err, flush=True)
                     return 2
             else:
                 policy.ok()
@@ -996,10 +1003,12 @@ class _FakeHandler(BaseHTTPRequestHandler):
         if srv.status != 200:
             self._send(srv.status, "")
             return
-        self._send(
-            200,
-            json.dumps({"choices": [{"message": {"content": srv.chat_body}}]}),
-        )
+        if callable(srv.chat_body):
+            srv.calls += 1
+            body = srv.chat_body(srv.calls)
+        else:
+            body = srv.chat_body
+        self._send(200, json.dumps({"choices": [{"message": {"content": body}}]}))
 
     def log_message(self, *args):  # 安静
         pass
@@ -1010,6 +1019,7 @@ def start_fake_openai(models, chat_body='{"ok":true}', status=200):
     srv = HTTPServer(("127.0.0.1", 0), _FakeHandler)
     srv.models = list(models)
     srv.chat_body = chat_body
+    srv.calls = 0
     srv.status = status
     host, port = srv.server_address
     srv.base_url = "http://%s:%d/v1" % (host, port)

@@ -467,7 +467,7 @@ data/maps/*
 - 客户端：`crates/client/src/llm.rs`（档案 + 检测状态机 + 开局参数）、`menu.rs`（我的席位行 + 配置模态 + 闸门）、
   `main.rs`（旁观闸门 + 看门狗 + Bot stdout 泵）、`ui.rs`（`draw_ai_panel`）、`l10n.rs`（文案键）。
   客户端新增依赖 `serde`/`serde_json`（依赖图里已有，只读写档案）。
-- Bot：`bots/llm_commander/{protocol,rules,commander,main}.py`（仅标准库；`--check` / `--selftest`）。
+- Bot：`bots/llm_commander/{protocol,commander,main}.py`（规则表在 `commander.py`；仅标准库；`--check` / `--selftest`）。
 - 脚本：`scripts/run_llm_match.py`（`--mock` 冒烟 / `--report` 里程碑报告）。
 
 **关键机制**：

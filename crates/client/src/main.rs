@@ -602,7 +602,7 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         if let Some(out) = bot_stdout {
             pump_ai_stdout(out, net.ai_lines.clone(), net.ai_dead.clone());
         }
-        if let Err(e) = wait_first_frame(&net, &mut children) {
+        if let Err(e) = wait_first_frame(&net, &mut children, &bot_log) {
             kill_children(&mut children);
             return Err(e);
         }
@@ -688,7 +688,15 @@ fn spawn_ai_bot(
     let meta_arg = meta.to_str().ok_or_else(|| "meta 路径非 UTF-8".to_string())?;
     let map_arg = map.to_str().ok_or_else(|| "地图路径非 UTF-8".to_string())?;
     let log_arg = log.to_str().ok_or_else(|| "AI 日志路径非 UTF-8".to_string())?;
-    let args = llm::llm_bot_argv(addr, meta_arg, map_arg, llm.cadence_secs, log_arg);
+    let args = llm::llm_bot_argv(
+        addr,
+        meta_arg,
+        map_arg,
+        &llm.base_url,
+        &llm.model,
+        llm.cadence_secs,
+        log_arg,
+    );
     let mut cmd = Command::new("python3");
     cmd.args(args)
         .stdout(Stdio::piped())
@@ -700,8 +708,16 @@ fn spawn_ai_bot(
         .map_err(|e| format!("启动本地 AI Bot 失败（找不到 python3？）：{e}"))
 }
 
+/// Bot 日志尾巴（失败时进错误信息；读不到就空串）。
+fn bot_log_tail(path: &Path) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(t) if !t.trim().is_empty() => format!("；Bot 日志：{}", llm::tail_lines(&t, 3)),
+        _ => String::new(),
+    }
+}
+
 /// 开局看门狗：等 `tick >= 1` 的第一帧；20 s 没等到（或子进程退出）就报错。
-fn wait_first_frame(net: &Net, children: &mut [Child]) -> Result<(), String> {
+fn wait_first_frame(net: &Net, children: &mut [Child], bot_log: &Path) -> Result<(), String> {
     let start = Instant::now();
     loop {
         let saw = net
@@ -720,13 +736,16 @@ fn wait_first_frame(net: &Net, children: &mut [Child]) -> Result<(), String> {
         match llm::watch_verdict(start.elapsed(), false, exit) {
             llm::WatchVerdict::Continue => thread::sleep(Duration::from_millis(100)),
             llm::WatchVerdict::Timeout => {
-                return Err(
-                    "本地 AI 在 20 秒内没有把对局推起来（看 out/llm/ 下的 Bot 日志）"
-                        .to_string(),
-                )
+                return Err(format!(
+                    "本地 AI 在 20 秒内没有把对局推起来{}",
+                    bot_log_tail(bot_log)
+                ))
             }
             llm::WatchVerdict::ChildExited(code) => {
-                return Err(format!("子进程提前退出（{code}）：本地 AI 没连上宿主"))
+                return Err(format!(
+                    "子进程提前退出（{code}）：本地 AI 没连上宿主{}",
+                    bot_log_tail(bot_log)
+                ))
             }
         }
     }
@@ -1541,8 +1560,9 @@ async fn run(
         if cfg.llm.is_some() {
             let lines = net.ai_lines.lock().expect("ai lines");
             let dead = net.ai_dead.lock().expect("ai dead");
+            let finished = net.end.lock().map(|e| e.is_some()).unwrap_or(false);
             ui::draw_ai_panel(
-                ui::ai_panel_state(&lines, dead.as_deref(), true),
+                ui::ai_panel_state(&lines, ui::panel_dead(dead.as_deref(), finished), true),
                 lang,
                 cjk_font.as_ref(),
             );

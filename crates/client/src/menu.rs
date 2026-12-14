@@ -363,6 +363,34 @@ pub fn modal_dirty(form: &AiForm, saved: Option<&LlmProfile>) -> bool {
     }
 }
 
+/// 本地 AI 模式默认 0.5×（用户自己动过速度就不覆盖）。
+pub fn default_speed_idx(seat: MySeat, touched: bool, current: usize) -> usize {
+    if seat == MySeat::LocalAi && !touched {
+        0
+    } else {
+        current
+    }
+}
+
+/// 清空某字段（最简的「替换」入口：⌘A / ⌘U）。
+pub fn clear_field(f: &mut AiForm, fld: Field) {
+    field_slot(f, fld).clear();
+}
+
+/// 检测结果只对「跑检测时那份表单」有效（地址/模型任一改动即作废）。
+pub fn check_subject_matches(subject: &(String, String), form: &AiForm) -> bool {
+    subject.0.trim() == form.base_url.trim() && subject.1.trim() == form.model.trim()
+}
+
+/// 检测通过且模型字段为空时，把探测到的模型名填回表单（否则开局闸门会拦）。
+pub fn adopt_ready_model(form: &mut AiForm, check: &CheckState) {
+    if let CheckState::Ready { model, .. } = check {
+        if form.model.trim().is_empty() {
+            form.model = model.clone();
+        }
+    }
+}
+
 /// 配置模态的完整状态（跨帧保留）。
 pub struct AiModalState {
     pub open: bool,
@@ -431,7 +459,7 @@ impl AiModalState {
 
     /// 切换档案（delta = ±1）。
     fn cycle_profile(&mut self, delta: isize) {
-        if self.store.profiles.is_empty() {
+        if matches!(self.check, CheckState::Checking) || self.store.profiles.is_empty() {
             return;
         }
         let n = self.store.profiles.len() as isize;
@@ -543,7 +571,7 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
 
     // 档案行
     l10n::text(font, l10n::ui(lang, "ai_profiles"), mx + 24.0, my + 78.0, 15.0, art::c(TEXT));
-    if button(font, modal_button_rect(sw, sh, ModalButton::Prev), "<", false, 14.0, mxp, myp, pressed) {
+    if button(font, modal_button_rect(sw, sh, ModalButton::Prev), "<", false, 14.0, mxp, myp, pressed) && !checking {
         ai.cycle_profile(-1);
     }
     let name_box = (mx + 156.0, my + 58.0, 304.0, 28.0);
@@ -554,14 +582,14 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
         .map(|p| p.name.clone())
         .unwrap_or_else(|| if zh { "（未保存）" } else { "(unsaved)" }.to_string());
     l10n::text(font, &shown_name, name_box.0 + 10.0, name_box.1 + 20.0, 14.0, art::c(TEXT));
-    if button(font, modal_button_rect(sw, sh, ModalButton::Next), ">", false, 14.0, mxp, myp, pressed) {
+    if button(font, modal_button_rect(sw, sh, ModalButton::Next), ">", false, 14.0, mxp, myp, pressed) && !checking {
         ai.cycle_profile(1);
     }
-    let can_save = ai.form.remember_key;
+    let can_save = ai.form.remember_key && !checking;
     if button(font, modal_button_rect(sw, sh, ModalButton::Save), l10n::ui(lang, "save"), can_save, 14.0, mxp, myp, pressed) && can_save {
         ai.save_form();
     }
-    let can_del = ai.saved.is_some();
+    let can_del = ai.saved.is_some() && !checking;
     if button(font, modal_button_rect(sw, sh, ModalButton::Delete), l10n::ui(lang, "delete"), can_del, 14.0, mxp, myp, pressed) && can_del {
         ai.delete_profile();
     }
@@ -624,6 +652,11 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
                     paste(&mut ai.form, fld, &txt);
                     edited = true;
                 }
+            }
+            // ⌘A / ⌘U：清空该栏（没有选区模型，等价于「全选后覆盖」）。
+            if paste_key && (is_key_pressed(KeyCode::A) || is_key_pressed(KeyCode::U)) {
+                clear_field(&mut ai.form, fld);
+                edited = true;
             }
         }
     }
@@ -902,6 +935,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
     let mut opponent = Opponent::OfficialAi;
     let mut ai_level = AiLevel::Weak;
     let mut my_seat = MySeat::Human;
+    let mut speed_touched = false;
     let mut ai = AiModalState::load();
     let mut start_now = false;
     let mut seed = random_seed();
@@ -920,7 +954,13 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         if let Some(mut h) = ai.handle.take() {
             match h.poll() {
                 Some(out) => {
-                    ai.check.apply(out);
+                    if check_subject_matches(&h.subject, &ai.form) {
+                        ai.check.apply(out);
+                        adopt_ready_model(&mut ai.form, &ai.check);
+                    } else {
+                        // 检测跑完后表单已被改：结果作废，别让它冒充新配置。
+                        ai.check = CheckState::Unchecked;
+                    }
                     if ai.pending_start {
                         ai.pending_start = false;
                         if matches!(ai.check, CheckState::Ready { .. }) {
@@ -1042,6 +1082,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         l10n::text(font, l10n::ui(lang, "my_seat"), lx, ry + 24.0, 15.0, art::c(TEXT));
         if button(font, (cx, ry + 2.0, 120.0, 30.0), my_seat.label(zh), my_seat == MySeat::LocalAi, 15.0, mx, my, pressed) {
             my_seat = my_seat.toggle();
+            speed_idx = default_speed_idx(my_seat, speed_touched, speed_idx);
         }
         if button(font, (cx + 128.0, ry + 2.0, 90.0, 30.0), l10n::ui(lang, "configure"), true, 14.0, mx, my, pressed) {
             ai.open = true;
@@ -1101,6 +1142,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
                 pressed,
             ) {
                 speed_idx = i;
+                speed_touched = true;
             }
         }
         l10n::text(
@@ -1381,6 +1423,60 @@ mod tests {
         };
         let f = form_from_profile(&p);
         assert_eq!(profile_from_form(&f).unwrap(), p);
+    }
+
+    #[test]
+    fn test_default_speed_idx_for_local_ai() {
+        assert_eq!(default_speed_idx(MySeat::LocalAi, false, 2), 0);
+        assert_eq!(default_speed_idx(MySeat::LocalAi, true, 2), 2);
+        assert_eq!(default_speed_idx(MySeat::Human, false, 2), 2);
+    }
+
+    #[test]
+    fn test_clear_field_empties_only_that_field() {
+        let mut f = AiForm {
+            name: "n".into(),
+            base_url: "http://h/v1".into(),
+            model: "m".into(),
+            api_key: "k".into(),
+            ..Default::default()
+        };
+        clear_field(&mut f, Field::BaseUrl);
+        assert_eq!(f.base_url, "");
+        assert_eq!(f.model, "m");
+        assert_eq!(f.api_key, "k");
+        assert_eq!(f.name, "n");
+    }
+
+    // ---- 检测与表单绑定（review fix）------------------------------------
+
+    #[test]
+    fn test_check_subject_must_match_current_form() {
+        let mut f = AiForm {
+            base_url: " http://h/v1 ".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        assert!(check_subject_matches(&("http://h/v1".into(), "m".into()), &f));
+        f.model = "other".into();
+        assert!(!check_subject_matches(&("http://h/v1".into(), "m".into()), &f));
+    }
+
+    #[test]
+    fn test_adopt_ready_model_fills_empty_field_only() {
+        let mut f = AiForm { base_url: "http://h/v1".into(), ..Default::default() };
+        adopt_ready_model(
+            &mut f,
+            &CheckState::Ready { model: "qwen2.5:14b".into(), latency_ms: 12 },
+        );
+        assert_eq!(f.model, "qwen2.5:14b");
+
+        f.model = "mine".into();
+        adopt_ready_model(
+            &mut f,
+            &CheckState::Ready { model: "qwen2.5:14b".into(), latency_ms: 12 },
+        );
+        assert_eq!(f.model, "mine");
     }
 
     // ---- 配置模态布局（Task 4）------------------------------------------

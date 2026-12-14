@@ -549,6 +549,15 @@ pub enum AiPanelState<'a> {
     },
 }
 
+/// 对局已结束时抑制「掉线」横幅（宿主主动关 socket 不是 AI 掉线）。
+pub fn panel_dead(dead: Option<&str>, finished: bool) -> Option<&str> {
+    if finished {
+        None
+    } else {
+        dead
+    }
+}
+
 /// 由「开关 + 缓冲 + 掉线原因」推导面板状态（纯函数，便于单测）。
 pub fn ai_panel_state<'a>(
     lines: &'a std::collections::VecDeque<String>,
@@ -1126,6 +1135,13 @@ mod tests {
     use engine::ruleset::ItemDef;
 
     // ---- 本地 AI 决策面板（Task 6）--------------------------------------
+
+    #[test]
+    fn test_panel_dead_is_suppressed_after_finish() {
+        assert_eq!(panel_dead(Some("进程已退出"), true), None);
+        assert_eq!(panel_dead(Some("进程已退出"), false), Some("进程已退出"));
+        assert_eq!(panel_dead(None, false), None);
+    }
 
     #[test]
     fn test_push_ai_line_caps_at_64() {

@@ -130,7 +130,34 @@ def selftest():
     assert kinds[2] == {"Attack": {"units": [5], "target": 77}}
     assert kinds[3] == {"Place": {"item": 6, "at": {"x": 30, "y": 40}}}
 
+    # 客户端→Bot 的旗标契约：客户端 `llm::llm_bot_argv` 拼的每个旗标都必须在这里存在。
+    opts = {a.dest for a in build_parser()._actions}
+    assert {
+        "addr",
+        "slot",
+        "meta",
+        "map",
+        "cadence",
+        "log",
+        "base_url",
+        "model",
+    } <= opts, opts
+
     # ---- 失败策略与摘要行（Task 10）----
+    # 校验错误不算掉线（模型答了、只是指令不合法：回喂即可）。
+    assert commander.should_count_failure(True, []) is True
+    assert commander.should_count_failure(False, ["未知条目：x"]) is False
+    assert commander.should_count_failure(False, []) is False
+
+    # 日志目录不存在时要自建（review fix：`out/llm/` 之前永远不存在）。
+    import os
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        log_path = os.path.join(d, "nested", "run.log")
+        commander._log(log_path, "hello")
+        assert os.path.exists(log_path)
+
     policy = commander.FailurePolicy(3)
     assert [policy.fail("x") for _ in range(2)] == [False, False]
     assert policy.fail("x") is True
@@ -185,7 +212,8 @@ def selftest():
     return 0
 
 
-def main():
+def build_parser():
+    """CLI 定义单独抽出：客户端拼 argv 时必须与这里逐字对得上（契约测试）。"""
     ap = argparse.ArgumentParser(description="llm_commander：本地模型全权代打")
     ap.add_argument("--addr", default="127.0.0.1:9000", help="宿主地址 host:port")
     ap.add_argument("--slot", type=int, default=1, help="席位号（默认 1 = 玩家位）")
@@ -197,7 +225,11 @@ def main():
     ap.add_argument("--model", default="", help="模型名")
     ap.add_argument("--check", action="store_true", help="只做端点检测并输出一行 JSON")
     ap.add_argument("--selftest", action="store_true", help="离线自检（不连网）")
-    args = ap.parse_args()
+    return ap
+
+
+def main():
+    args = build_parser().parse_args()
     if args.selftest:
         return selftest()
     if args.check:

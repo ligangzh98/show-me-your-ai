@@ -164,12 +164,21 @@ def run_one(seed, args, base_url, model, tag):
     kicked = "踢" in joined_host or "踢" in joined_bot
     commands = [ln for ln in bot_lines if re.match(r"\[T=\d+\]", ln.strip())]
     built = any("造" in ln for ln in commands)
+    placed = any("放置" in ln for ln in commands)
+    ticks = 0
+    m = re.search(r"ticks: (\d+)", joined_host)
+    if m:
+        ticks = int(m.group(1))
+    log_ok = bot_log.exists() and bot_log.stat().st_size > 0
     crashed = any("Traceback" in ln for ln in bot_lines + host_lines)
     ok = (
         not kicked
         and not crashed
         and len(commands) >= args.min_rounds
         and built
+        and placed
+        and ticks > 100
+        and log_ok
         and host.returncode == 0
     )
     return {
@@ -177,9 +186,12 @@ def run_one(seed, args, base_url, model, tag):
         "ok": ok,
         "why": ""
         if ok
-        else "kicked=%s crashed=%s rounds=%d built=%s host_rc=%s"
-        % (kicked, crashed, len(commands), built, host.returncode),
+        else (
+            "kicked=%s crashed=%s rounds=%d built=%s placed=%s ticks=%d log_ok=%s host_rc=%s"
+            % (kicked, crashed, len(commands), built, placed, ticks, log_ok, host.returncode)
+        ),
         "rounds": len(commands),
+        "ticks": ticks,
         "bot_lines": commands,
         "lines": host_lines,
     }
@@ -240,10 +252,17 @@ def main():
 
     srv = None
     if args.mock:
-        srv = commander.start_fake_openai(
-            models=["mock"],
-            chat_body='{"commands":[{"op":"build","item":"power_plant"}]}',
-        )
+        # 固定三段循环：造 → 放置 → 出兵。能覆盖 build/place/train 三条路径。
+        script = [
+            '{"commands":[{"op":"build","item":"power_plant"}]}',
+            '{"commands":[{"op":"place","item":"power_plant","x":20,"y":20}]}',
+            '{"commands":[{"op":"train","item":"infantry"}]}',
+        ]
+
+        def mock_body(n):
+            return script[(n - 1) % len(script)]
+
+        srv = commander.start_fake_openai(models=["mock"], chat_body=mock_body)
         base_url, model = srv.base_url, "mock"
     else:
         if not args.model:
@@ -262,7 +281,7 @@ def main():
                 fail += 1
                 print("  " + res["why"])
             if args.mock:
-                print("  rounds=%d" % res.get("rounds", 0))
+                print("  rounds=%d ticks=%d" % (res.get("rounds", 0), res.get("ticks", 0)))
             first, first_attack, idle, rounds = report(res.get("bot_lines", []))
             if rounds:
                 cells = " ".join(

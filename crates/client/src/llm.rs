@@ -10,7 +10,7 @@
 //! - 档案上限 [`MAX_PROFILES`]；超限拒绝保存且不改动内存状态。
 
 use std::fs;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -224,7 +224,18 @@ pub fn watch_verdict(elapsed: Duration, saw_frame: bool, child_exit: Option<i32>
 }
 
 /// 替身 Bot 的启动参数（密钥不在这里：走环境变量）。
-pub fn llm_bot_argv(addr: &str, meta: &str, map: &str, cadence: u64, log: &str) -> Vec<String> {
+///
+/// **契约**：`main.py` 需要的旗标一个都不能少——漏 `--base-url`/`--model`
+/// 会让 Bot 立刻 `exit 2`，表现为「开局 20 秒无帧」。
+pub fn llm_bot_argv(
+    addr: &str,
+    meta: &str,
+    map: &str,
+    base_url: &str,
+    model: &str,
+    cadence: u64,
+    log: &str,
+) -> Vec<String> {
     vec![
         "bots/llm_commander/main.py".to_string(),
         "--addr".to_string(),
@@ -235,11 +246,36 @@ pub fn llm_bot_argv(addr: &str, meta: &str, map: &str, cadence: u64, log: &str) 
         meta.to_string(),
         "--map".to_string(),
         map.to_string(),
+        "--base-url".to_string(),
+        base_url.to_string(),
+        "--model".to_string(),
+        model.to_string(),
         "--cadence".to_string(),
         cadence.to_string(),
         "--log".to_string(),
         log.to_string(),
     ]
+}
+
+/// 取文本最后 `n` 行（用于把子进程日志尾巴塞进错误信息）。
+pub fn tail_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].join("\n")
+}
+
+/// 检测失败时把 stderr 尾巴并进错误文本（成功报告不动）。
+pub fn decorate_check_error(mut report: CheckReport, stderr: &str) -> CheckReport {
+    let tail = tail_lines(stderr, 4);
+    if !report.ok && !tail.trim().is_empty() {
+        let flat: String = tail.chars().take(300).collect::<String>().replace('\n', " | ");
+        report.error = if report.error.is_empty() {
+            format!("检测失败：{flat}")
+        } else {
+            format!("{}（{flat}）", report.error)
+        };
+    }
+    report
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +395,8 @@ pub struct CheckHandle {
     pub rx: Receiver<CheckOutcome>,
     pub started: Instant,
     pub child: Child,
+    /// 这次检测针对的 `(base_url, model)`；表单改过就丢弃结果。
+    pub subject: (String, String),
 }
 
 impl CheckHandle {
@@ -382,7 +420,7 @@ pub fn start_check(base_url: &str, model: &str, api_key: &str) -> Result<CheckHa
     let mut cmd = Command::new("python3");
     cmd.args(check_argv(base_url, model))
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     for (k, v) in check_env(api_key) {
         cmd.env(k, v);
     }
@@ -392,15 +430,26 @@ pub fn start_check(base_url: &str, model: &str, api_key: &str) -> Result<CheckHa
     let Some(stdout) = child.stdout.take() else {
         return Err("检测子进程没有 stdout".to_string());
     };
+    let stderr = child.stderr.take();
     let (tx, rx) = channel();
     thread::spawn(move || {
         let mut line = String::new();
         let mut reader = std::io::BufReader::new(stdout);
-        if reader.read_line(&mut line).is_ok() {
-            let _ = tx.send(CheckOutcome::Report(parse_check_line(&line)));
+        let _ = reader.read_line(&mut line);
+        // python 打出结果后立即退出；这里读到 EOF 只为了收崩溃栈。
+        let mut err_text = String::new();
+        if let Some(mut e) = stderr {
+            let _ = e.read_to_string(&mut err_text);
         }
+        let report = decorate_check_error(parse_check_line(&line), &err_text);
+        let _ = tx.send(CheckOutcome::Report(report));
     });
-    Ok(CheckHandle { rx, started: Instant::now(), child })
+    Ok(CheckHandle {
+        rx,
+        started: Instant::now(),
+        child,
+        subject: (base_url.trim().to_string(), model.trim().to_string()),
+    })
 }
 
 impl CheckState {
@@ -652,6 +701,8 @@ mod tests {
             "127.0.0.1:9",
             "out/m.handshake.json",
             "data/maps/field_96.toml",
+            "http://127.0.0.1:11434/v1",
+            "qwen2.5:14b",
             3,
             "out/llm/x.log",
         );
@@ -659,6 +710,29 @@ mod tests {
         assert_eq!(a[a.len() - 1], "out/llm/x.log");
         assert!(a.windows(2).any(|w| w == ["--slot", "1"]));
         assert!(a.windows(2).any(|w| w == ["--addr", "127.0.0.1:9"]));
+        // 契约：Bot 必需的旗标一个都不能少（曾漏过 --base-url/--model）。
+        assert!(a.windows(2).any(|w| w == ["--base-url", "http://127.0.0.1:11434/v1"]));
+        assert!(a.windows(2).any(|w| w == ["--model", "qwen2.5:14b"]));
+    }
+
+    #[test]
+    fn test_llm_bot_argv_has_every_flag_the_bot_requires() {
+        let a = llm_bot_argv(
+            "127.0.0.1:9",
+            "m.json",
+            "map.toml",
+            "http://h/v1",
+            "m",
+            3,
+            "l.log",
+        );
+        for flag in [
+            "--addr", "--slot", "--meta", "--map", "--base-url", "--model", "--cadence", "--log",
+        ] {
+            let at = a.iter().position(|x| x == flag).unwrap_or_else(|| panic!("缺 {flag}"));
+            assert!(!a[at + 1].is_empty(), "{flag} 的值不能为空");
+            assert!(!a[at + 1].starts_with("--"), "{flag} 缺值");
+        }
     }
 
     #[test]
@@ -682,6 +756,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_tail_lines_returns_last_n() {
+        assert_eq!(tail_lines("a\nb\nc\nd\n", 2), "c\nd");
+        assert_eq!(tail_lines("only", 3), "only");
+        assert_eq!(tail_lines("", 3), "");
+    }
+
+    #[test]
+    fn test_check_error_keeps_stderr_tail() {
+        let r = CheckReport {
+            ok: false,
+            step: "client".into(),
+            error: "检测输出无法解析".into(),
+            ..Default::default()
+        };
+        let d = decorate_check_error(r, "Traceback: No module named commander\n");
+        assert!(d.error.contains("Traceback"), "{}", d.error);
+        assert!(!d.ok);
+        // 成功的报告不因 stderr 里的噪声变红。
+        let ok = CheckReport { ok: true, model: "m".into(), latency_ms: 1, ..Default::default() };
+        assert_eq!(decorate_check_error(ok.clone(), "noise").error, ok.error);
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_poll_kills_child_on_timeout() {
@@ -691,6 +788,7 @@ mod tests {
             rx,
             started: Instant::now() - Duration::from_secs(26),
             child,
+            subject: (String::new(), String::new()),
         };
         assert_eq!(h.poll(), Some(CheckOutcome::Timeout));
     }
