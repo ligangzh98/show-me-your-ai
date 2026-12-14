@@ -8,19 +8,21 @@
 //!   同口径）——① 设的攻击目标**同 tick** 起追击/开火，与 `Move` 同 tick 起步
 //!   同口径。
 //! - **交战触发**：显式 `Attack` 指令设置攻击目标（可追击）；此外**守备自动索敌**：
-//!   有武器、没有攻击目标、也没有移动指令（`move_target == None`）的实体，每 tick
-//!   自动锁定**武器射程内**最近的敌方实体（等距取最小 `EntityId`，确定性），并标记
-//!   [`crate::state::Entity::auto_attack`]——这类目标**只原地开火、绝不追击**，
-//!   目标走出射程就放弃（否则每来一波敌人驻军就被拖走一段，站位越跑越远）。
+//!   有武器、没有攻击目标的实体（**含移动中的单位**）每 tick 自动锁定**武器射程内**
+//!   最近的敌方实体（等距取最小 `EntityId`，确定性），并标记
+//!   [`crate::state::Entity::auto_attack`]——这类目标**绝不追击**：空闲守备只原地
+//!   开火，移动中的单位**只开火、不打断移动**；目标走出射程就放弃（否则每来一波
+//!   敌人驻军就被拖走一段，站位越跑越远）。
 //!   显式 `Move`/`Stop`/`Mine` 会清攻击目标（接管）；**显式 `Attack` 永远优先**。
 //! - **有序攻击也会打「眼前的敌人」**：`Attack` 的目标仍在（追击/集火），但只要射程内
 //!   出现**任何**敌人（目标或路过的敌军），就先原地开火（目标保持、不换目标）；
 //!   打完/走开再继续追原目标。否则两支军队会互相穿过、只拆建筑，完全不交战。
 //! - **交战循环（v1 极简、同时结算）**：有攻击目标的实体按 `EntityId` 升序
 //!   **收集本 tick 的射击**（目标/冷却/走位），随后统一扣血——先死者的还击也打得
-//!   出，消除「低 `EntityId`/低席位先开火」的先后手优势：目标死亡/丢失 → 清目标（连同追击
-//!   [`crate::state::Entity::move_target`]，防悬空）；射程内 → 站桩开火
-//!   （清追击移动目标），冷却到点打一发；射程外 → **追击**——把
+//!   出，消除「低 `EntityId`/低席位先开火」的先后手优势：目标死亡/丢失 → 清目标
+//!   （显式攻击连同追击 [`crate::state::Entity::move_target`] 一起清；自动目标只清
+//!   目标、保留独立移动）；射程内 → 站桩开火（移动中的自动目标只开火、不站桩），
+//!   冷却到点打一发；射程外 → **追击**——把
 //!   [`crate::state::Entity::move_target`] 重设为目标的**外围槽位**（见下），
 //!   复用 [`crate::move_::step_movement`] 沿 [`crate::move_::find_path`] 路径
 //!   推进（不预测目标移动、无走打微操）。无武器/条目缺失 → 不能交战（清目标）。
@@ -44,7 +46,8 @@
 //!   [`crate::economy::production::on_building_destroyed`]（读实体表按
 //!   [`crate::ruleset::ItemDef::produces`] 退款——**必须在实体移除之前**调用，
 //!   顺序反了退款读不到实体，测试钉）**再** `entities.remove`，随后清理全表
-//!   对死者的 `attack_target` 引用并解除其交战（清追击 `move_target`）。
+//!   对死者的 `attack_target` 引用并解除其交战（显式追击清 `move_target`；
+//!   移动中的自动目标保留独立移动）。
 //! - v1 无友伤限制（`Attack` 目标不校验阵营：中立/自伤数据层面允许）；矿车
 //!   自动采集与战斗的行为互斥（`Attack` 不触发矿车接管）留后续任务。
 //! - 权威数值禁浮点；无 `HashMap`/墙钟。
@@ -71,7 +74,8 @@ pub fn damage_after_armor(damage: i64, armor_permille: i64) -> i64 {
 /// [`crate::economy::production::on_building_destroyed`]（生产建筑按剩余进度
 /// 退款；Task 12 硬纪律——必须在实体移除**之前**调用）**再** `entities.remove`，
 /// 随后清理全表对死者的 [`crate::state::Entity::attack_target`] 引用并解除其
-/// 交战（清追击 [`crate::state::Entity::move_target`]，防悬空——确定性红线）。
+/// 交战（显式追击清 [`crate::state::Entity::move_target`]；移动中的自动目标保留
+/// 独立移动——防悬空，同时不打断玩家已下的移动指令）。
 /// 返回是否死亡。
 pub fn apply_damage(world: &mut WorldState, rules: &Ruleset, id: EntityId, dmg: i64) -> bool {
     let hp = match world.entities.get_mut(&id) {
@@ -87,13 +91,17 @@ pub fn apply_damage(world: &mut WorldState, rules: &Ruleset, id: EntityId, dmg: 
     // Task 12 硬纪律：退款读实体表（按 id 解析归属席位与条目），必须先于移除。
     crate::economy::production::on_building_destroyed(world, id, rules);
     world.entities.remove(&id);
-    // 死亡引用清理：全表清 attack_target == Some(id)，其追击 move_target 作废
-    //（有攻击目标 ⟹ 无独立移动指令——Move/Stop/Mine 均清攻击目标，故可一并清）。
+    // 死亡引用清理：全表清 attack_target == Some(id)。显式攻击的追击 move_target
+    // 作废；移动中还击的自动目标保留独立移动指令（不能因为目标死了就停下）。
     for e in world.entities.values_mut() {
         if e.attack_target == Some(id) {
             e.attack_target = None;
-            e.move_target = None;
-            e.move_int.path_param = 0;
+            // 移动中还击的自动目标：不能连带清掉独立的移动指令。
+            if !e.auto_attack {
+                e.move_target = None;
+                e.move_int.path_param = 0;
+            }
+            e.auto_attack = false;
         }
     }
     true
@@ -181,8 +189,8 @@ fn nearest_target_in_range(
 }
 
 /// 守备自动索敌（每 tick 在 [`tick_combat`] 开头、按 `EntityId` 升序）：
-/// 只处理「有武器 + 无攻击目标 + 无移动指令」的实体；锁定射程内最近敌方实体。
-/// 射程外不锁定（守备单位不追击，见 [`engage`] 的 out-of-range 分支）。
+/// 只处理「有武器 + 无攻击目标」的实体（**含移动中的单位**）；锁定射程内最近敌方
+/// 实体。移动中的单位只开火、不打断移动；空闲守备只原地开火、不追击。
 fn acquire_targets(world: &mut WorldState, rules: &Ruleset, teams: &TeamAssignment) {
     // 目标快照（id, owner, 格）：BTreeMap 自然序，tie-break 用最小 id。
     let targets: Vec<(EntityId, PlayerId, protocol::GridPos)> = world
@@ -193,7 +201,7 @@ fn acquire_targets(world: &mut WorldState, rules: &Ruleset, teams: &TeamAssignme
     let ids: Vec<EntityId> = world.entities.keys().copied().collect();
     for id in ids {
         let Some(e) = world.entities.get(&id) else { continue };
-        if e.attack_target.is_some() || e.move_target.is_some() {
+        if e.attack_target.is_some() {
             continue;
         }
         let Some(weapon) = rules.items.get(&e.kind).and_then(|d| d.weapon.as_ref()) else {
@@ -240,8 +248,9 @@ fn engage(
     id: EntityId,
     teams: &TeamAssignment,
 ) -> Option<(EntityId, i64)> {
-    // 取交战快照（目标/冷却/武器/位置）。无武器/条目缺失 = 不能交战（v1：清目标）。
-    let (target_id, mut cooldown, weapon, ax, ay) = {
+    // 取交战快照（目标/冷却/武器/位置/是否自动目标）。无武器/条目缺失 = 不能交战
+    //（v1：清目标）。
+    let (target_id, mut cooldown, weapon, ax, ay, auto) = {
         let Some(e) = world.entities.get(&id) else { return None };
         let Some(target) = e.attack_target else { return None };
         let Some(def) = rules.items.get(&e.kind) else {
@@ -252,11 +261,15 @@ fn engage(
             clear_engagement(world, id);
             return None;
         };
-        (target, e.attack_cooldown, weapon, e.pos_x, e.pos_y)
+        (target, e.attack_cooldown, weapon, e.pos_x, e.pos_y, e.auto_attack)
     };
-    // 目标死亡/丢失 → 解除交战（清攻击目标与追击移动目标）。
+    // 目标死亡/丢失 → 解除交战（清攻击目标）。移动中的自动目标只清目标、保留移动。
     let Some(target) = world.entities.get(&target_id) else {
-        clear_engagement(world, id);
+        if auto {
+            clear_auto_target(world, id);
+        } else {
+            clear_engagement(world, id);
+        }
         return None;
     };
     let (tx, ty) = (target.pos_x, target.pos_y);
@@ -270,7 +283,16 @@ fn engage(
     if let Some((opp, opp_armor)) =
         nearest_target_in_range(world, rules, id, ac, weapon.range, target_id, teams)
     {
-        hold(world, id);
+        // 移动中的自动还击：只开火，不站桩、不清移动指令。
+        let moving_auto = auto
+            && world
+                .entities
+                .get(&id)
+                .map(|e| e.move_target.is_some())
+                .unwrap_or(false);
+        if !moving_auto {
+            hold(world, id);
+        }
         let mut shot = None;
         if cooldown == 0 {
             shot = Some((opp, damage_after_armor(weapon.damage, opp_armor)));
@@ -283,10 +305,10 @@ fn engage(
     }
 
     let tc = cell_at(tx, ty);
-    if world.entities.get(&id).map(|e| e.auto_attack).unwrap_or(false) {
-        // 守备自动索敌：目标走出射程 → **放弃目标、原地不动**（不追击）。
-        // 下一 tick 目标若重新进入射程，会自动再锁定并开火。
-        clear_engagement(world, id);
+    if auto {
+        // 守备自动索敌：目标走出射程 → **放弃目标**。移动中的单位保留原移动指令，
+        // 空闲守备原地不动；两者都不追击。
+        clear_auto_target(world, id);
         if let Some(e) = world.entities.get_mut(&id) {
             e.attack_cooldown = cooldown;
         }
@@ -314,6 +336,15 @@ fn clear_engagement(world: &mut WorldState, id: EntityId) {
         e.attack_target = None;
         e.move_target = None;
         e.move_int.path_param = 0;
+        e.auto_attack = false;
+    }
+}
+
+/// 清「自动索敌」目标，但**保留独立移动指令**（移动中还击用）：
+/// 只清 `attack_target` 与 `auto_attack`，不动 `move_target` / 路径进度。
+fn clear_auto_target(world: &mut WorldState, id: EntityId) {
+    if let Some(e) = world.entities.get_mut(&id) {
+        e.attack_target = None;
         e.auto_attack = false;
     }
 }

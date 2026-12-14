@@ -271,11 +271,11 @@ def main() -> int:
                     help="实时倍速（默认 20；0 = --fast 不限速）")
     ap.add_argument("--opponent", choices=["official", "python"], default="official",
                     help="席位 1 的对手（python 示例只用于连通性/跨语言测试）")
-    ap.add_argument("--level", choices=["weak", "medium", "master"], default="weak",
+    ap.add_argument("--level", choices=["rookie", "weak", "medium", "master"], default="weak",
                     help="两边官方 AI 等级（默认弱版）")
-    ap.add_argument("--level0", choices=["weak", "medium", "master"],
+    ap.add_argument("--level0", choices=["rookie", "weak", "medium", "master"],
                     help="只覆盖席位 0 等级（跨档对比用）")
-    ap.add_argument("--level1", choices=["weak", "medium", "master"],
+    ap.add_argument("--level1", choices=["rookie", "weak", "medium", "master"],
                     help="只覆盖席位 1 等级（跨档对比用）")
     ap.add_argument("--out-dir", type=pathlib.Path, default=DEFAULT_OUT,
                     help="输出根目录（默认 out/analysis）")

@@ -43,10 +43,12 @@ use items::*;
 
 /// 官方 AI 难度。默认 [`AiLevel::Weak`]；菜单 / `official --level` 可选。
 ///
-/// 三档共享同一套「观察 → 指令」公开协议，只改**建造序 / 经济目标 / 推线阈值 /
-/// 目标选择**，不碰引擎、不额外读状态——公平性红线不破。
+/// 四档共享同一套「观察 → 指令」公开协议，只改**建造序 / 经济目标 / 推线阈值 /
+/// 目标选择 / 出兵节奏**，不碰引擎、不额外读状态——公平性红线不破。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiLevel {
+    /// 新手：更晚出兵、添油进攻、只出步兵——给真人留出学习空间。
+    Rookie,
     Weak,
     Medium,
     Master,
@@ -59,9 +61,10 @@ impl Default for AiLevel {
 }
 
 impl AiLevel {
-    /// 命令行 / 菜单 ID（`weak` / `medium` / `master`）。
+    /// 命令行 / 菜单 ID（`rookie` / `weak` / `medium` / `master`）。
     pub fn id(self) -> &'static str {
         match self {
+            AiLevel::Rookie => "rookie",
             AiLevel::Weak => "weak",
             AiLevel::Medium => "medium",
             AiLevel::Master => "master",
@@ -71,6 +74,7 @@ impl AiLevel {
     /// 解析命令行值。
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "rookie" => Some(AiLevel::Rookie),
             "weak" => Some(AiLevel::Weak),
             "medium" => Some(AiLevel::Medium),
             "master" => Some(AiLevel::Master),
@@ -81,11 +85,21 @@ impl AiLevel {
     /// 建造序（条目, 造价, **累计需要多少栋**）。顺序串行：前一栋放置完成才发
     /// 下一个 `Build`（建筑队列单槽，串行发令不损失吞吐）。
     ///
-    /// **三档共享核心建造序**：两座电厂（在车厂耗电落地前补第二座）、精炼、兵营、
-    /// 车厂——先保证不低电、能出兵。难度差异不靠“多盖房子拖死自己”，而是：
-    /// 矿车数量（2/3/4）、推线阈值（3/4/5）、是否优先打敌方作战单位。
+    /// 弱/中/大师共享核心建造序：两座电厂（在车厂耗电落地前补第二座）、精炼、兵营、
+    /// 车厂、第三座冗余电厂；**新手**只用两座电厂。难度差异不靠“多盖房子拖死自己”，
+    /// 而是：矿车数量（1/2/3/4）、推线阈值（2/3/4/4）、是否优先打敌方作战单位，
+    /// 以及新手的 4 分钟首波延迟 + 每波最多 2 个添油。
     fn build_order(self) -> &'static [(ItemId, i64, u64)] {
-        &[
+        // 新手：两座电厂就够（精炼 60 + 兵营 30 + 车厂 60 = 150 ≤ 200），
+        // 不建第三座冗余电厂。
+        const ROOKIE: &[(ItemId, i64, u64)] = &[
+            (POWER_PLANT, 600, 1),
+            (REFINERY, 2000, 1),
+            (BARRACKS, 500, 1),
+            (POWER_PLANT, 600, 2),
+            (WAR_FACTORY, 2000, 1),
+        ];
+        const STANDARD: &[(ItemId, i64, u64)] = &[
             (POWER_PLANT, 600, 1),
             (REFINERY, 2000, 1),
             (BARRACKS, 500, 1),
@@ -93,12 +107,17 @@ impl AiLevel {
             (WAR_FACTORY, 2000, 1),
             // 冗余一座：被对手打掉一座电厂后仍不至于低电拖慢生产。
             (POWER_PLANT, 600, 3),
-        ]
+        ];
+        match self {
+            AiLevel::Rookie => ROOKIE,
+            _ => STANDARD,
+        }
     }
 
     /// 矿车目标数量（经济底线；训练优先于军备）。
     fn miner_target(self) -> usize {
         match self {
+            AiLevel::Rookie => 1,
             AiLevel::Weak => 2,
             AiLevel::Medium => 3,
             AiLevel::Master => 4,
@@ -108,15 +127,45 @@ impl AiLevel {
     /// 攒够多少陆军才推线。
     fn push_min(self) -> usize {
         match self {
+            AiLevel::Rookie => 2,
             AiLevel::Weak => 3,
             AiLevel::Medium => 4,
             AiLevel::Master => 4,
         }
     }
 
-    /// 中/大师优先把敌人的**作战单位**作为 Attack 目标（弱版只打最近实体）。
+    /// 中/大师优先把敌人的**作战单位**作为 Attack 目标（弱/新手只打最近实体）。
     fn prefer_units(self) -> bool {
-        self != AiLevel::Weak
+        matches!(self, AiLevel::Medium | AiLevel::Master)
+    }
+
+    /// 新手：核心建造序完成后只出步兵（不按步兵/载具交替）。
+    fn infantry_only(self) -> bool {
+        self == AiLevel::Rookie
+    }
+
+    /// 新手：首波延迟 tick（4 分钟），之前只在家防守。
+    fn first_push_tick(self) -> u64 {
+        match self {
+            AiLevel::Rookie => 4_800,
+            _ => 0,
+        }
+    }
+
+    /// 新手：每波最多派几个单位（添油）；其它档不限。
+    fn wave_size(self) -> usize {
+        match self {
+            AiLevel::Rookie => 2,
+            _ => usize::MAX,
+        }
+    }
+
+    /// 新手：两波之间的间隔 tick（45 秒）；其它档 0。
+    fn wave_interval(self) -> u64 {
+        match self {
+            AiLevel::Rookie => 900,
+            _ => 0,
+        }
     }
 }
 
@@ -203,6 +252,8 @@ pub struct OfficialBot {
     /// 上次推进的目标与队容（变化才重发 `Attack`，日志不刷屏）。
     push_target: Option<EntityId>,
     push_army_len: usize,
+    /// 新手添油：已经派出去过的陆军单位 id（同一单位不重复派）。
+    sent_wave: std::collections::BTreeSet<EntityId>,
     /// 最后一次见到的敌方格位（无敌可见时的推进退路；第一版全图可见少走）。
     last_enemy: Option<(i32, i32)>,
     /// 主对手顺序（按 slot 轮转的确定性排列；开局构建一次）。
@@ -248,6 +299,7 @@ impl OfficialBot {
             next_push: 0,
             push_target: None,
             push_army_len: 0,
+            sent_wave: std::collections::BTreeSet::new(),
             last_enemy: None,
             primary_order: Vec::new(),
             primary: None,
@@ -308,7 +360,13 @@ impl OfficialBot {
 
         // 低电应急：没有建筑在生产/待放置、当前也不是电厂阶段时，独立补一座电厂。
         // 不推进 `stage`，不吞掉正常建造序；补完仍低电会下一轮继续补。
-        if self.power_st.is_none() && low_power && !building_busy && !in_power_stage {
+        // 新手不做应急补电（被打掉电厂就让它低电，给真人更多空间）。
+        if self.level != AiLevel::Rookie
+            && self.power_st.is_none()
+            && low_power
+            && !building_busy
+            && !in_power_stage
+        {
             // 目标在触发时固定：若每 tick 都按「当前计数 +1」，放下一座后
             // 目标会跟着上移，永远修不完（会无限补电厂）。
             self.power_need = counts.get(POWER_PLANT).saturating_add(1);
@@ -377,7 +435,7 @@ impl OfficialBot {
         low_power: bool,
         building_busy: bool,
     ) -> Option<(ItemId, u64)> {
-        if self.level == AiLevel::Weak
+        if matches!(self.level, AiLevel::Weak | AiLevel::Rookie)
             || low_power
             || building_busy
             || obs.economy.funds < EXPAND_FUNDS
@@ -395,7 +453,7 @@ impl OfficialBot {
         let (cap_b, cap_f) = match self.level {
             AiLevel::Medium => (2, 1),
             AiLevel::Master => (2, 2),
-            AiLevel::Weak => return None,
+            AiLevel::Weak | AiLevel::Rookie => return None,
         };
         let (candidate, demand) = if counts.get(BARRACKS) < cap_b {
             (BARRACKS, 30)
@@ -531,7 +589,7 @@ impl OfficialBot {
         // ② 军备：正在等矿车钱时留出预算，避免把最后一点钱拿去出兵；
         //    不卡钱时正常攒兵（额外矿车让位给作战单位）。
         let reserve = if want_miner { MINER_COST + 200 } else { 800 };
-        let (item, cost, ok) = if army % 2 == 0 {
+        let (item, cost, ok) = if self.level.infantry_only() || army % 2 == 0 {
             (INFANTRY, INFANTRY_COST, counts.get(BARRACKS) > 0 && !infantry_busy)
         } else {
             (VEHICLE, VEHICLE_COST, counts.get(WAR_FACTORY) > 0 && !vehicle_busy)
@@ -575,6 +633,10 @@ impl OfficialBot {
     /// 推进：攒队后向**观察到的**最近敌方实体 `Attack`（交战系统自行追击开火）；
     /// 目标死亡/队容变化才重发（刷新间隔兜底）。
     fn tick_push(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
+        if self.level == AiLevel::Rookie {
+            self.tick_push_rookie(obs, out);
+            return;
+        }
         let army: Vec<EntityId> = obs
             .entities
             .iter()
@@ -663,6 +725,65 @@ impl OfficialBot {
                 }
             }
         }
+    }
+
+    /// 新手添油：首波延迟 4 分钟；之后每 45 秒派最多 2 个**尚未派出过**的陆军，
+    /// 不再全体压上。目标选择沿用弱版（主对手最近的实体）。
+    fn tick_push_rookie(&mut self, obs: &Observation, out: &mut Vec<PlayerCommand>) {
+        if obs.tick < self.level.first_push_tick() {
+            return;
+        }
+        if obs.tick < self.next_push {
+            return;
+        }
+        // 先推进波次计时：即使本波没兵/没目标，也要等下一个间隔再试。
+        self.next_push = obs.tick + self.level.wave_interval();
+        let mut army: Vec<EntityId> = obs
+            .entities
+            .iter()
+            .filter(|e| e.owner == self.player && (e.kind == INFANTRY || e.kind == VEHICLE))
+            .map(|e| e.id)
+            .collect();
+        army.sort_unstable();
+        if army.len() < self.level.push_min() {
+            return;
+        }
+        let wave: Vec<EntityId> = army
+            .into_iter()
+            .filter(|id| !self.sent_wave.contains(id))
+            .take(self.level.wave_size())
+            .collect();
+        if wave.is_empty() {
+            return;
+        }
+        if self.primary_order.is_empty() {
+            self.primary_order = enemy_primary_order(obs, self.player);
+        }
+        self.refresh_primary(obs);
+        let Some(primary) = self.primary else {
+            return;
+        };
+        let anchor = self.last_enemy.unwrap_or_else(|| self.base_anchor(obs));
+        let target = obs
+            .entities
+            .iter()
+            .filter(|e| e.owner == primary && is_enemy(obs, self.player, e.owner))
+            .min_by_key(|e| {
+                (e.pos_x - i64::from(anchor.0) * COORD_SCALE).abs()
+                    + (e.pos_y - i64::from(anchor.1) * COORD_SCALE).abs()
+            })
+            .map(|e| (e.id, grid_of(e)));
+        let Some((target_id, cell)) = target else {
+            return;
+        };
+        self.last_enemy = Some(cell);
+        for id in &wave {
+            self.sent_wave.insert(*id);
+        }
+        out.push(self.cmd(
+            obs.tick,
+            CommandKind::Attack { units: wave, target: target_id },
+        ));
     }
 
     /// 基地锚点格（己方建造厂；无则首个己方实体）：放置格序列环绕它生成。
@@ -767,10 +888,43 @@ mod tests {
     use super::*;
     use protocol::{EconomySummary, QueueItemView};
 
+    fn ev(id: EntityId, owner: PlayerId, kind: ItemId, x: i64, y: i64) -> EntityView {
+        EntityView {
+            id,
+            owner,
+            kind,
+            pos_x: x * COORD_SCALE,
+            pos_y: y * COORD_SCALE,
+            hp: 1000,
+            repairing: false,
+            primary: false,
+            constructing: None,
+            turret: None,
+        }
+    }
+
+    fn obs_at(tick: u64, entities: Vec<EntityView>, funds: i64) -> Observation {
+        Observation {
+            tick,
+            you: 0,
+            entities,
+            economy: EconomySummary { funds, power_supply: 200, power_demand: 150 },
+            production: Vec::new(),
+            pending_placement: Vec::new(),
+            ore: Vec::new(),
+            spectator_economy: None,
+            end_state: None,
+            delta: None,
+            allies: vec![],
+            alive_players: vec![0, 1],
+            eliminated: vec![],
+        }
+    }
+
     /// 三档都必须在本方建筑需求超过供电前补到足够电厂（弱版也不得长期低电）。
     #[test]
     fn all_levels_build_enough_power() {
-        for level in [AiLevel::Weak, AiLevel::Medium, AiLevel::Master] {
+        for level in [AiLevel::Rookie, AiLevel::Weak, AiLevel::Medium, AiLevel::Master] {
             let mut supply = 0i64;
             let mut demand = 0i64;
             for (item, _, _) in level.build_order() {
@@ -1119,7 +1273,7 @@ mod tests {
                 eliminated: vec![],
             }
         };
-        let mut bot = OfficialBot::with_level(0, AiLevel::Master);
+        let bot = OfficialBot::with_level(0, AiLevel::Master);
         assert_eq!(
             bot.next_expansion(&observation(5), &own_counts(&observation(5), 0), false, false),
             None,
@@ -1134,14 +1288,149 @@ mod tests {
 
     #[test]
     fn levels_increase_economy_and_army_thresholds() {
+        assert!(AiLevel::Rookie.miner_target() < AiLevel::Weak.miner_target());
         assert!(AiLevel::Weak.miner_target() < AiLevel::Medium.miner_target());
         assert!(AiLevel::Medium.miner_target() < AiLevel::Master.miner_target());
+        assert_eq!(AiLevel::Rookie.push_min(), 2);
         assert!(AiLevel::Weak.push_min() < AiLevel::Medium.push_min());
         assert!(AiLevel::Medium.push_min() <= AiLevel::Master.push_min());
+        assert!(!AiLevel::Rookie.prefer_units());
         assert!(!AiLevel::Weak.prefer_units());
         assert!(AiLevel::Medium.prefer_units() && AiLevel::Master.prefer_units());
         assert_eq!(AiLevel::default(), AiLevel::Weak);
+        assert_eq!(AiLevel::parse("rookie"), Some(AiLevel::Rookie));
         assert_eq!(AiLevel::parse("master"), Some(AiLevel::Master));
         assert_eq!(AiLevel::parse("bogus"), None);
+    }
+
+    #[test]
+    fn rookie_level_identity_and_economy() {
+        assert_eq!(AiLevel::Rookie.id(), "rookie");
+        assert_eq!(AiLevel::Rookie.miner_target(), 1);
+        assert_eq!(AiLevel::Rookie.push_min(), 2);
+        assert!(!AiLevel::Rookie.prefer_units());
+        assert!(AiLevel::Rookie.infantry_only());
+        assert_eq!(AiLevel::Rookie.first_push_tick(), 4_800);
+        assert_eq!(AiLevel::Rookie.wave_size(), 2);
+        assert_eq!(AiLevel::Rookie.wave_interval(), 900);
+    }
+
+    #[test]
+    fn rookie_build_order_has_two_power_plants() {
+        let order = AiLevel::Rookie.build_order();
+        assert_eq!(order.len(), 5, "新手不建第三座冗余电厂");
+        assert_eq!(
+            order.iter().filter(|(item, _, _)| *item == POWER_PLANT).count(),
+            2,
+            "两座电厂足够：150 需求 ≤ 200 供电"
+        );
+        assert!(
+            order.iter().any(|(item, _, _)| *item == WAR_FACTORY),
+            "保留车厂（矿车/步兵生产前置）"
+        );
+    }
+
+    /// 新手只出步兵：队容为奇数（1 个步兵）时也不能因为「想要载具」停训。
+    #[test]
+    fn rookie_trains_infantry_even_when_army_is_odd() {
+        let entities = vec![
+            ev(0, 0, CONYARD, 10, 10),
+            ev(1, 0, BARRACKS, 12, 10),
+            ev(2, 0, WAR_FACTORY, 14, 10),
+            ev(3, 0, MINER, 10, 12),
+            ev(4, 0, INFANTRY, 11, 12),
+        ];
+        let obs = obs_at(1000, entities, 5_000);
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == INFANTRY)),
+            "奇数队容时新手仍应训练步兵：{cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == VEHICLE)),
+            "新手不应训练载具：{cmds:?}"
+        );
+    }
+
+    /// 新手添油：4 分钟前不主动进攻；之后每 45 秒派最多 2 个**未派出过**的单位。
+    #[test]
+    fn rookie_waits_then_trickles_two_units_per_wave() {
+        let entities = vec![
+            ev(0, 0, CONYARD, 10, 10),
+            ev(1, 0, BARRACKS, 12, 10),
+            ev(2, 0, WAR_FACTORY, 14, 10),
+            ev(10, 0, INFANTRY, 11, 11),
+            ev(11, 0, INFANTRY, 11, 12),
+            ev(12, 0, INFANTRY, 11, 13),
+            ev(13, 0, INFANTRY, 11, 14),
+            ev(99, 1, CONYARD, 30, 30),
+        ];
+        let attacks = |cmds: &[PlayerCommand]| -> Vec<(Vec<EntityId>, EntityId)> {
+            cmds.iter()
+                .filter_map(|c| match &c.kind {
+                    CommandKind::Attack { units, target } => Some((units.clone(), *target)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        bot.stage = bot.level.build_order().len();
+
+        let cmds = bot.on_observation(&obs_at(1000, entities.clone(), 5_000));
+        assert!(attacks(&cmds).is_empty(), "4 分钟前不主动进攻：{cmds:?}");
+
+        let cmds = bot.on_observation(&obs_at(4_800, entities.clone(), 5_000));
+        let a = attacks(&cmds);
+        assert_eq!(a.len(), 1, "首波一条 Attack：{cmds:?}");
+        assert_eq!(a[0], (vec![10, 11], 99), "首波派最低 id 的 2 个");
+
+        let cmds = bot.on_observation(&obs_at(4_890, entities.clone(), 5_000));
+        assert!(attacks(&cmds).is_empty(), "波间隔内不重复派：{cmds:?}");
+
+        let cmds = bot.on_observation(&obs_at(5_700, entities.clone(), 5_000));
+        let a = attacks(&cmds);
+        assert_eq!(a.len(), 1, "第二波一条 Attack：{cmds:?}");
+        assert_eq!(a[0], (vec![12, 13], 99), "第二波派下一批 2 个，不重复 10/11");
+    }
+
+    /// 新手不扩建、低电不自动补电厂。
+    #[test]
+    fn rookie_does_not_expand_or_rebuild_power() {
+        let mut entities = vec![
+            ev(0, 0, CONYARD, 10, 10),
+            ev(1, 0, BARRACKS, 12, 10),
+            ev(2, 0, WAR_FACTORY, 14, 10),
+        ];
+        entities.extend((0..5).map(|i| ev(10 + i, 0, INFANTRY, (11 + i) as i64, 11)));
+        let mut obs = obs_at(6000, entities, 5_000);
+        obs.production = vec![QueueItemView {
+            item: INFANTRY,
+            category: ProductionCategory::Infantry,
+            progress: 1,
+            total: 200_000,
+        }];
+        let bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        let counts = own_counts(&obs, 0);
+        assert_eq!(
+            bot.next_expansion(&obs, &counts, false, false),
+            None,
+            "新手不扩建"
+        );
+
+        // 低电也不自动补电厂。
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        bot.stage = bot.level.build_order().len();
+        let mut obs = obs_at(1000, vec![ev(0, 0, CONYARD, 10, 10)], 10_000);
+        obs.economy.power_supply = 100;
+        obs.economy.power_demand = 150;
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c.kind, CommandKind::Build { item } if item == POWER_PLANT)),
+            "新手低电不补电厂：{cmds:?}"
+        );
     }
 }

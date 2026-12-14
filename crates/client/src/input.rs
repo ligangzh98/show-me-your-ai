@@ -353,6 +353,18 @@ pub fn menu_rows(rules: &Ruleset) -> Vec<(ItemId, (f32, f32, f32, f32))> {
 /// 右键拖动判定阈值（像素）：超过即视为「拖地图」，抬起不触发取消。
 const RIGHT_DRAG_THRESHOLD: f32 = 5.0;
 
+/// 双击判定用的时间源。测试环境没有初始化 macroquad，`get_time()` 会 panic；
+/// 测试里固定返回 0（连续两次点击都算双击），生产路径仍用真实时钟。
+#[cfg(test)]
+fn now_secs() -> f64 {
+    0.0
+}
+
+#[cfg(not(test))]
+fn now_secs() -> f64 {
+    macroquad::time::get_time()
+}
+
 fn hit(rect: (f32, f32, f32, f32), px: f32, py: f32) -> bool {
     px >= rect.0 && px < rect.0 + rect.2 && py >= rect.1 && py < rect.1 + rect.3
 }
@@ -372,6 +384,8 @@ pub enum Ev {
     Num(u8),
     /// Ctrl + 数字键（设编队）。
     CtrlNum(u8),
+    /// Ctrl + A：全选己方作战单位。
+    CtrlA,
     /// F10：投降。
     ResignKey,
     /// Esc：取消。
@@ -659,6 +673,7 @@ impl UiState {
                 }
                 self.deploy(view)
             }
+            Ev::Key('s') => self.stop(),
             Ev::Key(_) => Vec::new(),
             Ev::Esc => {
                 if let Some(item) = self.placing.take() {
@@ -704,6 +719,7 @@ impl UiState {
                 self.status = format!("group {n} set ({} units)", self.selection.len());
                 Vec::new()
             }
+            Ev::CtrlA => self.select_all_army(view),
         }
     }
 
@@ -766,7 +782,7 @@ impl UiState {
             let (wx, wy) = self.camera.screen_to_world(view.screen, x, y);
             match pick_at(view.rules, view.entities, wx, wy) {
                 Some(e) if e.owner == self.slot => {
-                    let now = macroquad::time::get_time();
+                    let now = now_secs();
                     let double = matches!(
                         self.last_click,
                         Some((t, id)) if id == e.id && now - t < 0.35
@@ -782,7 +798,24 @@ impl UiState {
                                 building: e.id,
                             })];
                         }
-                        self.status = "该建筑不是生产建筑".into();
+                        // 双击单位/非生产建筑：选中屏幕内全部同类。
+                        let rect = (0.0, 0.0, view.screen.0, view.screen.1);
+                        let ids: Vec<EntityId> = select_screen_rect(
+                            &self.camera,
+                            view.screen,
+                            view.rules,
+                            view.entities,
+                            self.slot,
+                            rect,
+                        )
+                        .into_iter()
+                        .filter(|id| {
+                            view.entities.iter().any(|x| x.id == *id && x.kind == e.kind)
+                        })
+                        .collect();
+                        self.selection = ids;
+                        self.status =
+                            format!("selected {} same-kind units", self.selection.len());
                         return Vec::new();
                     }
                     self.status = format!("selected {}", e.id);
@@ -1013,6 +1046,40 @@ impl UiState {
         }
     }
 
+    /// S = 停止：选中单位发一条 `Stop`（清移动/攻击目标）。
+    /// 旁观只读、设置面板打开、空选中都不发。
+    fn stop(&mut self) -> Vec<PlayerCommand> {
+        if self.spectator || self.settings_open || self.selection.is_empty() {
+            return Vec::new();
+        }
+        self.status = format!("stop {} units", self.selection.len());
+        vec![self.cmd(CommandKind::Stop { units: self.selection.clone() })]
+    }
+
+    /// Ctrl+A = 全选己方作战单位（带武器；不含矿车/建筑/敌方）。
+    fn select_all_army(&mut self, view: &View) -> Vec<PlayerCommand> {
+        if self.spectator || self.settings_open {
+            return Vec::new();
+        }
+        let mut ids: Vec<EntityId> = view
+            .entities
+            .iter()
+            .filter(|e| e.owner == self.slot)
+            .filter(|e| {
+                view.rules
+                    .items
+                    .get(&e.kind)
+                    .and_then(|d| d.weapon.as_ref())
+                    .is_some()
+            })
+            .map(|e| e.id)
+            .collect();
+        ids.sort_unstable();
+        self.selection = ids;
+        self.status = format!("selected {} combat units", self.selection.len());
+        Vec::new()
+    }
+
     /// 部署选中的可部署单位（每单位一条 `Deploy`；引擎侧单实体指令）。
     fn deploy(&mut self, view: &View) -> Vec<PlayerCommand> {
         let units: Vec<EntityId> = self
@@ -1096,6 +1163,25 @@ mod tests {
         miner.mine_ore = Some(engine::ruleset::MineOreDef { capacity: 500, amount_per_tick: 25 });
         items.insert(5u32, miner);
         Ruleset { items, ..Ruleset::default() }
+    }
+
+    fn weapon() -> engine::ruleset::WeaponDef {
+        engine::ruleset::WeaponDef { damage: 1, range: 1, cooldown_ticks: 1 }
+    }
+
+    /// 带武器规则：1（载具）与 3（步兵）能打；5（矿车）/2（建筑）不能打。
+    fn armed_rules() -> Ruleset {
+        let mut r = rules();
+        r.items.get_mut(&1).unwrap().weapon = Some(weapon());
+        r.items.get_mut(&3).unwrap().weapon = Some(weapon());
+        r
+    }
+
+    /// 兵营规则：建筑 2 产出步兵（双击设主生产建筑用例）。
+    fn barracks_rules() -> Ruleset {
+        let mut r = rules();
+        r.items.get_mut(&2).unwrap().produces = Some(ItemCategory::Infantry);
+        r
     }
 
     fn ent(id: EntityId, owner: PlayerId, kind: u32, cx: i64, cy: i64) -> EntityView {
@@ -1576,5 +1662,103 @@ mod tests {
         u.selection.clear();
         let _ = u.on_event(Ev::Num(3), &v);
         assert_eq!(u.selection, vec![1, 2], "失效 id 过滤");
+    }
+
+    /// S = 停止：选中单位发一条 Stop；旁观/空选中/设置面板不发。
+    #[test]
+    fn test_stop_key_sends_stop_for_selection() {
+        let (m, r) = (map(), rules());
+        let ents = vec![ent(1, 0, 1, 1, 1), ent(2, 0, 1, 1, 2), ent(9, 1, 1, 3, 3)];
+        let mut u = ui(false);
+        let v = view(&m, &r, &ents);
+        u.selection = vec![1, 2];
+        let out = u.on_event(Ev::Key('s'), &v);
+        assert_eq!(out.len(), 1, "S 发一条 Stop");
+        assert_eq!(out[0].seq, 1, "seq 从 1 起");
+        assert!(matches!(&out[0].kind, CommandKind::Stop { units } if units == &vec![1, 2]));
+
+        // 空选中不发。
+        u.selection.clear();
+        assert!(u.on_event(Ev::Key('s'), &v).is_empty(), "空选中不发 Stop");
+
+        // 设置面板打开时不发。
+        u.selection = vec![1];
+        u.settings_open = true;
+        assert!(u.on_event(Ev::Key('s'), &v).is_empty(), "设置面板打开时不发 Stop");
+        u.settings_open = false;
+
+        // 旁观只读不发。
+        let mut spec = ui(true);
+        spec.selection = vec![1];
+        assert!(spec.on_event(Ev::Key('s'), &v).is_empty(), "旁观不发 Stop");
+    }
+
+    /// Ctrl+A = 全选己方作战单位（带武器），不含矿车/建筑/敌方。
+    #[test]
+    fn test_ctrl_a_selects_all_combat_units() {
+        let (m, r) = (map(), armed_rules());
+        let ents = vec![
+            ent(1, 0, 1, 1, 1), // 载具（有武器）
+            ent(2, 0, 3, 1, 2), // 步兵（有武器）
+            ent(3, 0, 5, 2, 2), // 矿车（无武器）
+            ent(4, 0, 2, 3, 3), // 建筑（无武器）
+            ent(9, 1, 1, 4, 4), // 敌方
+        ];
+        let mut u = ui(false);
+        let v = view(&m, &r, &ents);
+        let out = u.on_event(Ev::CtrlA, &v);
+        assert!(out.is_empty(), "全选不发指令");
+        assert_eq!(u.selection, vec![1, 2], "只选己方带武器的作战单位");
+
+        // 旁观只读不选。
+        let mut spec = ui(true);
+        let _ = spec.on_event(Ev::CtrlA, &v);
+        assert!(spec.selection.is_empty(), "旁观不选");
+
+        // 设置面板打开时不选。
+        u.settings_open = true;
+        u.selection.clear();
+        let _ = u.on_event(Ev::CtrlA, &v);
+        assert!(u.selection.is_empty(), "设置面板打开时不选");
+    }
+
+    /// 双击同类：选中屏幕内全部同类；双击生产建筑仍设主生产建筑。
+    #[test]
+    fn test_double_click_same_kind_and_primary_producer() {
+        let (m, r) = (map(), rules());
+        let ents = vec![
+            ent(1, 0, 1, 1, 1),
+            ent(2, 0, 1, 2, 1),
+            ent(3, 0, 3, 1, 3),
+            ent(9, 1, 1, 4, 4),
+        ];
+        let mut u = ui(false);
+        let v = view(&m, &r, &ents);
+        let (px, py) = u.camera.world_to_screen(v.screen, 1.5, 1.5);
+        // 第一下：选中单个。
+        let _ = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        let _ = u.on_event(Ev::Up { x: px, y: py, right: false }, &v);
+        assert_eq!(u.selection, vec![1]);
+        // 第二下：双击 → 屏幕内同类（1、2），不含步兵 3 / 敌方 9。
+        let _ = u.on_event(Ev::Down { x: px, y: py, right: false }, &v);
+        let _ = u.on_event(Ev::Up { x: px, y: py, right: false }, &v);
+        assert_eq!(u.selection, vec![1, 2], "双击同类选中屏幕内全部同类");
+
+        // 双击生产建筑 → 仍设主生产建筑（不发同类多选）。
+        let (m2, r2) = (map(), barracks_rules());
+        let ents2 = vec![ent(4, 0, 2, 3, 3)];
+        let v2 = view(&m2, &r2, &ents2);
+        let mut u2 = ui(false);
+        let (bx, by) = u2.camera.world_to_screen(v2.screen, 3.5, 3.5);
+        let _ = u2.on_event(Ev::Down { x: bx, y: by, right: false }, &v2);
+        let _ = u2.on_event(Ev::Up { x: bx, y: by, right: false }, &v2);
+        assert_eq!(u2.selection, vec![4], "第一下选中兵营");
+        let _ = u2.on_event(Ev::Down { x: bx, y: by, right: false }, &v2);
+        let out = u2.on_event(Ev::Up { x: bx, y: by, right: false }, &v2);
+        assert_eq!(out.len(), 1, "双击兵营发一条 SetPrimaryProducer");
+        assert!(matches!(
+            &out[0].kind,
+            CommandKind::SetPrimaryProducer { building } if *building == 4
+        ));
     }
 }

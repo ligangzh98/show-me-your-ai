@@ -1686,8 +1686,14 @@ fn collect_events() -> Vec<Ev> {
     if is_key_pressed(KeyCode::D) {
         evs.push(Ev::Key('d'));
     }
+    if is_key_pressed(KeyCode::S) {
+        evs.push(Ev::Key('s'));
+    }
     // 数字键（编队）：Ctrl+数字 = 设、数字 = 选。
     let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
+    if ctrl && is_key_pressed(KeyCode::A) {
+        evs.push(Ev::CtrlA);
+    }
     if let Some(ch) = get_char_pressed() {
         if let Some(n) = ch.to_digit(10) {
             if (1..=9).contains(&n) {

@@ -1,7 +1,7 @@
 //! 官方 Bot 入口（**进程外、真实 TCP 公开协议**）：连接 → 握手逐字段校验 →
 //! 收 [`Observation`] → [`OfficialBot`] 大脑 → 发 [`PlayerCommand`]。
 //!
-//! 用法：`official --addr <host:port> --slot <u8> --map <map.toml> [--level weak|medium|master]`
+//! 用法：`official --addr <host:port> --slot <u8> --map <map.toml> [--level rookie|weak|medium|master]`
 //!
 //! 公平性红线（设计反目标「官方在引擎内开挂」）：本入口与第三方 Bot 走
 //! **同一条** [`bot_sdk::connect`] 公开协议（NDJSON + 握手），`engine` 只用于
@@ -21,7 +21,7 @@ use protocol::{Handshake, Role, COORD_SCALE, HP_SCALE, MONEY_SCALE};
 use official::{AiLevel, OfficialBot};
 
 fn usage() -> &'static str {
-    "用法: official --addr <host:port> --slot <u8> --map <map.toml> [--level weak|medium|master]"
+    "用法: official --addr <host:port> --slot <u8> --map <map.toml> [--level rookie|weak|medium|master]"
 }
 
 fn main() -> ExitCode {
@@ -48,7 +48,7 @@ fn main() -> ExitCode {
             ("--teams", Some(v)) => teams_csv = Some(v),
             ("--level", Some(v)) => match AiLevel::parse(&v) {
                 Some(l) => level = l,
-                None => return fail(&format!("--level 需要 weak|medium|master: {v}")),
+                None => return fail(&format!("--level 需要 rookie|weak|medium|master: {v}")),
             },
             _ => return fail(&format!("未知旗标或缺参数值: {flag}\n{}", usage())),
         }

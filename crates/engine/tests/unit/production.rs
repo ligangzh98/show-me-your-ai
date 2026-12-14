@@ -231,6 +231,52 @@ fn test_building_repair_and_sell() {
     assert_eq!(w2.players[&0].funds, 125, "半血 = 50% × 50%");
 }
 
+/// 出售建筑时：移动中还击（`auto_attack`）的单位只清攻击目标、保留移动指令；
+/// 显式追击（非 auto）的单位仍按原口径清掉追击 `move_target`。
+#[test]
+fn test_sell_building_keeps_moving_auto_target_move_order() {
+    use engine::apply_sell;
+
+    let r = rules();
+    let mut w = world(
+        0,
+        vec![
+            ent(1, 0, BARRACKS, 0, 0),
+            ent(2, 1, VEHICLE, 4, 0),
+            ent(3, 1, VEHICLE, 5, 0),
+        ],
+    );
+    // 单位 2：移动中自动索敌建筑 1（auto_attack = true）。
+    {
+        let u = w.entities.get_mut(&2).unwrap();
+        u.move_target = Some(GridPos { x: 7, y: 0 });
+        u.move_int.path_param = 3;
+        u.attack_target = Some(1);
+        u.auto_attack = true;
+    }
+    // 单位 3：显式攻击建筑 1（追击），auto_attack = false。
+    {
+        let u = w.entities.get_mut(&3).unwrap();
+        u.move_target = Some(GridPos { x: 1, y: 0 });
+        u.move_int.path_param = 5;
+        u.attack_target = Some(1);
+    }
+    apply_sell(&mut w, &r, 0, 1).expect("己方建筑可出售");
+    assert!(!w.entities.contains_key(&1), "出售即移除实体");
+    let auto = &w.entities[&2];
+    assert_eq!(auto.attack_target, None, "出售清攻击目标");
+    assert!(!auto.auto_attack, "清自动目标标记");
+    assert_eq!(
+        auto.move_target,
+        Some(GridPos { x: 7, y: 0 }),
+        "移动中还击保留移动指令"
+    );
+    assert_eq!(auto.move_int.path_param, 3, "保留路径进度");
+    let explicit = &w.entities[&3];
+    assert_eq!(explicit.attack_target, None);
+    assert_eq!(explicit.move_target, None, "显式追击仍清追击移动目标");
+}
+
 // ===========================================================================
 // 多生产建筑加速（RA2 手感）：同类别每多一栋已完成的生产建筑 +50%，封顶 2×
 // ===========================================================================

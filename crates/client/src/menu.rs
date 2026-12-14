@@ -1,4 +1,5 @@
-//! 开局菜单（启动器）：选地图 / 对手 / 种子 / 初始速度 → 拉起宿主与 AI → 连上开局。
+//! 开局菜单（启动器）：选地图 / 模式 / 对手 / 我的席位 / 初始速度 → 拉起宿主与 AI → 连上开局。
+//! 种子不在界面展示：每次启动自动随机（仍写入日志文件名与宿主参数，便于回溯）。
 //!
 //! # 语义契约
 //!
@@ -53,16 +54,22 @@ impl Opponent {
 }
 
 /// 官方 AI 难度（仅对 [`Opponent::OfficialAi`] 生效）。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AiLevel {
+    Rookie,
     Weak,
     Medium,
     Master,
 }
 
+/// 菜单默认难度：新手（给真人留出学习空间）。
+const DEFAULT_AI_LEVEL: AiLevel = AiLevel::Rookie;
+
 impl AiLevel {
     pub fn label(self, zh: bool) -> &'static str {
         match (self, zh) {
+            (AiLevel::Rookie, true) => "新手",
+            (AiLevel::Rookie, false) => "ROOKIE",
             (AiLevel::Weak, true) => "弱",
             (AiLevel::Weak, false) => "WEAK",
             (AiLevel::Medium, true) => "中",
@@ -74,14 +81,16 @@ impl AiLevel {
 
     pub fn cycle(self) -> Self {
         match self {
+            AiLevel::Rookie => AiLevel::Weak,
             AiLevel::Weak => AiLevel::Medium,
             AiLevel::Medium => AiLevel::Master,
-            AiLevel::Master => AiLevel::Weak,
+            AiLevel::Master => AiLevel::Rookie,
         }
     }
 
     pub fn cli(self) -> &'static str {
         match self {
+            AiLevel::Rookie => "rookie",
             AiLevel::Weak => "weak",
             AiLevel::Medium => "medium",
             AiLevel::Master => "master",
@@ -946,7 +955,7 @@ fn make_random_map(seed: u64, mode: GameMode) -> Result<PathBuf, String> {
         &engine::mapgen::MapGenParams { seed, w, h, players: mode.seats(), ..Default::default() },
         &rules,
     )
-    .map_err(|e| format!("生成地图失败（请换一个种子重试）: {e}"))?;
+    .map_err(|e| format!("生成地图失败（请重试）: {e}"))?;
     let path = PathBuf::from("data/maps").join(gen_map_filename(now_secs(), seed));
     std::fs::write(&path, map.to_toml(&format!("gen-seed{seed}")))
         .map_err(|e| format!("写地图失败: {e}"))?;
@@ -1003,12 +1012,58 @@ pub fn default_launch() -> Launch {
         seed,
         speed_permille: 1000,
         opponent: Opponent::OfficialAi,
-        ai_level: AiLevel::Weak,
+        ai_level: DEFAULT_AI_LEVEL,
         mode: GameMode::Duel,
         port: pick_port(),
         log_path: log_path_for(seed),
         my_seat: MySeat::Human,
         llm: None,
+    }
+}
+
+/// 表单行数：地图 / 模式 / 对手 / 我的席位 / 初始速度（种子不展示，自动随机）。
+const FORM_ROWS: usize = 5;
+
+/// 开局菜单布局（纯计算，便于单测防重叠）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MenuLayout {
+    /// 面板矩形（x, y, w, h）。
+    panel: (f32, f32, f32, f32),
+    /// 第一行表单的 y（按钮顶；字号基线 = y + 24）。
+    first_row_y: f32,
+    /// 行高。
+    row_h: f32,
+    /// 端口行顶（标签基线 = port_y + 24）。
+    port_y: f32,
+    /// 日志行顶（标签基线 = log_y + 24）。
+    log_y: f32,
+    /// 默认规则 / 错误状态行的文字基线。
+    status_y: f32,
+    /// 开始 / 退出按钮矩形。
+    start_r: (f32, f32, f32, f32),
+    quit_r: (f32, f32, f32, f32),
+}
+
+fn menu_layout() -> MenuLayout {
+    let (px, py, pw) = (290.0, 96.0, 700.0);
+    let row_h = 54.0;
+    let first_row_y = py + 26.0;
+    let port_y = first_row_y + FORM_ROWS as f32 * row_h;
+    let log_y = port_y + 34.0;
+    // 状态行落在日志下方、按钮上方：基线距日志基线 46px。
+    let status_y = log_y + 70.0;
+    let button_y = status_y + 24.0;
+    // 面板底部 = 按钮底部 + 30px 内边距。
+    let ph = button_y + 54.0 + 30.0 - py;
+    MenuLayout {
+        panel: (px, py, pw, ph),
+        first_row_y,
+        row_h,
+        port_y,
+        log_y,
+        status_y,
+        start_r: (px + 120.0, button_y, 280.0, 54.0),
+        quit_r: (px + 420.0, button_y, 160.0, 54.0),
     }
 }
 
@@ -1025,12 +1080,12 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         .position(|p| p.file_stem().and_then(|s| s.to_str()) == Some("field_96"))
         .unwrap_or(0);
     let mut opponent = Opponent::OfficialAi;
-    let mut ai_level = AiLevel::Weak;
+    let mut ai_level = DEFAULT_AI_LEVEL;
     let mut my_seat = MySeat::Human;
     let mut speed_touched = false;
     let mut ai = AiModalState::load();
     let mut start_now = false;
-    let mut seed = random_seed();
+    let seed = random_seed();
     let mut speed_idx: usize = 1; // 1×
     let port = pick_port();
 
@@ -1100,19 +1155,20 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         let swd = l10n::measure(font, sub, 15.0);
         l10n::text(font, sub, (sw - swd.width) / 2.0, 88.0, 15.0, art::c(DIM));
 
-        // 面板
-        let (px, py, pw, ph) = (290.0, 96.0, 700.0, 560.0);
+        // 面板（统一布局，状态行不会压住日志行）
+        let layout = menu_layout();
+        let (px, py, pw, ph) = layout.panel;
         panel(px, py, pw, ph, PANEL);
         let lx = px + 28.0;
         let cx = px + 176.0;
-        let rowh = 54.0;
-        let mut ry = py + 26.0;
+        let rowh = layout.row_h;
+        let mut ry = layout.first_row_y;
 
         // ① 地图（内置图 + 末尾「随机地图」伪项）
         l10n::text(font, if zh { "地图" } else { "MAP" }, lx, ry + 24.0, 15.0, art::c(TEXT));
         let total = maps.len() + 1;
         let map_name = if map_idx == maps.len() {
-            if zh { "随机地图（按种子生成）" } else { "RANDOM MAP (BY SEED)" }.to_string()
+            if zh { "随机地图（每次随机生成）" } else { "RANDOM MAP" }.to_string()
         } else {
             maps[map_idx]
                 .file_stem()
@@ -1218,37 +1274,6 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         l10n::text(font, &badge, cx + 232.0, ry + 23.0, 12.5, art::c(bcol));
         ry += rowh;
 
-        // ③ 种子
-        l10n::text(font, if zh { "种子" } else { "SEED" }, lx, ry + 24.0, 15.0, art::c(TEXT));
-        if button(font, (cx, ry + 2.0, 52.0, 30.0), "-100", false, 13.0, mx, my, pressed) {
-            seed = seed.saturating_sub(100);
-        }
-        if button(font, (cx + 58.0, ry + 2.0, 40.0, 30.0), "-1", false, 13.0, mx, my, pressed) {
-            seed = seed.saturating_sub(1);
-        }
-        let seed_r = (cx + 104.0, ry + 2.0, 150.0, 30.0);
-        panel(seed_r.0, seed_r.1, seed_r.2, seed_r.3, PANEL_DARK);
-        let seed_txt = format!("{seed}");
-        let sw2 = l10n::measure(font, &seed_txt, 15.0);
-        l10n::text(
-            font,
-            &seed_txt,
-            seed_r.0 + (seed_r.2 - sw2.width) / 2.0,
-            seed_r.1 + 21.0,
-            15.0,
-            art::c(TEXT),
-        );
-        if button(font, (cx + 260.0, ry + 2.0, 40.0, 30.0), "+1", false, 13.0, mx, my, pressed) {
-            seed = seed.saturating_add(1);
-        }
-        if button(font, (cx + 306.0, ry + 2.0, 52.0, 30.0), "+100", false, 13.0, mx, my, pressed) {
-            seed = seed.saturating_add(100);
-        }
-        if button(font, (cx + 364.0, ry + 2.0, 60.0, 30.0), if zh { "随机" } else { "RAND" }, false, 13.0, mx, my, pressed) {
-            seed = random_seed();
-        }
-        ry += rowh;
-
         // ④ 初始速度
         l10n::text(font, if zh { "初始速度" } else { "SPEED" }, lx, ry + 24.0, 15.0, art::c(TEXT));
         for (i, permille) in crate::ui::SPEED_STEPS.iter().enumerate() {
@@ -1275,25 +1300,23 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
             12.5,
             art::c(DIM),
         );
-        ry += rowh;
 
         // ⑤ 端口 / 日志（自动，免冲突）
-        l10n::text(font, if zh { "端口" } else { "PORT" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        l10n::text(font, if zh { "端口" } else { "PORT" }, lx, layout.port_y + 24.0, 15.0, art::c(TEXT));
         l10n::text(
             font,
             &format!("127.0.0.1:{port}（{}）", if zh { "自动" } else { "auto" }),
             cx,
-            ry + 24.0,
+            layout.port_y + 24.0,
             15.0,
             art::c(TEXT),
         );
-        ry += 34.0;
-        l10n::text(font, if zh { "日志" } else { "LOG" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        l10n::text(font, if zh { "日志" } else { "LOG" }, lx, layout.log_y + 24.0, 15.0, art::c(TEXT));
         l10n::text(
             font,
-            "out/matches/<时间>-seed<种子>.ndjson",
+            "out/matches/<时间>-seed<随机>.ndjson",
             cx,
-            ry + 24.0,
+            layout.log_y + 24.0,
             13.0,
             art::c(DIM),
         );
@@ -1310,11 +1333,11 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
                 art::c(DIM),
             ),
         };
-        l10n::text(font, &msg, px + 28.0, py + 400.0, 13.0, col);
+        l10n::text(font, &msg, lx, layout.status_y, 13.0, col);
 
         // 开始 / 退出
-        let start_r = (px + 120.0, py + 424.0, 280.0, 54.0);
-        let quit_r = (px + 420.0, py + 424.0, 160.0, 54.0);
+        let start_r = layout.start_r;
+        let quit_r = layout.quit_r;
         let start = button(
             font,
             start_r,
@@ -1449,6 +1472,36 @@ mod tests {
     #[test]
     fn generated_filename_carries_seed() {
         assert_eq!(gen_map_filename(1_700_000_000, 42), "gen_1700000000-seed42.toml");
+    }
+
+    #[test]
+    fn test_ai_level_rookie_cycle_and_default() {
+        assert_eq!(AiLevel::Rookie.cli(), "rookie");
+        assert_eq!(AiLevel::Rookie.label(true), "新手");
+        assert_eq!(AiLevel::Rookie.label(false), "ROOKIE");
+        assert_eq!(AiLevel::Rookie.cycle(), AiLevel::Weak);
+        assert_eq!(AiLevel::Weak.cycle(), AiLevel::Medium);
+        assert_eq!(AiLevel::Medium.cycle(), AiLevel::Master);
+        assert_eq!(AiLevel::Master.cycle(), AiLevel::Rookie);
+        assert_eq!(DEFAULT_AI_LEVEL, AiLevel::Rookie);
+        assert_eq!(default_launch().ai_level, AiLevel::Rookie);
+    }
+
+    /// 表单布局防重叠：5 行（种子已移除）→ 端口 → 日志 → 默认规则/状态 → 按钮，
+    /// 且状态行与按钮都在面板内。
+    #[test]
+    fn test_menu_layout_has_no_log_status_overlap() {
+        let l = menu_layout();
+        assert_eq!(FORM_ROWS, 5, "地图/模式/对手/我的席位/初始速度，种子不展示");
+        assert!(l.port_y >= l.first_row_y + FORM_ROWS as f32 * l.row_h);
+        assert!(l.log_y > l.port_y, "日志在端口下方");
+        let log_bottom = l.log_y + 24.0 + 4.0;
+        let status_top = l.status_y - 16.0;
+        assert!(status_top >= log_bottom, "默认规则/状态行不能压住日志行");
+        assert!(l.status_y + 4.0 <= l.start_r.1, "默认规则/状态行不能压住按钮");
+        assert!(l.start_r.1 + l.start_r.3 <= l.panel.1 + l.panel.3, "按钮在面板内");
+        assert!(l.quit_r.1 + l.quit_r.3 <= l.panel.1 + l.panel.3, "退出按钮在面板内");
+        assert!(l.status_y + 4.0 <= l.panel.1 + l.panel.3, "状态行在面板内");
     }
 
     // ---- 配置表单（Task 3）----------------------------------------------

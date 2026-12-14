@@ -60,6 +60,9 @@ python3 scripts/run_multi_matches.py --seeds 111 112 --level medium
 # 跨档对比：席位 0 弱 vs 席位 1 大师
 python3 scripts/run_multi_matches.py --seeds 121 122 --level0 weak --level1 master
 
+# 新手 vs 弱（新手档 2026-12-14 新增）
+python3 scripts/run_multi_matches.py --seeds 131 132 --level0 rookie --level1 weak
+
 # 官方 AI vs Python 示例（只测连通性/跨语言路径）
 python3 scripts/run_multi_matches.py --seeds 131 --opponent python
 
@@ -76,7 +79,7 @@ python3 scripts/run_multi_matches.py --seeds 141 142 --speed 0 --jobs 2
 | `--ticks` | `24000` | 宿主 tick 上限（引擎软超时也是 24000） |
 | `--map` | `field_96` | `data/maps/<name>.toml` 的 name |
 | `--speed` | `20` | 实时倍速；`0` = `--fast` 不限速 |
-| `--level` | `weak` | 两边官方 AI 等级：`weak/medium/master` |
+| `--level` | `weak` | 两边官方 AI 等级：`rookie/weak/medium/master` |
 | `--level0` / `--level1` | — | 分别覆盖两席等级（跨档对比） |
 | `--opponent` | `official` | 席位 1 用 `official` 或 `python` |
 | `--tag` | `batch` | 输出目录前缀 |

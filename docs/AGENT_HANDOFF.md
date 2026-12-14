@@ -526,3 +526,59 @@ data/maps/*
   替身 Bot 目前固定坐 1v1 的真人席位（1），客户端旁观席位 8。
 - 与多席位已合并：启动器同时有「模式」与「我的席位」两行；`prepare_game` 用
   `mode.seats()/teams()/human_slot()` 拼宿主与握手，LLM 分支只覆盖席位号与旁观角色。
+
+---
+
+## 14. 2026-12-14 降低真人 vs NPC 难度（A+B）
+
+**设计/计划**：`docs/superpowers/specs/2026-12-14-lower-ai-difficulty-design.md`、
+`docs/superpowers/plans/2026-12-14-lower-ai-difficulty-implementation.md`。
+
+**状态**：实现完成，分支 `lower-ai-difficulty`（按项目规则**未 commit**，待用户提交）。
+**版本**：engine **0.25.0**；protocol / `LOG_FORMAT` / 世界哈希域 / `ruleset_hash` /
+`MAPGEN_VERSION` 均未变。
+
+**改动**：
+- **新手 AI 档**（`AiLevel::Rookie`，CLI `rookie`，菜单默认，循环 新手→弱→中→大师）：
+  两座电厂（不建第三座冗余）、1 台矿车、核心建造序后只出步兵；首波延迟 4800 tick
+  （4 分钟），之后每 900 tick（45 秒）派最多 2 个**尚未派出过**的陆军（`sent_wave`
+  记录 id）；不扩建、低电不自动补电厂；目标选择同弱版（最近实体）。
+- **移动中还击**（`combat.rs`）：有武器且无攻击目标的移动单位也能自动索敌并开火，
+  只开火、不站桩、不追击、**不打断 `move_target`**；目标死亡/走出射程只清
+  `attack_target`/`auto_attack`；`apply_damage` 与 `apply_sell`（`economy/repair.rs`）
+  对 `auto_attack` 单位不清 `move_target`。
+  `test_auto_acquire_respects_orders_and_tie_break` 更名为
+  `test_auto_acquire_keeps_move_orders_and_tie_break` 并更新口径。
+- **客户端**：`S` = `Stop`；`Ctrl+A` = 全选己方带武器单位；双击己方单位/非生产建筑 =
+  选中屏幕内同类（双击生产建筑仍设主生产建筑）。**右键保持不变**（左键选中/下令，
+  右键取消）——用户明确要求。测试里加了 `now_secs()` 时间源（`#[cfg(test)]` 返回 0，
+  避免 macroquad 未初始化时 `get_time()` panic）。
+
+**验证**：
+- `cargo test --workspace 2>&1 | grep -E "^test result|FAILED|error\["` 全绿。
+- `cargo build --release --workspace` 成功（宿主/Bot 握手 engine_version 一致）。
+- `scripts/run_multi_matches.py --seeds 1..10 --level0 rookie --level1 weak`：
+  弱版 **10/10** 胜，全部约 8234–8351 tick 击溃（无超时/卡死）。
+- 独立代码审查（fresh-context subagent）：0 Critical / 1 Important（`apply_sell`
+  清移动中还击单位的 `move_target`，已修并补测）/ 5 Minor（见会话记录，未修）。
+
+**已知取舍**：
+- 未做方案 C（AI 收入/伤害/生产倍率让分）、未做集结点（`SetRally` 仍为空操作）。
+- 新手不重建/不维修（与所有档一致）；只出步兵后车厂只用于第一台矿车。
+- 移动中还击是全局规则（AI 也受益），但 AI 主要用显式 `Attack`，实际主要帮到真人。
+- 20 seed 抽样未跑；10 seed 已足以确认新手明显弱于弱版（可选继续抽样）。
+
+---
+
+## 15. 2026-12-14 启动器表单优化
+
+- **种子行从界面移除**：`run()` 仍每次启动 `random_seed()`，传给宿主、随机地图生成与
+  日志路径；实际 seed 仍保留在 `out/matches/<时间>-seed<种子>.ndjson` 与
+  `data/maps/gen_<时间>-seed<种子>.toml` 文件名里。菜单里随机地图标签改为
+  「每次随机生成」，日志占位改 `<随机>`。
+- **布局抽成 `menu_layout()` / `FORM_ROWS = 5`**（`crates/client/src/menu.rs`）：
+  5 行表单（地图 / 模式 / 对手 / 我的席位 / 初始速度）→ 端口 → 日志 → 默认规则/错误行
+  → 开始/退出按钮；面板高 508。修复默认规则行与日志行重叠（旧：状态 y=py+400 与
+  日志基线 y=504 重叠）。
+- 单测 `test_menu_layout_has_no_log_status_overlap` 锁住日志/状态/按钮/面板不重叠。
+- 验证：`cargo test -p client` 73 passed；`cargo build --release -p client` 通过。

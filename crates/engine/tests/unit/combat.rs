@@ -283,16 +283,22 @@ fn test_idle_unit_auto_acquires_and_fires() {
     assert_eq!(u.pos_x, Fixed(1 * COORD_SCALE), "站位不变");
 }
 
-/// 自动索敌的边界：**移动指令优先**（不打断玩家走路）、**显式目标不被覆盖**、
-/// 等距取最小 id（确定性）。
+/// 自动索敌的边界：**移动指令不被覆盖**（移动中可还击但保留移动）、
+/// **显式目标不被覆盖**、等距取最小 id（确定性）。
 #[test]
-fn test_auto_acquire_respects_orders_and_tie_break() {
+fn test_auto_acquire_keeps_move_orders_and_tie_break() {
     let r = rules();
-    // 有移动指令 → 不自动索敌。
+    // 有移动指令 → 仍然自动索敌/开火，但**不打断移动**。
     let mut w = world(vec![ent(1, 0, 1, 1, 1, 100), ent(2, 1, 2, 3, 1, 1000)]);
     w.entities.get_mut(&1).unwrap().move_target = Some(GridPos { x: 0, y: 7 });
     tick_combat(&mut w, &r);
-    assert_eq!(w.entities[&1].attack_target, None, "移动中的单位不被自动索敌打断");
+    assert_eq!(w.entities[&1].attack_target, Some(2), "移动中的单位也可以自动索敌");
+    assert_eq!(
+        w.entities[&1].move_target,
+        Some(GridPos { x: 0, y: 7 }),
+        "自动索敌不打断移动"
+    );
+    assert!(w.entities[&2].hp < 1_000, "移动中同 tick 还击");
 
     // 已有显式攻击目标 → 不覆盖。
     let mut w = world(vec![
@@ -312,6 +318,64 @@ fn test_auto_acquire_respects_orders_and_tie_break() {
     ]);
     tick_combat(&mut w, &r);
     assert_eq!(w.entities[&1].attack_target, Some(2), "等距取最小 EntityId");
+}
+
+/// 移动中的单位也能还击：有武器 + 正在移动 + 无攻击目标 → 锁定射程内敌人并开火，
+/// **不打断移动**（位置继续朝 move_target 前进，`auto_attack` 标记为守备目标）。
+#[test]
+fn test_moving_unit_fires_while_moving_and_keeps_move_order() {
+    let r = rules();
+    let mut w = world(vec![ent(1, 0, GUNNER, 0, 0, 100), ent(2, 1, DUCK, 2, 0, 1_000)]);
+    w.entities.get_mut(&1).unwrap().move_target = Some(GridPos { x: 7, y: 0 });
+    let mut e = Engine::new_with_world(EngineConfig::default(), w, map(), r)
+        .expect("预置世界应可开局");
+    e.step();
+    let u = &e.world().entities[&1];
+    assert_eq!(u.attack_target, Some(2), "移动中的单位也应自动索敌");
+    assert!(u.auto_attack, "标记为守备自动目标（不追击）");
+    assert_eq!(u.move_target, Some(GridPos { x: 7, y: 0 }), "自动索敌不得打断移动指令");
+    assert_eq!(u.pos_x, Fixed(COORD_SCALE), "移动照常推进（1 格/tick）");
+    assert_eq!(e.world().entities[&2].hp, 998, "移动中同 tick 开火（3 × 750‰ → 2）");
+}
+
+/// 移动中单位的自动目标死亡：只清攻击目标，保留移动指令（不被死亡清理取消）。
+#[test]
+fn test_moving_auto_target_death_keeps_move_order() {
+    let r = rules();
+    let mut w = world(vec![
+        ent(1, 0, GUNNER, 0, 0, 100),
+        ent(2, 1, DUCK, 2, 0, 500),
+        ent(3, 0, KILLER, 1, 0, 100),
+    ]);
+    w.entities.get_mut(&1).unwrap().move_target = Some(GridPos { x: 7, y: 0 });
+    // 模拟「上一 tick 已自动索敌」的移动中单位：显式标记 auto_attack。
+    w.entities.get_mut(&1).unwrap().attack_target = Some(2);
+    w.entities.get_mut(&1).unwrap().auto_attack = true;
+    w.entities.get_mut(&3).unwrap().attack_target = Some(2);
+    tick_combat(&mut w, &r);
+    assert!(!w.entities.contains_key(&2), "目标被击毁移除");
+    let u = &w.entities[&1];
+    assert_eq!(u.attack_target, None, "死亡清理清攻击目标");
+    assert_eq!(u.move_target, Some(GridPos { x: 7, y: 0 }), "移动指令必须保留");
+    assert!(!u.auto_attack, "自动目标标记清掉");
+}
+
+/// 移动中单位的目标走出射程：放弃目标但保留移动指令（不追击、不站桩）。
+#[test]
+fn test_moving_auto_target_out_of_range_keeps_move_order() {
+    let r = rules();
+    let mut w = world(vec![ent(1, 0, GUNNER, 0, 0, 100), ent(2, 1, DUCK, 2, 0, 1_000)]);
+    w.entities.get_mut(&1).unwrap().move_target = Some(GridPos { x: 7, y: 0 });
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&1].attack_target, Some(2), "首 tick 射程内锁定");
+    // 敌人走出射程（距离 5 > 2）。
+    w.entities.get_mut(&2).unwrap().pos_x = Fixed(5 * COORD_SCALE);
+    tick_combat(&mut w, &r);
+    let u = &w.entities[&1];
+    assert_eq!(u.attack_target, None, "目标走出射程 → 放弃（不追击）");
+    assert!(!u.auto_attack, "自动目标标记清掉");
+    assert_eq!(u.move_target, Some(GridPos { x: 7, y: 0 }), "移动指令必须保留");
+    assert_eq!(u.pos_x, Fixed(0), "tick_combat 不移动；位置由 step_movement 负责");
 }
 
 /// 围攻：多个单位打同一目标 → 各自领**不同**的外围槽位，且不站进目标占地。
