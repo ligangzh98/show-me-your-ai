@@ -626,3 +626,18 @@ fn test_can_place_out_of_bounds_and_unknown_item() {
         .expect_err("未知条目必须拒绝");
     assert!(matches!(err, PlaceError::UnknownItem { .. }), "应为 UnknownItem，得到 {err:?}");
 }
+
+// ===========================================================================
+// to_toml：导出后回读必须与原图等价
+// ===========================================================================
+
+#[test]
+fn to_toml_round_trip_preserves_map_hash() {
+    for text in [DUEL_64_TOML, FIELD_96_TOML] {
+        let m = MapData::from_toml(text).expect("内置图可加载");
+        let again = MapData::from_toml(&m.to_toml("roundtrip"))
+            .expect("to_toml 输出必须能被 from_toml 读回");
+        assert_eq!(again, m);
+        assert_eq!(again.hash(), m.hash());
+    }
+}

@@ -50,7 +50,7 @@ pub struct MapData {
 }
 
 /// 初始实体（地图自带，创建世界时成批放入）。
-#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitialEntity {
     /// 归属席位。
@@ -369,10 +369,41 @@ impl MapData {
         blake3::hash(&out).to_hex().to_string()
     }
 
+    /// 导出为 `from_toml` 可回读的 TOML（`name` 仅人读；`from_toml` 不消费）。
+    pub fn to_toml(&self, name: &str) -> String {
+        fn rows(data: &[u32], w: usize) -> Vec<Vec<u32>> {
+            data.chunks(w).map(|c| c.to_vec()).collect()
+        }
+        #[derive(serde::Serialize)]
+        struct Out<'a> {
+            name: &'a str,
+            w: u32,
+            h: u32,
+            walk: Vec<Vec<u32>>,
+            build: Vec<Vec<u32>>,
+            ore: Vec<Vec<u32>>,
+            ore_regen_per_tick: u32,
+            initial: &'a [InitialEntity],
+        }
+        let walk: Vec<u32> = self.walk.iter().map(|&v| v as u32).collect();
+        let build: Vec<u32> = self.build.iter().map(|&v| v as u32).collect();
+        let w = self.w as usize;
+        toml::to_string(&Out {
+            name,
+            w: self.w,
+            h: self.h,
+            walk: rows(&walk, w),
+            build: rows(&build, w),
+            ore: rows(&self.ore, w),
+            ore_regen_per_tick: self.ore_regen_per_tick,
+            initial: &self.initial,
+        })
+        .expect("MapData 只含可序列化字段")
+    }
+
     /// 从 TOML 文本加载地图定义（**不含规则校验**——加载后必须走
     /// [`validate_map`] 才能开局）。层为行主序嵌套数组（h 行 × w 列）。
-    pub fn from_toml(text: &str) -> Result<MapData, MapError> {
-        let f: MapFile = toml::from_str(text).map_err(|e| MapError::Parse(e.to_string()))?;
+    pub fn from_toml(text: &str) -> Result<MapData, MapError> {        let f: MapFile = toml::from_str(text).map_err(|e| MapError::Parse(e.to_string()))?;
         if f.w == 0 || f.h == 0 {
             return Err(MapError::InvalidDimensions { w: f.w, h: f.h });
         }
