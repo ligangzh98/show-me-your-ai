@@ -1045,23 +1045,44 @@ def check_endpoint(base_url, model, api_key, timeout_list=5.0, timeout_chat=10.0
             "error": "补全请求失败：%s" % err,
             "hint": "检查模型名/参数；部分端点不支持 chat/completions",
         }
-    content = ""
-    try:
-        content = obj["choices"][0]["message"]["content"]
-    except Exception:  # noqa: BLE001
+    content, cerr = extract_content(obj)
+    if cerr:
         return {
             "ok": False,
             "step": "chat_json",
-            "error": "响应缺少 choices[0].message.content",
+            "error": cerr,
             "hint": "端点不是 OpenAI 兼容格式",
         }
     obj2 = _extract_json_obj(content)
     if not isinstance(obj2, dict) or "ok" not in obj2:
+        snippet = (content or "").strip().replace("\n", " ")[:80]
+        thinking = ("reasoner" in chosen.lower()) or ("r1" in chosen.lower())
+        # 端点上如果有非思考模型，直接点名推荐。
+        alt = next(
+            (
+                i
+                for i in ids
+                if "reasoner" not in i.lower()
+                and "thinking" not in i.lower()
+                and "r1" not in i.lower()
+            ),
+            None,
+        )
+        if not snippet:
+            error = "模型返回了空 content（thinking 模型把 token 用在思考上了）"
+            hint = (
+                ("换成 %s，或在端点侧关掉思考" % alt)
+                if (thinking and alt)
+                else "换成非思考模型，或在端点侧关掉思考"
+            )
+        else:
+            error = "模型没有按约定返回 JSON；返回内容前 80 字：%s" % snippet
+            hint = "换成 instruct 模型；若内容是 HTML，说明被反向代理/网关替换了响应"
         return {
             "ok": False,
             "step": "chat_json",
-            "error": "模型没有按约定返回 JSON（可能返回了 HTML 或闲聊）",
-            "hint": "换一个 instruct 模型，或检查是否被反向代理替换了响应",
+            "error": error,
+            "hint": hint,
         }
     return {
         "ok": True,
@@ -1105,7 +1126,8 @@ class _FakeHandler(BaseHTTPRequestHandler):
             body = srv.chat_body(srv.calls)
         else:
             body = srv.chat_body
-        self._send(200, json.dumps({"choices": [{"message": {"content": body}}]}))
+        message = body if isinstance(body, dict) else {"content": body}
+        self._send(200, json.dumps({"choices": [{"message": message}]}))
 
     def log_message(self, *args):  # 安静
         pass

@@ -229,6 +229,36 @@ def selftest():
     finally:
         srv.shutdown()
 
+    # thinking 模型（content 空、内容在 reasoning_content）也能过检测
+    srv = commander.start_fake_openai(
+        models=["deepseek-reasoner"],
+        chat_body={"content": "", "reasoning_content": '思考…… {"ok":true}'},
+    )
+    try:
+        r = commander.check_endpoint(srv.base_url, "deepseek-reasoner", "")
+        assert r["ok"] is True, r
+    finally:
+        srv.shutdown()
+
+    # 真空 content：错误里要说清楚是 thinking 把 token 用光了
+    srv = commander.start_fake_openai(
+        models=["deepseek-reasoner", "deepseek-chat"], chat_body=""
+    )
+    try:
+        r = commander.check_endpoint(srv.base_url, "deepseek-reasoner", "")
+        assert r["ok"] is False and "空 content" in r["error"], r
+        assert "deepseek-chat" in r["hint"], r
+    finally:
+        srv.shutdown()
+
+    # HTML 页：错误里带返回内容片段，便于判断是网关替换
+    srv = commander.start_fake_openai(models=["m"], chat_body="<html>bad gateway</html>")
+    try:
+        r = commander.check_endpoint(srv.base_url, "m", "")
+        assert r["ok"] is False and "bad gateway" in r["error"], r
+    finally:
+        srv.shutdown()
+
     r = commander.check_endpoint("http://127.0.0.1:1/v1", "m", "", timeout_list=0.5)
     assert r["ok"] is False and r["step"] in ("models", "connect"), r
     print("selftest OK")
