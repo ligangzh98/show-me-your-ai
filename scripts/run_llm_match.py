@@ -162,7 +162,12 @@ def run_one(seed, args, base_url, model, tag):
     joined_host = "\n".join(host_lines)
     joined_bot = "\n".join(bot_lines)
     kicked = "踢" in joined_host or "踢" in joined_bot
-    commands = [ln for ln in bot_lines if re.match(r"\[T=\d+\]", ln.strip())]
+    # 「请求模型…」是进度行，不算一轮决策。
+    commands = [
+        ln
+        for ln in bot_lines
+        if re.match(r"\[T=\d+\]", ln.strip()) and "请求模型" not in ln
+    ]
     built = any("造" in ln for ln in commands)
     placed = any("放置" in ln for ln in commands)
     ticks = 0
@@ -227,6 +232,8 @@ def report(bot_lines):
                 first[name] = tick
         if "攻击" in text and first_attack is None:
             first_attack = tick
+        if "请求模型" in text:
+            continue
         if "本轮不动" in text:
             idle += 1
     return first, first_attack, idle, rounds

@@ -638,8 +638,8 @@ def _describe(kind, names):
     return op
 
 
-def state_line(tick, kinds, errors, names=None):
-    """stdout 一行摘要：本轮做了什么 / 被拒了什么。"""
+def state_line(tick, kinds, errors, names=None, elapsed=None):
+    """stdout 一行摘要：本轮做了什么 / 被拒了什么 / 模型花了多久。"""
     parts = [_describe(k, names) for k in kinds]
     if errors:
         head = "拒绝：" + "；".join(errors[:3])
@@ -648,7 +648,10 @@ def state_line(tick, kinds, errors, names=None):
         parts.append(head)
     if not parts:
         parts.append("本轮不动")
-    return "[T=%d] %s" % (tick, "；".join(parts))
+    prefix = "[T=%d] " % tick
+    if elapsed is not None:
+        prefix += "(%.1fs) " % elapsed
+    return prefix + "；".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -656,11 +659,11 @@ def state_line(tick, kinds, errors, names=None):
 # ---------------------------------------------------------------------------
 
 
-def call_model(base_url, model, api_key, messages, timeout=15.0):
+def call_model(base_url, model, api_key, messages, timeout=60.0):
     """调 `/chat/completions`；返回 `(content, error)`（error 非空即失败）。"""
     url = base_url.rstrip("/") + "/chat/completions"
     body = json.dumps(
-        {"model": model, "messages": messages, "temperature": 0, "max_tokens": 700}
+        {"model": model, "messages": messages, "temperature": 0, "max_tokens": 512}
     ).encode("utf-8")
     req = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"}
@@ -830,7 +833,17 @@ def run(args):
             last_tick = obs["tick"]
             digest = build_digest(obs, rules, walk, history, (w, h))
             msgs = render_prompt(digest, rules)
-            content, err = call_model(args.base_url, args.model, key, msgs)
+            # 本地大模型一轮可能十几秒：先给一行「在等模型」，别让面板看着像死了。
+            print("[T=%d] 请求模型…" % last_tick, flush=True)
+            started_call = time.time()
+            content, err = call_model(
+                args.base_url,
+                args.model,
+                key,
+                msgs,
+                timeout=float(getattr(args, "timeout", 60.0)),
+            )
+            elapsed = time.time() - started_call
             errors = []
             kinds = []
             if err:
@@ -857,7 +870,7 @@ def run(args):
                 policy.ok()
             for kind in kinds:
                 link.q.put(kind)
-            line = state_line(last_tick, kinds, errors, names)
+            line = state_line(last_tick, kinds, errors, names, elapsed=elapsed)
             print(line, flush=True)
             history.append(line)
             history = history[-6:]

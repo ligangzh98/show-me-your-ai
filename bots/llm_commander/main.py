@@ -220,6 +220,12 @@ def build_parser():
     ap.add_argument("--meta", default="", help="宿主落盘的握手元数据 *.handshake.json")
     ap.add_argument("--map", default="data/maps/field_96.toml", help="地图 TOML（读规则/地形）")
     ap.add_argument("--cadence", type=int, default=3, help="决策节奏（秒/轮）")
+    ap.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="单轮模型请求超时秒数（本地大模型建议 60+）",
+    )
     ap.add_argument("--log", default="", help="完整日志路径（prompt 摘要/响应/指令）")
     ap.add_argument("--base-url", default="http://127.0.0.1:11434/v1", help="OpenAI 兼容端点")
     ap.add_argument("--model", default="", help="模型名")

@@ -1630,7 +1630,9 @@ async fn run(
         if cfg.llm.is_some() {
             let lines = net.ai_lines.lock().expect("ai lines");
             let dead = net.ai_dead.lock().expect("ai dead");
-            let finished = net.end.lock().map(|e| e.is_some()).unwrap_or(false);
+            // 注意：`end_guard` 已在上面持锁到本帧结束，这里**不能**再锁一次
+            // （std::sync::Mutex 不可重入 → 会当场死锁，表现为窗口卡在启动画面）。
+            let finished = end_guard.is_some();
             ui::draw_ai_panel(
                 ui::ai_panel_state(&lines, ui::panel_dead(dead.as_deref(), finished), true),
                 lang,
