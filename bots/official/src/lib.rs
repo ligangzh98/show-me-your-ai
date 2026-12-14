@@ -143,8 +143,8 @@ const PUSH_REFRESH: u64 = 250;
 const EXPAND_FUNDS: i64 = 2_500;
 /// 扩建前的安全队容：早期先保证能防守，再花钱扩产能。
 const EXPAND_MIN_ARMY: u64 = 5;
-/// 大师第二车厂更贵：等部队再大一点才上，避免花 2000 拖空正面。
-const EXPAND_FACTORY2_ARMY: u64 = 12;
+/// 大师第二车厂更贵：至少有 6 个陆军后才上，兼顾早期防守与中期产能。
+const EXPAND_FACTORY2_ARMY: u64 = 6;
 /// 部署重试间隔（tick；部署被地形拒时重试）。
 const DEPLOY_RETRY: u64 = 40;
 
@@ -390,7 +390,7 @@ impl OfficialBot {
         let (candidate, demand) = if counts.get(BARRACKS) < cap_b {
             (BARRACKS, 30)
         } else if counts.get(WAR_FACTORY) < cap_f {
-            // 大师第二车厂要等陆军更大；中档没有第二车厂。
+            // 大师第二车厂至少等陆军 6 个；中档没有第二车厂。
             if self.level == AiLevel::Master
                 && counts.get(WAR_FACTORY) >= 1
                 && army < EXPAND_FACTORY2_ARMY
@@ -894,6 +894,67 @@ mod tests {
         assert!(
             cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == POWER_PLANT)),
             "扩建会顶穿供电时应先补电厂：{cmds:?}"
+        );
+    }
+
+    /// 大师第二车厂要等陆军 6 个；中档不会走到第二车厂分支。
+    #[test]
+    fn master_second_factory_waits_for_six_army_units() {
+        let view = |id: u64, kind: u32| EntityView {
+            id,
+            owner: 0,
+            kind,
+            pos_x: 10 * COORD_SCALE,
+            pos_y: 10 * COORD_SCALE,
+            hp: 1000,
+            repairing: false,
+            primary: false,
+            constructing: None,
+        };
+        let observation = |army_size: usize| {
+            let mut entities = vec![
+                view(0, CONYARD),
+                view(1, POWER_PLANT),
+                view(2, POWER_PLANT),
+                view(3, POWER_PLANT),
+                view(4, REFINERY),
+                view(5, BARRACKS),
+                view(6, BARRACKS),
+                view(7, WAR_FACTORY),
+            ];
+            entities.extend((0..army_size).map(|i| view(8 + i as u64, INFANTRY)));
+            Observation {
+                tick: 8000,
+                you: 0,
+                entities,
+                economy: EconomySummary {
+                    funds: 5_000,
+                    power_supply: 300,
+                    power_demand: 180,
+                },
+                production: vec![QueueItemView {
+                    item: INFANTRY,
+                    category: ProductionCategory::Infantry,
+                    progress: 1,
+                    total: 200_000,
+                }],
+                pending_placement: Vec::new(),
+                ore: Vec::new(),
+                spectator_economy: None,
+                end_state: None,
+                delta: None,
+            }
+        };
+        let mut bot = OfficialBot::with_level(0, AiLevel::Master);
+        assert_eq!(
+            bot.next_expansion(&observation(5), &own_counts(&observation(5), 0), false, false),
+            None,
+            "5 个陆军时不应扩第二车厂"
+        );
+        assert_eq!(
+            bot.next_expansion(&observation(6), &own_counts(&observation(6), 0), false, false),
+            Some((WAR_FACTORY, 2)),
+            "6 个陆军且资金充裕时可扩第二车厂"
         );
     }
 
