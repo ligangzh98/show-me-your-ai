@@ -429,3 +429,25 @@ data/maps/*
 
 **已解除**：设计已批准（2026-12-12）、实现计划已执行完毕、分支已合并（`023218a`）、工作树已清理。
 下一步由用户决定：人工验收 → 或开 M4 / 债务清理（届时重新走 brainstorming → writing-plans）。
+
+---
+
+## 11. 2026-12-14 地图：像素化地形 + 随机生成
+
+**设计/计划**：`docs/superpowers/specs/2026-12-14-pixel-terrain-and-mapgen-design.md`、
+`docs/superpowers/plans/2026-12-14-pixel-terrain-and-mapgen-implementation.md`（Native 执行，任务级 TDD）。
+
+**已拍板**
+- 视觉走「连续地形 + 像素化」：地面绘制阶段整体套自定义材质，量化到 `art::TERRAIN_PALETTE`（26 色）
+  + 4×4 Bayer 抖动；不做 tile 资产（`style-bible §6` 已修订）。
+- 随机图由引擎内 `mapgen` 生成：全整数、`(MAPGEN_VERSION, MapGenParams)` 决定性、180° 点对称、
+  2 格边框、按 seed 取 94 分位定岩地、3 块矿田/半区、两席 MCV 镜像、出生点连通性重试（≤8 次）。
+- 菜单地图列表末尾新增「随机地图」：开局时生成 `data/maps/gen_<unix>-seed<seed>.toml`；
+  `scan_maps()` 过滤 `gen_` 前缀，避免污染可选列表。
+
+**约束与债务**
+- **`MAPGEN_VERSION` 升级 = 回放破坏性变更**（旧 seed 不再得到同一张图）。改噪声/阈值/矿田/出生点必须 +1。
+- 随机图落盘目录必须是 `data/maps/`（`load_data` 靠 `parent().parent()` 找 `factions/first.toml`）。
+- `data/maps/gen_*.toml` 目前只增不减，需要后续按对局日志存活期清理（未实现）。
+- 地形材质双后端（MSL/GLSL）；本机实测走 OpenGL 分支，Metal 分支未在真机验证。
+- 随机图第一版无内部水体（`MapData` 无水域层），内部障碍一律按岩地渲染。
