@@ -129,6 +129,21 @@ def selftest():
     assert kinds[1] == {"Mine": {"units": [5], "target": None}}
     assert kinds[2] == {"Attack": {"units": [5], "target": 77}}
     assert kinds[3] == {"Place": {"item": 6, "at": {"x": 30, "y": 40}}}
+
+    # ---- 失败策略与摘要行（Task 10）----
+    policy = commander.FailurePolicy(3)
+    assert [policy.fail("x") for _ in range(2)] == [False, False]
+    assert policy.fail("x") is True
+    policy2 = commander.FailurePolicy(3)
+    policy2.fail("x")
+    policy2.ok()
+    assert policy2.fail("x") is False
+
+    names = commander.id_to_name(rules)
+    line = commander.state_line(1234, [protocol.kind_build(3)], [], names)
+    assert "造" in line and "power_plant" in line, line
+    line = commander.state_line(1240, [], ["未知条目：'foo'"], names)
+    assert "拒绝" in line and "foo" in line, line
     print("selftest OK")
     return 0
 

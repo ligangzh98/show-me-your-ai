@@ -6,6 +6,11 @@
 import ast
 import json
 import pathlib
+import queue
+import socket
+import threading
+import time
+import urllib.request
 
 import protocol
 
@@ -558,3 +563,294 @@ def render_prompt(digest, rules):
             "content": "当前战场如下。请给出本轮指令（JSON）：\n\n" + digest,
         },
     ]
+
+
+# ---------------------------------------------------------------------------
+# 失败策略 / 摘要行
+# ---------------------------------------------------------------------------
+
+
+class FailurePolicy:
+    """连续失败计数：成功一次清零，连续 N 次返回 True（该退出）。"""
+
+    def __init__(self, max_consecutive=3):
+        self.max_consecutive = max_consecutive
+        self.consecutive = 0
+
+    def ok(self):
+        self.consecutive = 0
+
+    def fail(self, reason=""):
+        self.consecutive += 1
+        return self.consecutive >= self.max_consecutive
+
+
+def _names(names, item_id):
+    if names is None:
+        return "#%s" % item_id
+    return names.get(item_id, "#%s" % item_id)
+
+
+def _describe(kind, names):
+    """协议 kind → 一句人话（stdout 摘要 / 日志）。"""
+    (op, body), = kind.items()
+    if op == "Build":
+        return "造 %s" % _names(names, body["item"])
+    if op == "Place":
+        at = body["at"]
+        return "放置 %s@(%d,%d)" % (_names(names, body["item"]), at["x"], at["y"])
+    if op == "Train":
+        return "出 %s" % _names(names, body["item"])
+    if op == "Mine":
+        return "采矿 ×%d" % len(body["units"])
+    if op == "Move":
+        to = body["to"]
+        return "移动 ×%d→(%d,%d)" % (len(body["units"]), to["x"], to["y"])
+    if op == "Attack":
+        return "攻击 ×%d→#%s" % (len(body["units"]), body["target"])
+    if op == "Stop":
+        return "停止 ×%d" % len(body["units"])
+    if op == "Deploy":
+        return "部署 #%s" % body["unit"]
+    if op == "CancelDeploy":
+        return "取消部署 #%s" % body["unit"]
+    if op == "Repair":
+        return "维修 #%s%s" % (body["building"], "" if body.get("on") else "（停）")
+    if op == "Sell":
+        return "出售 #%s" % body["building"]
+    if op == "SetPrimaryProducer":
+        return "主厂 #%s" % body["building"]
+    return op
+
+
+def state_line(tick, kinds, errors, names=None):
+    """stdout 一行摘要：本轮做了什么 / 被拒了什么。"""
+    parts = [_describe(k, names) for k in kinds]
+    if errors:
+        head = "拒绝：" + "；".join(errors[:3])
+        if len(errors) > 3:
+            head += " 等 %d 条" % len(errors)
+        parts.append(head)
+    if not parts:
+        parts.append("本轮不动")
+    return "[T=%d] %s" % (tick, "；".join(parts))
+
+
+# ---------------------------------------------------------------------------
+# HTTP（OpenAI 兼容）
+# ---------------------------------------------------------------------------
+
+
+def call_model(base_url, model, api_key, messages, timeout=15.0):
+    """调 `/chat/completions`；返回 `(content, error)`（error 非空即失败）。"""
+    url = base_url.rstrip("/") + "/chat/completions"
+    body = json.dumps(
+        {"model": model, "messages": messages, "temperature": 0, "max_tokens": 700}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"}
+    )
+    if api_key:
+        req.add_header("Authorization", "Bearer " + api_key)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except Exception as exc:  # noqa: BLE001 - 端点不可信，一切异常都是「失败」
+        return "", "请求失败：%s" % exc
+    try:
+        obj = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return "", "端点返回的不是 JSON（可能不是 OpenAI 兼容端点）"
+    try:
+        return obj["choices"][0]["message"]["content"], ""
+    except Exception:  # noqa: BLE001
+        return "", "响应缺少 choices[0].message.content"
+
+
+# ---------------------------------------------------------------------------
+# 连接（读线程常驻排空 socket + 决策线程按节奏产出）
+# ---------------------------------------------------------------------------
+
+
+class Link:
+    """与宿主的连接：读线程独占 socket，决策线程只往队列里放指令。"""
+
+    def __init__(self, sock, hs, slot):
+        self.sock = sock
+        self.hs = hs
+        self.slot = slot
+        self.q = queue.Queue()
+        self.lock = threading.Lock()
+        self.latest = None
+        self.tick = 0
+        self.seq = 0
+        self.closed = False
+        self.thread = threading.Thread(target=self._read_loop, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def snapshot(self):
+        with self.lock:
+            return self.latest
+
+    def _flush(self):
+        while True:
+            try:
+                kind = self.q.get_nowait()
+            except queue.Empty:
+                return
+            self.seq += 1
+            cmd = {
+                "player": self.slot,
+                "seq": self.seq,
+                "tick": self.tick,
+                "kind": kind,
+            }
+            try:
+                self.sock.sendall((protocol.encode_line(cmd) + "\n").encode("utf-8"))
+            except OSError:
+                self.closed = True
+                return
+
+    def _read_loop(self):
+        buf = b""
+        try:
+            self.sock.settimeout(0.05)
+        except OSError:
+            self.closed = True
+            return
+        while not self.closed:
+            self._flush()
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if not line.strip():
+                    continue
+                try:
+                    obs = protocol.decode_observation(
+                        protocol.decode_line(line.decode("utf-8")), self.hs
+                    )
+                except Exception:  # noqa: BLE001 - 坏帧只丢这一帧
+                    continue
+                with self.lock:
+                    self.latest = obs
+                    self.tick = obs["tick"]
+        self.closed = True
+
+
+def handshake(sock, slot, meta):
+    """先发本地握手 → 收宿主回执 → 逐字段核对（与 python_miner 同口径）。"""
+    hs = dict(meta)
+    hs["slot"] = slot
+    hs["role"] = "Player"
+    sock.sendall((protocol.encode_line(hs) + "\n").encode("utf-8"))
+    f = sock.makefile("r", encoding="utf-8")
+    line = f.readline()
+    if not line:
+        raise RuntimeError("宿主未回握手即关闭")
+    remote = protocol.decode_handshake(protocol.decode_line(line))
+    protocol.verify_handshake(hs, remote)
+    return hs
+
+
+# ---------------------------------------------------------------------------
+# 主循环
+# ---------------------------------------------------------------------------
+
+
+def _log(path, text):
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(text.rstrip() + "\n")
+    except OSError:
+        pass
+
+
+def run(args):
+    """棋盘循环：每 `cadence` 秒问一次模型，把指令交给读线程发出。"""
+    if not args.meta:
+        print("[llm] 需要 --meta <host>.handshake.json", flush=True)
+        return 2
+    if not args.model:
+        print("[llm] 需要 --model <模型名>", flush=True)
+        return 2
+
+    meta = protocol.load_meta(args.meta, args.slot)
+    sock = socket.create_connection(_addr(args.addr), timeout=30)
+    hs = handshake(sock, args.slot, meta)
+    print(
+        "[llm] 握手通过：coord_scale=%d hp_scale=%d money_scale=%d tick_hz=%d"
+        % (hs["coord_scale"], hs["hp_scale"], hs["money_scale"], hs["tick_hz"]),
+        flush=True,
+    )
+
+    rules = load_rules(args.map)
+    w, h, walk = load_walk(args.map)
+    names = id_to_name(rules)
+    link = Link(sock, hs, args.slot)
+    link.start()
+
+    policy = FailurePolicy(3)
+    history = []
+    last_tick = -1
+    key = protocol.api_key_from_env()
+
+    while not link.closed:
+        started = time.time()
+        obs = link.snapshot()
+        if obs is not None and obs["tick"] != last_tick:
+            last_tick = obs["tick"]
+            digest = build_digest(obs, rules, walk, history, (w, h))
+            msgs = render_prompt(digest, rules)
+            content, err = call_model(args.base_url, args.model, key, msgs)
+            errors = []
+            kinds = []
+            if err:
+                errors.append(err)
+                _log(
+                    args.log,
+                    "== tick %d ==\nERR %s\nPROMPT\n%s\n"
+                    % (last_tick, err, digest[:4000]),
+                )
+            else:
+                cmds, perrs = parse_model_output(content)
+                kinds, verrs = validate_commands(cmds, obs, rules, (w, h))
+                errors = perrs + verrs
+                _log(
+                    args.log,
+                    "== tick %d ==\nPROMPT\n%s\nRESPONSE\n%s\nKINDS %s\nERRORS %s\n"
+                    % (last_tick, digest[:4000], content[:4000], kinds, errors),
+                )
+            if errors and not kinds:
+                if policy.fail(errors[0]):
+                    print("[llm] AI 掉线：%s" % errors[0], flush=True)
+                    return 2
+            else:
+                policy.ok()
+            for kind in kinds:
+                link.q.put(kind)
+            line = state_line(last_tick, kinds, errors, names)
+            print(line, flush=True)
+            history.append(line)
+            history = history[-6:]
+        elapsed = time.time() - started
+        time.sleep(max(0.05, float(args.cadence) - elapsed))
+
+    print("[llm] 对端关闭，正常收尾", flush=True)
+    return 0
+
+
+def _addr(addr):
+    host, _, port = addr.rpartition(":")
+    return (host or "127.0.0.1", int(port))
