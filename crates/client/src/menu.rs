@@ -14,6 +14,7 @@ use macroquad::prelude::*;
 
 use crate::art;
 use crate::l10n::{self, Lang};
+use crate::llm::{validate_name, CheckState, LlmProfile};
 
 const PANEL: u32 = 0x14181c;
 const PANEL_DARK: u32 = 0x0c0e10;
@@ -87,6 +88,201 @@ impl AiLevel {
     }
 }
 
+/// 我的席位由谁操作（设计 §5.1）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MySeat {
+    /// 我自己玩（客户端坐席位 1 当玩家）。
+    Human,
+    /// 本地 AI 代打（客户端改为旁观，Bot 坐席位 1）。
+    LocalAi,
+}
+
+impl MySeat {
+    pub fn toggle(self) -> Self {
+        match self {
+            MySeat::Human => MySeat::LocalAi,
+            MySeat::LocalAi => MySeat::Human,
+        }
+    }
+
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (MySeat::Human, true) => "我自己",
+            (MySeat::Human, false) => "MYSELF",
+            (MySeat::LocalAi, true) => "本地 AI",
+            (MySeat::LocalAi, false) => "LOCAL AI",
+        }
+    }
+}
+
+/// 本地 AI 本局参数（档案是持久化的，这里是本次开局用到的快照）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmLaunch {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub cadence_secs: u64,
+    pub profile_name: Option<String>,
+}
+
+/// 配置表单字段（焦点 / 编辑寻址）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Field {
+    Name,
+    BaseUrl,
+    Model,
+    ApiKey,
+}
+
+/// 配置模态里的表单内容。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiForm {
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub remember_key: bool,
+    pub cadence_secs: u64,
+}
+
+impl Default for AiForm {
+    fn default() -> Self {
+        AiForm {
+            name: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            remember_key: true,
+            cadence_secs: 3,
+        }
+    }
+}
+
+impl AiForm {
+    /// 全新档案的默认值（地址预填 Ollama 本地默认，省一次输入）。
+    pub fn new_profile() -> Self {
+        AiForm { base_url: "http://127.0.0.1:11434/v1".to_string(), ..Default::default() }
+    }
+}
+
+/// 点「开始游戏」被拦下的原因（文案在界面层按语言映射）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlockReason {
+    NeedFields,
+    NeedCheck,
+    Checking,
+    CheckFailed,
+}
+
+fn field_slot(f: &mut AiForm, fld: Field) -> &mut String {
+    match fld {
+        Field::Name => &mut f.name,
+        Field::BaseUrl => &mut f.base_url,
+        Field::Model => &mut f.model,
+        Field::ApiKey => &mut f.api_key,
+    }
+}
+
+/// 读字段文本。
+pub fn field_text(f: &AiForm, fld: Field) -> &str {
+    match fld {
+        Field::Name => &f.name,
+        Field::BaseUrl => &f.base_url,
+        Field::Model => &f.model,
+        Field::ApiKey => &f.api_key,
+    }
+}
+
+/// 字段长度上限（按字符计）。
+pub fn field_limit(fld: Field) -> usize {
+    if fld == Field::Name {
+        24
+    } else {
+        200
+    }
+}
+
+/// 键入一个字符（控制字符丢弃；到上限即停）。
+pub fn apply_char(f: &mut AiForm, fld: Field, ch: char) {
+    if ch.is_control() {
+        return;
+    }
+    let limit = field_limit(fld);
+    let s = field_slot(f, fld);
+    if s.chars().count() < limit {
+        s.push(ch);
+    }
+}
+
+/// 退格一个字符（UTF-8 安全）。
+pub fn backspace(f: &mut AiForm, fld: Field) {
+    field_slot(f, fld).pop();
+}
+
+/// 粘贴：清洗控制字符后追加，超上限截断（**不写换行进配置**）。
+pub fn paste(f: &mut AiForm, fld: Field, text: &str) {
+    let limit = field_limit(fld);
+    let s = field_slot(f, fld);
+    for ch in text.chars().filter(|c| !c.is_control()) {
+        if s.chars().count() >= limit {
+            break;
+        }
+        s.push(ch);
+    }
+}
+
+/// 档案 → 表单。
+pub fn form_from_profile(p: &LlmProfile) -> AiForm {
+    AiForm {
+        name: p.name.clone(),
+        base_url: p.base_url.clone(),
+        model: p.model.clone(),
+        api_key: p.api_key.clone(),
+        remember_key: true,
+        cadence_secs: p.cadence_secs,
+    }
+}
+
+/// 表单 → 档案（只有勾了「记住密钥」才允许保存）。
+pub fn profile_from_form(f: &AiForm) -> Result<LlmProfile, String> {
+    if !f.remember_key {
+        return Err("未勾选「记住密钥」：本局临时使用，不保存".to_string());
+    }
+    let name = validate_name(&f.name)?;
+    let base_url = f.base_url.trim();
+    let model = f.model.trim();
+    if base_url.is_empty() {
+        return Err("地址不能为空".to_string());
+    }
+    if model.is_empty() {
+        return Err("模型名不能为空".to_string());
+    }
+    Ok(LlmProfile {
+        name,
+        base_url: base_url.to_string(),
+        model: model.to_string(),
+        api_key: f.api_key.clone(),
+        remember_key: true,
+        cadence_secs: f.cadence_secs.max(1),
+    })
+}
+
+/// 开局闸门：`None` = 可以开局；否则是被拦下的原因。
+pub fn start_blocked_reason(seat: MySeat, form: &AiForm, check: &CheckState) -> Option<BlockReason> {
+    if seat == MySeat::Human {
+        return None;
+    }
+    if form.base_url.trim().is_empty() || form.model.trim().is_empty() {
+        return Some(BlockReason::NeedFields);
+    }
+    match check {
+        CheckState::Ready { .. } => None,
+        CheckState::Checking => Some(BlockReason::Checking),
+        CheckState::NotConfigured | CheckState::Unchecked => Some(BlockReason::NeedCheck),
+        CheckState::Failed { .. } => Some(BlockReason::CheckFailed),
+    }
+}
+
 /// 菜单产出的开局参数（全部会变成子进程命令行参数）。
 pub struct Launch {
     pub map: PathBuf,
@@ -96,6 +292,10 @@ pub struct Launch {
     pub ai_level: AiLevel,
     pub port: u16,
     pub log_path: PathBuf,
+    /// 我的席位：我自己 / 本地 AI 代打。
+    pub my_seat: MySeat,
+    /// 本地 AI 模式的本局参数（`None` = 我自己玩）。
+    pub llm: Option<LlmLaunch>,
 }
 
 fn hit(r: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
@@ -265,6 +465,8 @@ pub fn default_launch() -> Launch {
         ai_level: AiLevel::Weak,
         port: pick_port(),
         log_path: log_path_for(seed),
+        my_seat: MySeat::Human,
+        llm: None,
     }
 }
 
@@ -280,6 +482,8 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         .unwrap_or(0);
     let mut opponent = Opponent::OfficialAi;
     let mut ai_level = AiLevel::Weak;
+    let mut my_seat = MySeat::Human;
+    let mut llm: Option<LlmLaunch> = None;
     let mut seed = random_seed();
     let mut speed_idx: usize = 1; // 1×
     let port = pick_port();
@@ -536,6 +740,8 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
                 ai_level,
                 port,
                 log_path: log_path_for(seed),
+                my_seat,
+                llm,
             });
         }
 
@@ -563,5 +769,114 @@ mod tests {
     #[test]
     fn generated_filename_carries_seed() {
         assert_eq!(gen_map_filename(1_700_000_000, 42), "gen_1700000000-seed42.toml");
+    }
+
+    // ---- 配置表单（Task 3）----------------------------------------------
+
+    #[test]
+    fn test_apply_char_and_backspace_are_char_safe() {
+        let mut f = AiForm::default();
+        apply_char(&mut f, Field::Name, 'a');
+        apply_char(&mut f, Field::Name, '中');
+        assert_eq!(f.name, "a中");
+        backspace(&mut f, Field::Name);
+        assert_eq!(f.name, "a");
+        backspace(&mut f, Field::Name);
+        assert_eq!(f.name, "");
+        backspace(&mut f, Field::Name); // 空串上退格不 panic
+        assert_eq!(f.name, "");
+    }
+
+    #[test]
+    fn test_field_limit_truncates() {
+        let mut f = AiForm::default();
+        for _ in 0..30 {
+            apply_char(&mut f, Field::Name, 'x');
+        }
+        assert_eq!(f.name.chars().count(), field_limit(Field::Name));
+        assert_eq!(field_limit(Field::Name), 24);
+        assert_eq!(field_limit(Field::BaseUrl), 200);
+    }
+
+    #[test]
+    fn test_paste_strips_control_and_truncates() {
+        let mut f = AiForm::default();
+        paste(&mut f, Field::BaseUrl, "http://h/v1\n\t ");
+        assert_eq!(f.base_url, "http://h/v1 ");
+        assert!(!f.base_url.contains('\n'));
+
+        let mut g = AiForm::default();
+        paste(&mut g, Field::ApiKey, &"k".repeat(400));
+        assert_eq!(g.api_key.chars().count(), 200);
+    }
+
+    #[test]
+    fn test_start_blocked_reason_matrix() {
+        let mut f = AiForm {
+            base_url: "http://h/v1".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            start_blocked_reason(MySeat::Human, &f, &CheckState::NotConfigured),
+            None
+        );
+        assert_eq!(
+            start_blocked_reason(MySeat::LocalAi, &f, &CheckState::Unchecked),
+            Some(BlockReason::NeedCheck)
+        );
+        assert_eq!(
+            start_blocked_reason(MySeat::LocalAi, &f, &CheckState::Checking),
+            Some(BlockReason::Checking)
+        );
+        assert_eq!(
+            start_blocked_reason(
+                MySeat::LocalAi,
+                &f,
+                &CheckState::Ready { model: "m".into(), latency_ms: 1 }
+            ),
+            None
+        );
+        assert_eq!(
+            start_blocked_reason(
+                MySeat::LocalAi,
+                &f,
+                &CheckState::Failed { error: "x".into(), hint: String::new() }
+            ),
+            Some(BlockReason::CheckFailed)
+        );
+        f.model.clear();
+        assert_eq!(
+            start_blocked_reason(MySeat::LocalAi, &f, &CheckState::Unchecked),
+            Some(BlockReason::NeedFields)
+        );
+    }
+
+    #[test]
+    fn test_start_allowed_with_temp_config_when_save_fails() {
+        // 未勾「记住密钥」的表单不进档案，但开局闸门只看表单与检测状态。
+        let f = AiForm {
+            base_url: "http://h/v1".into(),
+            model: "m".into(),
+            remember_key: false,
+            ..Default::default()
+        };
+        let ready = CheckState::Ready { model: "m".into(), latency_ms: 5 };
+        assert_eq!(start_blocked_reason(MySeat::LocalAi, &f, &ready), None);
+        assert!(profile_from_form(&f).is_err(), "未勾记住时不该能落盘");
+    }
+
+    #[test]
+    fn test_form_profile_round_trip() {
+        let p = LlmProfile {
+            name: "qwen".into(),
+            base_url: "http://h/v1".into(),
+            model: "m".into(),
+            api_key: "k".into(),
+            remember_key: true,
+            cadence_secs: 5,
+        };
+        let f = form_from_profile(&p);
+        assert_eq!(profile_from_form(&f).unwrap(), p);
     }
 }
