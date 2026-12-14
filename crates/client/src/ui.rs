@@ -216,6 +216,24 @@ fn progress_for(obs: Option<&Observation>, category: usize) -> Option<(u32, u64,
         .map(|q| (q.item, q.progress, q.total))
 }
 
+/// 旁观时该显示哪一方的经济：优先「正在看的那一席」，否则退回列表第一席。
+///
+/// 之前直接取 `first()`，而列表按席位号升序 → 永远显示席位 0（对手），
+/// 观战自己那一方时会看到「莫名其妙在花的钱」。
+pub fn pick_spectator_economy(
+    rows: Option<&[(PlayerId, protocol::EconomySummary)]>,
+    seat: Option<PlayerId>,
+) -> Option<(PlayerId, (i64, i64, i64))> {
+    let rows = rows?;
+    let picked = seat
+        .and_then(|s| rows.iter().find(|(p, _)| *p == s))
+        .or_else(|| rows.first())?;
+    Some((
+        picked.0,
+        (picked.1.funds, picked.1.power_supply, picked.1.power_demand),
+    ))
+}
+
 /// 画右侧竖栏。
 pub fn draw_sidebar(
     obs: Option<&Observation>,
@@ -225,6 +243,8 @@ pub fn draw_sidebar(
     cam: &crate::input::Camera,
     viewer: PlayerId,
     spectator: bool,
+    // 旁观时显示哪一席的经济（`None` = 列表第一席，仅兼容旧用法）。
+    economy_seat: Option<PlayerId>,
     active_tab: usize,
     pending: &[u32],
     lang: Lang,
@@ -390,16 +410,35 @@ pub fn draw_sidebar(
     let py = gy0 + 4.0 * (CELL + GAP) + 4.0;
     let eco = obs.map(|o| {
         if spectator {
-            o.spectator_economy
-                .as_ref()
-                .and_then(|rows| rows.first().map(|(_, e)| (e.funds, e.power_supply, e.power_demand)))
+            pick_spectator_economy(o.spectator_economy.as_deref(), economy_seat)
+                .map(|(_, e)| e)
                 .unwrap_or((0, 0, 0))
         } else {
             (o.economy.funds, o.economy.power_supply, o.economy.power_demand)
         }
     });
     let (funds, supply, demand) = eco.unwrap_or((0, 0, 0));
-    l10n::text(font, l10n::ui(lang, "power"), x + 12.0, py + 12.0, 13.0, c(TEXT_DIM));
+    let seat_tag = if spectator {
+        economy_seat
+            .map(|s| {
+                if lang.zh() {
+                    format!("（席位 {s}）")
+                } else {
+                    format!(" (SEAT {s})")
+                }
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    l10n::text(
+        font,
+        &format!("{}{}", l10n::ui(lang, "power"), seat_tag),
+        x + 12.0,
+        py + 12.0,
+        13.0,
+        c(TEXT_DIM),
+    );
     let (frac, pcol_hex, status) = power_status(supply, demand, lang.zh());
     let (bw, by) = (SIDEBAR_W - 24.0, py + 18.0);
     bar(x + 12.0, by, bw, 10.0, frac, c(pcol_hex));
@@ -422,7 +461,14 @@ pub fn draw_sidebar(
         12.0,
         c(pcol_hex),
     );
-    l10n::text(font, l10n::ui(lang, "credits"), x + 12.0, py + 62.0, 13.0, c(TEXT_DIM));
+    l10n::text(
+        font,
+        &format!("{}{}", l10n::ui(lang, "credits"), seat_tag),
+        x + 12.0,
+        py + 62.0,
+        13.0,
+        c(TEXT_DIM),
+    );
     l10n::text(font, &format!("{funds}"), x + 12.0, py + 84.0, 22.0, c(ACCENT));
     // 旁观：第 2..N 席经济（第一席已在上面的主块）。
     if spectator {
@@ -1159,6 +1205,29 @@ mod tests {
     use engine::ruleset::ItemDef;
 
     // ---- 本地 AI 决策面板（Task 6）--------------------------------------
+
+    #[test]
+    fn test_pick_spectator_economy_prefers_watched_seat() {
+        let rows = vec![
+            (0u8, protocol::EconomySummary { funds: 9000, power_supply: 100, power_demand: 40 }),
+            (1u8, protocol::EconomySummary { funds: 1234, power_supply: 50, power_demand: 10 }),
+        ];
+        assert_eq!(
+            pick_spectator_economy(Some(&rows), Some(1)),
+            Some((1, (1234, 50, 10)))
+        );
+        // 未指定席位：退回第一席（旧行为）
+        assert_eq!(
+            pick_spectator_economy(Some(&rows), None),
+            Some((0, (9000, 100, 40)))
+        );
+        // 指定的席位不在列表里：退回第一席
+        assert_eq!(
+            pick_spectator_economy(Some(&rows), Some(7)),
+            Some((0, (9000, 100, 40)))
+        );
+        assert_eq!(pick_spectator_economy(None, Some(1)), None);
+    }
 
     #[test]
     fn test_panel_dead_is_suppressed_after_finish() {

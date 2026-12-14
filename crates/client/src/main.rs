@@ -116,6 +116,8 @@ struct Cfg {
     sprite_sheet: Option<PathBuf>,
     /// 本地 AI 代打的本局参数（`None` = 我自己玩）。
     llm: Option<menu::LlmLaunch>,
+    /// 旁观时侧栏显示哪一席的经济（本地 AI 模式 = AI 席位；`None` = 列表第一席）。
+    economy_seat: Option<PlayerId>,
 }
 
 fn usage() -> &'static str {
@@ -146,6 +148,7 @@ fn parse_args() -> Result<Cfg, String> {
         shot_dir: None,
         sprite_sheet: None,
         llm: None,
+        economy_seat: None,
     };
     let mut slot_set = false;
     let mut i = 0;
@@ -672,6 +675,7 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
             shot_dir: None,
             sprite_sheet: None,
             llm: Some(llm.clone()),
+            economy_seat: Some(mode.human_slot()),
         };
         return Ok((cfg, map, rules, net));
     }
@@ -700,6 +704,7 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         shot_dir: None,
         sprite_sheet: None,
         llm: None,
+        economy_seat: None,
     };
     Ok((cfg, map, rules, net))
 }
@@ -1613,6 +1618,7 @@ async fn run(
             &scene.ui.camera,
             ui.slot,
             ui.spectator,
+            cfg.economy_seat,
             ui.active_tab,
             &last_obs.as_ref().map(|o| o.pending_placement.clone()).unwrap_or_default(),
             lang,
@@ -1796,6 +1802,7 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene, lang: l10n::Lan
         &scene.ui.camera,
         scene.ui.slot,
         scene.ui.spectator,
+        None,
         scene.ui.active_tab,
         scene.obs.map(|o| o.pending_placement.as_slice()).unwrap_or(&[]),
         lang,
