@@ -110,7 +110,7 @@ impl AiLevel {
         match self {
             AiLevel::Weak => 3,
             AiLevel::Medium => 4,
-            AiLevel::Master => 5,
+            AiLevel::Master => 4,
         }
     }
 
@@ -139,6 +139,12 @@ const EST_MARGIN: u64 = 5;
 const TRAIN_EVERY: u64 = 20;
 /// 推进刷新间隔（tick）。
 const PUSH_REFRESH: u64 = 250;
+/// 中/大师：资金高于此值且单位队列忙时，扩建生产建筑（把闲钱转成产能）。
+const EXPAND_FUNDS: i64 = 2_500;
+/// 扩建前的安全队容：早期先保证能防守，再花钱扩产能。
+const EXPAND_MIN_ARMY: u64 = 5;
+/// 大师第二车厂更贵：等部队再大一点才上，避免花 2000 拖空正面。
+const EXPAND_FACTORY2_ARMY: u64 = 12;
 /// 部署重试间隔（tick；部署被地形拒时重试）。
 const DEPLOY_RETRY: u64 = 40;
 
@@ -184,6 +190,10 @@ pub struct OfficialBot {
     power_st: Option<BuildStage>,
     /// 本次应急的目标累计电厂数（触发时固定，不能每 tick 随计数上移）。
     power_need: u64,
+    /// 核心建造序完成后的动态扩建（第二兵营/车厂/补电厂）。
+    expand_st: Option<BuildStage>,
+    expand_item: ItemId,
+    expand_need: u64,
     /// 放置候选格游标（环绕基地的确定性格点序列）。
     cell_cursor: usize,
     /// Train / 部署 / 推进节流。
@@ -225,6 +235,9 @@ impl OfficialBot {
             st: BuildStage::fresh(),
             power_st: None,
             power_need: 0,
+            expand_st: None,
+            expand_item: 0,
+            expand_need: 0,
             cell_cursor: 0,
             next_train: 0,
             next_deploy: 0,
@@ -305,18 +318,93 @@ impl OfficialBot {
             }
         }
 
-        if self.stage >= order.len() {
+        if self.stage < order.len() {
+            let (item, cost, need) = order[self.stage];
+            let mut st = std::mem::replace(&mut self.st, BuildStage::fresh());
+            let done = self.advance_stage(&mut st, item, cost, need, obs, counts, out);
+            if done {
+                self.stage += 1;
+                self.st = BuildStage::fresh();
+            } else {
+                self.st = st;
+            }
             return;
         }
-        let (item, cost, need) = order[self.stage];
-        let mut st = std::mem::replace(&mut self.st, BuildStage::fresh());
-        let done = self.advance_stage(&mut st, item, cost, need, obs, counts, out);
-        if done {
-            self.stage += 1;
-            self.st = BuildStage::fresh();
-        } else {
-            self.st = st;
+
+        // 核心建造序完成后的动态扩建：高资金 + 单位队列忙 + 有基本队容，
+        // 就把钱转成「第二兵营/第二车厂/补电厂」，避免钱躺在账上。
+        if self.expand_st.is_none() {
+            if let Some((item, need)) = self.next_expansion(obs, counts, low_power, building_busy) {
+                self.expand_item = item;
+                self.expand_need = need;
+                self.expand_st = Some(BuildStage::fresh());
+            }
         }
+        if let Some(mut st) = self.expand_st.take() {
+            let item = self.expand_item;
+            let cost = match item {
+                BARRACKS => 500,
+                WAR_FACTORY => 2_000,
+                POWER_PLANT => 600,
+                _ => 0,
+            };
+            let done = self.advance_stage(&mut st, item, cost, self.expand_need, obs, counts, out);
+            if done {
+                self.expand_st = None;
+            } else {
+                self.expand_st = Some(st);
+            }
+        }
+    }
+
+    /// 选下一个扩建项（返回 true 时由调用方创建 BuildStage）。
+    /// 先补兵营/车厂；若新增 demand 会顶穿供电，先补电厂。上限按等级：
+    /// 中 2 兵营/1 车厂，大师 2 兵营/2 车厂。
+    fn next_expansion(
+        &self,
+        obs: &Observation,
+        counts: &Counts,
+        low_power: bool,
+        building_busy: bool,
+    ) -> Option<(ItemId, u64)> {
+        if self.level == AiLevel::Weak
+            || low_power
+            || building_busy
+            || obs.economy.funds < EXPAND_FUNDS
+            || !obs.production.iter().any(|q| {
+                q.category == ProductionCategory::Infantry
+                    || q.category == ProductionCategory::Vehicle
+            })
+        {
+            return None;
+        }
+        let army = counts.get(INFANTRY) + counts.get(VEHICLE);
+        if army < EXPAND_MIN_ARMY {
+            return None;
+        }
+        let (cap_b, cap_f) = match self.level {
+            AiLevel::Medium => (2, 1),
+            AiLevel::Master => (2, 2),
+            AiLevel::Weak => return None,
+        };
+        let (candidate, demand) = if counts.get(BARRACKS) < cap_b {
+            (BARRACKS, 30)
+        } else if counts.get(WAR_FACTORY) < cap_f {
+            // 大师第二车厂要等陆军更大；中档没有第二车厂。
+            if self.level == AiLevel::Master
+                && counts.get(WAR_FACTORY) >= 1
+                && army < EXPAND_FACTORY2_ARMY
+            {
+                return None;
+            }
+            (WAR_FACTORY, 60)
+        } else {
+            return None;
+        };
+        if obs.economy.power_supply < obs.economy.power_demand + demand {
+            return Some((POWER_PLANT, counts.get(POWER_PLANT).saturating_add(1)));
+        }
+        Some((candidate, counts.get(candidate).saturating_add(1)))
     }
 
     /// 推进单个建造阶段（正常建造序 / 低电应急共用）。
@@ -592,7 +680,7 @@ fn grid_of(e: &EntityView) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::EconomySummary;
+    use protocol::{EconomySummary, QueueItemView};
 
     /// 三档都必须在本方建筑需求超过供电前补到足够电厂（弱版也不得长期低电）。
     #[test]
@@ -752,12 +840,69 @@ mod tests {
         );
     }
 
+    /// 高资金 + 队列忙 + 有基本队容 → 扩建第二兵营；供电不够先补电厂。
+    #[test]
+    fn rich_bot_expands_production_or_power() {
+        let view = |id: u64, kind: u32| EntityView {
+            id,
+            owner: 0,
+            kind,
+            pos_x: 10 * COORD_SCALE,
+            pos_y: 10 * COORD_SCALE,
+            hp: 1000,
+            repairing: false,
+            primary: false,
+            constructing: None,
+        };
+        let obs = |supply: i64, demand: i64| Observation {
+            tick: 6000,
+            you: 0,
+            entities: vec![
+                view(0, CONYARD),
+                view(1, BARRACKS),
+                view(2, WAR_FACTORY),
+                view(3, INFANTRY),
+                view(4, INFANTRY),
+                view(5, INFANTRY),
+                view(6, INFANTRY),
+                view(7, INFANTRY),
+            ],
+            economy: EconomySummary { funds: 5_000, power_supply: supply, power_demand: demand },
+            production: vec![QueueItemView {
+                item: INFANTRY,
+                category: ProductionCategory::Infantry,
+                progress: 1,
+                total: 200_000,
+            }],
+            pending_placement: Vec::new(),
+            ore: Vec::new(),
+            spectator_economy: None,
+            end_state: None,
+            delta: None,
+        };
+        let mut bot = OfficialBot::with_level(0, AiLevel::Medium);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs(200, 150));
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == BARRACKS)),
+            "高资金 + 队列忙时应扩第二兵营：{cmds:?}"
+        );
+
+        let mut bot = OfficialBot::with_level(0, AiLevel::Medium);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs(200, 180));
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == POWER_PLANT)),
+            "扩建会顶穿供电时应先补电厂：{cmds:?}"
+        );
+    }
+
     #[test]
     fn levels_increase_economy_and_army_thresholds() {
         assert!(AiLevel::Weak.miner_target() < AiLevel::Medium.miner_target());
         assert!(AiLevel::Medium.miner_target() < AiLevel::Master.miner_target());
         assert!(AiLevel::Weak.push_min() < AiLevel::Medium.push_min());
-        assert!(AiLevel::Medium.push_min() < AiLevel::Master.push_min());
+        assert!(AiLevel::Medium.push_min() <= AiLevel::Master.push_min());
         assert!(!AiLevel::Weak.prefer_units());
         assert!(AiLevel::Medium.prefer_units() && AiLevel::Master.prefer_units());
         assert_eq!(AiLevel::default(), AiLevel::Weak);
