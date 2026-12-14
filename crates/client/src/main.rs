@@ -1463,15 +1463,12 @@ async fn run(
             }
             if !announced_end {
                 if let Some(end) = net.end.lock().expect("end").as_ref() {
-                    use engine::{Outcome, Verdict};
-                    match end.detail.get(&ui.slot).map(|r| r.verdict) {
+                    use engine::Verdict;
+                    // 观战时按「正在看的那一席」播：AI 掉线判负不能再播「胜利」。
+                    match ui::end_sound(end, ui.slot, ui.spectator, cfg.economy_seat) {
                         Some(Verdict::Win) => a.eva(&a.victory),
                         Some(Verdict::Lose) => a.eva(&a.defeat),
-                        _ => {
-                            if matches!(end.outcome, Outcome::Winner(_)) && ui.spectator {
-                                a.eva(&a.victory);
-                            }
-                        }
+                        _ => {}
                     }
                     announced_end = true;
                 }

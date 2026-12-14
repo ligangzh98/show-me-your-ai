@@ -736,6 +736,22 @@ pub enum AiPanelState<'a> {
     },
 }
 
+/// 终局该播哪个胜负音：观战时看「正在看的那一席」，别拿别人的胜利当自己的。
+///
+/// 旧行为：观战只要 `Outcome::Winner` 就播 victory —— AI 掉线判负时也在播「胜利」。
+pub fn end_sound(
+    end: &engine::EndState,
+    slot: PlayerId,
+    spectator: bool,
+    watched: Option<PlayerId>,
+) -> Option<engine::Verdict> {
+    if !spectator {
+        return end.detail.get(&slot).map(|r| r.verdict);
+    }
+    let watched = watched?;
+    end.detail.get(&watched).map(|r| r.verdict)
+}
+
 /// 对局已结束时抑制「掉线」横幅（宿主主动关 socket 不是 AI 掉线）。
 pub fn panel_dead(dead: Option<&str>, finished: bool) -> Option<&str> {
     if finished {
@@ -1476,6 +1492,33 @@ mod tests {
         assert_eq!(ai_view_page(Some(50), -1, 100, 10), Some(60));
         // 历史不足一屏
         assert_eq!(ai_view_page(None, 1, 5, 10), None);
+    }
+
+    #[test]
+    fn test_end_sound_follows_watched_seat_when_spectating() {
+        use std::collections::BTreeMap;
+        let mut detail = BTreeMap::new();
+        detail.insert(
+            0u8,
+            engine::PlayerResult { verdict: engine::Verdict::Win, reason: engine::Reason::Disconnect },
+        );
+        detail.insert(
+            1u8,
+            engine::PlayerResult { verdict: engine::Verdict::Lose, reason: engine::Reason::Disconnect },
+        );
+        let end = engine::EndState { outcome: engine::Outcome::Winner(0), detail };
+
+        // 观战、正在看 AI（席位 1）→ 要播 DEFEAT，不是 victory
+        assert_eq!(
+            end_sound(&end, 8, true, Some(1)),
+            Some(engine::Verdict::Lose)
+        );
+        // 观战、正在看胜方（席位 0）→ victory
+        assert_eq!(end_sound(&end, 8, true, Some(0)), Some(engine::Verdict::Win));
+        // 观战但没指定看谁 → 不播
+        assert_eq!(end_sound(&end, 8, true, None), None);
+        // 参赛 → 按自己的席位
+        assert_eq!(end_sound(&end, 1, false, None), Some(engine::Verdict::Lose));
     }
 
     #[test]
