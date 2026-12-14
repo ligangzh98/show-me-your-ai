@@ -1,0 +1,391 @@
+"""模型侧的全部「翻译」工作：规则表、状态摘要、prompt 渲染。
+
+本模块**不做任何游戏决策**：它把权威观察压成文本，把模型输出翻成协议指令。
+"""
+
+import ast
+import pathlib
+
+# ---------------------------------------------------------------------------
+# 规则表（data/factions/first.toml）
+# ---------------------------------------------------------------------------
+
+try:  # Python ≥ 3.11
+    import tomllib
+except ImportError:  # pragma: no cover - 兜底解析器单独有测试
+    tomllib = None
+
+
+def _literal(text):
+    """把 TOML 值文本转成 Python 值（覆盖本仓数据表用到的形态）。"""
+    t = text.strip()
+    if t.startswith("{") and t.endswith("}"):
+        # 内联表：{ capacity = 300, amount_per_tick = 5 }
+        out = {}
+        for part in t[1:-1].split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                out[k.strip()] = _literal(v)
+        return out
+    t = t.replace("true", "True").replace("false", "False")
+    return ast.literal_eval(t)
+
+
+def _parse_fallback(path):
+    """极简 TOML 解析兜底（无 tomllib 时）：`[[table]]` + `key = value`。"""
+    out = {}
+    cur = None
+    pending_key = None
+    pending = ""
+    depth = 0
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if depth == 0 and line.startswith("[[") and line.endswith("]]"):
+                name = line[2:-2].strip()
+                out.setdefault(name, []).append({})
+                cur = out[name][-1]
+                continue
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if pending_key is not None:
+                pending += "\n" + val
+                depth += val.count("[") - val.count("]")
+                if depth <= 0:
+                    target = cur if cur is not None else out
+                    target[pending_key] = _literal(pending)
+                    pending_key = None
+                    pending = ""
+                    depth = 0
+                continue
+            if val.startswith("[") and val.count("[") > val.count("]"):
+                pending_key = key
+                pending = val
+                depth = val.count("[") - val.count("]")
+                continue
+            target = cur if cur is not None else out
+            target[key] = _literal(val)
+    return out
+
+
+def _load_toml(path):
+    path = pathlib.Path(path)
+    if tomllib is not None:
+        with open(path, "rb") as fh:
+            return tomllib.load(fh)
+    return _parse_fallback(path)
+
+
+def factions_path(map_path):
+    """`<map>/../../factions/first.toml`（与 `engine::load_data` 同口径）。"""
+    p = pathlib.Path(map_path).resolve()
+    return p.parent.parent / "factions" / "first.toml"
+
+
+def load_rules(map_path):
+    """条目名 → 决策所需的字段（造价/类别/产能/电力/生命/建造 tick/占地）。"""
+    data = _load_toml(factions_path(map_path))
+    rules = {}
+    for it in data.get("items", []):
+        rules[it["name"]] = {
+            "id": it["id"],
+            "cost": it.get("cost", 0),
+            "category": it.get("category", ""),
+            "produces": it.get("produces"),
+            "power": it.get("power", 0),
+            "hp": it.get("hp", 0),
+            "build_time": it.get("build_time", 1),
+            "footprint": it.get("footprint", [1, 1]),
+            "is_refinery": bool(it.get("is_refinery", False)),
+            "mine_ore": it.get("mine_ore"),
+        }
+    return rules
+
+
+def id_to_name(rules):
+    return {v["id"]: k for k, v in rules.items()}
+
+
+def load_walk(map_path):
+    """地图尺寸与可通行格（`walk == 0` = 不可通行）。读不到 → `(0, 0, [])`。"""
+    try:
+        data = _load_toml(map_path)
+    except (OSError, ValueError):
+        return (0, 0, [])
+    return (data.get("w", 0), data.get("h", 0), data.get("walk", []))
+
+
+# ---------------------------------------------------------------------------
+# 状态摘要（每轮喂给模型的「当前战场」）
+# ---------------------------------------------------------------------------
+
+DIRS8 = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"]
+
+
+def _dir8(dx, dy):
+    """位移 → 8 方位名（与 protocol::facing8 同一套扇区直觉即可，只用于描述）。"""
+    if dx == 0 and dy == 0:
+        return "-"
+    # 8 扇区：按角度分桶（atan2 不在 Bot 侧影响任何计算，仅用于文案）
+    import math
+
+    ang = math.atan2(dy, dx)
+    idx = int(round(ang / (math.pi / 4))) % 8
+    return DIRS8[idx]
+
+
+def _item_name(rules, item_id):
+    return id_to_name(rules).get(item_id, "item#%s" % item_id)
+
+
+def _ascii_map(w, h, walk, obs):
+    """1/2 降采样 ASCII：# 障碍/水 · 空地 o 矿 M 己方 E 敌方。"""
+    if not w or not h or not walk:
+        return "(地图不可用)"
+    fw = max(1, w // 2)
+    fh = max(1, h // 2)
+    grid = [["." for _ in range(fw)] for _ in range(fh)]
+    for y in range(min(h, fh * 2)):
+        row = walk[y] if y < len(walk) else []
+        for x in range(min(w, fw * 2)):
+            blocked = (x < len(row) and row[x] == 0) or x >= len(row)
+            if blocked:
+                grid[y // 2][x // 2] = "#"
+    for cell in obs.get("ore", []):
+        gx, gy = cell["x"] // 2, cell["y"] // 2
+        if 0 <= gy < fh and 0 <= gx < fw and grid[gy][gx] == ".":
+            grid[gy][gx] = "o"
+    for e in obs["entities"]:
+        gx, gy = e["gx"] // 2, e["gy"] // 2
+        if 0 <= gy < fh and 0 <= gx < fw:
+            grid[gy][gx] = "M" if e["owner"] == obs["you"] else "E"
+    return "\n".join("".join(row) for row in grid)
+
+
+def _own(obs):
+    return [e for e in obs["entities"] if e["owner"] == obs["you"]]
+
+
+def _enemy(obs):
+    return [e for e in obs["entities"] if e["owner"] != obs["you"]]
+
+
+def _nearest(own, e):
+    if not own:
+        return 999
+    return min(max(abs(o["gx"] - e["gx"]), abs(o["gy"] - e["gy"])) for o in own)
+
+
+def _centroid(units):
+    if not units:
+        return (0, 0)
+    return (
+        sum(u["gx"] for u in units) / len(units),
+        sum(u["gy"] for u in units) / len(units),
+    )
+
+
+def _enemy_summary(obs, rules):
+    enemies = _enemy(obs)
+    if not enemies:
+        return "（视野内没有敌方单位）"
+    own = _own(obs)
+    cx, cy = _centroid(own)
+    buckets = {}
+    for e in enemies:
+        name = _item_name(rules, e["kind"])
+        b = buckets.setdefault(name, {"count": 0, "near": 999, "gx": 0.0, "gy": 0.0})
+        b["count"] += 1
+        b["near"] = min(b["near"], _nearest(own, e))
+        b["gx"] += e["gx"]
+        b["gy"] += e["gy"]
+    lines = []
+    for name in sorted(buckets):
+        b = buckets[name]
+        mx = b["gx"] / b["count"] - cx
+        my = b["gy"] / b["count"] - cy
+        lines.append(
+            "- %s ×%d 最近 %d 格 方位 %s"
+            % (name, b["count"], b["near"], _dir8(mx, my))
+        )
+    return "\n".join(lines)
+
+
+def _own_summary(obs, rules):
+    own = _own(obs)
+    if not own:
+        return "（本席位当前没有任何实体）"
+    lines = []
+    for e in sorted(own, key=lambda x: (x["id"])):
+        name = _item_name(rules, e["kind"])
+        extra = []
+        if e.get("constructing"):
+            prog, total = e["constructing"]
+            extra.append("在建 %d/%d" % (prog, total))
+        if e.get("primary"):
+            extra.append("主厂")
+        lines.append(
+            "- #%d %s @ (%.0f,%.0f) hp %.0f %s"
+            % (e["id"], name, e["gx"], e["gy"], e["hp"], " ".join(extra))
+        )
+    return "\n".join(lines)
+
+
+def _queue_summary(obs, rules):
+    parts = []
+    for q in obs.get("production", []):
+        parts.append(
+            "%s %s %d/%d"
+            % (
+                q["category"],
+                _item_name(rules, q["item"]),
+                q["progress"],
+                q["total"],
+            )
+        )
+    if not parts:
+        parts.append("（空闲）")
+    return "；".join(parts)
+
+
+def _pending_summary(obs, rules):
+    if not obs.get("pending_placement"):
+        return "（无）"
+    return "、".join(_item_name(rules, i) for i in obs["pending_placement"])
+
+
+def _ore_summary(obs):
+    ore = obs.get("ore", [])
+    if not ore:
+        return "（视野内没有矿）"
+    near = sorted(ore, key=lambda c: (c["x"] + c["y"]))[:3]
+    return "未采完 %d 格；最近矿格 %s" % (
+        len(ore),
+        "、".join("(%d,%d)" % (c["x"], c["y"]) for c in near),
+    )
+
+
+def _split_walk(walk, map_size):
+    """兼容两种入参：`load_walk()` 的三元组，或裸的 `walk` 网格 + 尺寸。"""
+    if isinstance(walk, tuple) and len(walk) == 3 and isinstance(walk[2], list):
+        return walk[0], walk[1], walk[2]
+    w, h = map_size if map_size else (0, 0)
+    return w, h, walk
+
+
+def build_digest(obs, rules, walk, history, map_size):
+    """每轮的状态摘要（目标 ≤ 2k tokens）；超长时先裁地图，再裁敌情。"""
+    w, h, walk = _split_walk(walk, map_size)
+    eco = obs["economy"]
+    sec = []
+    sec.append("== 局面 ==")
+    sec.append(
+        "tick=%d (%.1fs) 席位=%d 资金=%d 电力=%d/%d"
+        % (obs["tick"], obs["tick"] / 20.0, obs["you"], eco["funds"], eco["power_supply"], eco["power_demand"])
+    )
+    sec.append("生产队列：%s" % _queue_summary(obs, rules))
+    sec.append("已完成未放置：%s" % _pending_summary(obs, rules))
+    sec.append("")
+    sec.append("== 己方实体 ==")
+    sec.append(_own_summary(obs, rules))
+    sec.append("")
+    sec.append("== 敌方（视野内聚合） ==")
+    sec.append(_enemy_summary(obs, rules))
+    sec.append("")
+    sec.append("== 矿脉 ==")
+    sec.append(_ore_summary(obs))
+    sec.append("")
+    sec.append("== 地图 (1/2 采样；# 障碍/水 . 空地 o 矿 M 己方 E 敌方) ==")
+    sec.append(_ascii_map(w, h, walk, obs))
+    sec.append("")
+    sec.append("== 上一轮 ==")
+    sec.append("\n".join(history[-3:]) if history else "（无）")
+
+    text = "\n".join(sec)
+    # 篇幅保护：先丢地图，再丢敌情细节，最后丢矿脉。
+    if len(text) > 12000:
+        sec_map_dropped = [s for s in sec if s != "" and s != _ascii_map(w, h, walk, obs)]
+        text = "\n".join(sec_map_dropped + ["", "== 地图 == (省略：篇幅)"])
+    if len(text) > 12000:
+        text = text[:11900] + "\n…（后略）"
+    return text
+
+
+# ---------------------------------------------------------------------------
+# prompt 渲染
+# ---------------------------------------------------------------------------
+
+OP_LIST = (
+    '{"op":"build","item":"power_plant"}',
+    '{"op":"place","item":"power_plant","x":30,"y":40}',
+    '{"op":"train","item":"infantry"}',
+    '{"op":"mine","units":[12,13]}',
+    '{"op":"move","units":[21,22],"x":55,"y":60}',
+    '{"op":"attack","units":[21,22],"target":77}',
+    '{"op":"stop","units":[21]}',
+    '{"op":"deploy","unit":3}',
+    '{"op":"cancel_deploy","unit":3}',
+    '{"op":"repair","building":8,"on":true}',
+    '{"op":"sell","building":9}',
+    '{"op":"set_primary","building":8}',
+)
+
+
+def render_system(rules):
+    lines = []
+    lines.append("你是一局即时战略游戏的指挥官。你只能操作自己的阵营，输出必须是 JSON。")
+    lines.append("")
+    lines.append("输出格式（严格）：")
+    lines.append('{"reasoning":"一句话为什么","commands":[ ... ]}')
+    lines.append("commands 为空数组表示本轮不动。不要输出 JSON 以外的任何文字。")
+    lines.append("")
+    lines.append("可用指令（op）：")
+    for op in OP_LIST:
+        lines.append("  " + op)
+    lines.append("")
+    lines.append("规则：坐标是格子整数（不是像素）；单位/建筑用观察里的 #id；")
+    lines.append("条目一律写名字（不是数字 id）；只能指挥己方实体。")
+    lines.append("")
+    lines.append("条目表（名字 造价 类别 产能 电力 生命 建造tick 占地）：")
+    for name in sorted(rules, key=lambda n: rules[n]["id"]):
+        r = rules[name]
+        lines.append(
+            "- %-14s cost=%-5d %-9s produces=%-9s power=%-4d hp=%-5d bt=%-4d fp=%sx%s"
+            % (
+                name,
+                r["cost"],
+                r["category"],
+                r["produces"] or "-",
+                r["power"],
+                r["hp"],
+                r["build_time"],
+                r["footprint"][0],
+                r["footprint"][1],
+            )
+        )
+    lines.append("")
+    lines.append("依赖关系：")
+    lines.append("- 基地车(mcv) 先 deploy 成建造厂(conyard)，之后才能建建筑。")
+    lines.append("- 兵营(barracks) 产步兵；战车工厂(war_factory) 产载具。")
+    lines.append("- 精炼厂(refinery) 是矿车(miner) 的卸货点：没有它，采矿赚不到钱。")
+    lines.append("- 电厂(power_plant) 提供电力；电力不足会拖慢生产。")
+    lines.append("- 建筑完成后进入「已完成未放置」，必须再发 place 才会出现在地图上。")
+    lines.append("")
+    lines.append("一条参考开局（参考，不强制）：")
+    lines.append("deploy 基地车 → 建造厂 → 电厂 → 精炼厂 → 战车工厂/兵营 → 矿车 → 出兵推线。")
+    return "\n".join(lines)
+
+
+def render_prompt(digest, rules):
+    return [
+        {"role": "system", "content": render_system(rules)},
+        {
+            "role": "user",
+            "content": "当前战场如下。请给出本轮指令（JSON）：\n\n" + digest,
+        },
+    ]

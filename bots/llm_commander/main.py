@@ -62,6 +62,30 @@ def selftest():
     assert obs["ore"][0]["amount"] == 5000
     assert protocol.kind_place(2, 30, 40) == {"Place": {"item": 2, "at": {"x": 30, "y": 40}}}
     assert protocol.kind_repair(8, True) == {"Repair": {"building": 8, "on": True}}
+
+    import commander
+
+    rules = commander.load_rules("data/maps/field_96.toml")
+    assert rules["power_plant"]["id"] == 3, rules.get("power_plant")
+    assert rules["barracks"]["id"] == 6
+    assert rules["war_factory"]["produces"] == "vehicle"
+    walk = commander.load_walk("data/maps/field_96.toml")
+    assert walk[0] == 96 and walk[1] == 96 and len(walk[2]) == 96
+
+    digest = commander.build_digest(obs, rules, walk, [], (96, 96))
+    assert "power_plant" in digest, digest[:200]
+    assert "资金" in digest or "funds" in digest
+    assert len(digest) < 12000, len(digest)
+
+    # 兜底解析器（无 tomllib 的旧 Python）必须能读出同一张表。
+    fallback = commander._parse_fallback("data/factions/first.toml")
+    assert any(it["id"] == 3 and it["name"] == "power_plant" for it in fallback["items"]), fallback
+
+    msgs = commander.render_prompt(digest, rules)
+    assert msgs[0]["role"] == "system"
+    assert "commands" in msgs[0]["content"]
+    assert "power_plant" in msgs[0]["content"]
+    assert msgs[1]["role"] == "user" and len(msgs[1]["content"]) > 100
     print("selftest OK")
     return 0
 
