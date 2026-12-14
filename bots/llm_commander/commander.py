@@ -655,8 +655,8 @@ def _describe(kind, names):
     return op
 
 
-def state_line(tick, kinds, errors, names=None, elapsed=None):
-    """stdout 一行摘要：本轮做了什么 / 被拒了什么 / 模型花了多久。"""
+def state_line(tick, kinds, errors, names=None, elapsed=None, seconds=None):
+    """stdout 一行摘要：第几 tick/几秒、做了什么、被拒了什么、模型花了多久。"""
     parts = [_describe(k, names) for k in kinds]
     if errors:
         head = "拒绝：" + "；".join(errors[:3])
@@ -665,7 +665,10 @@ def state_line(tick, kinds, errors, names=None, elapsed=None):
         parts.append(head)
     if not parts:
         parts.append("本轮不动")
-    prefix = "[T=%d] " % tick
+    prefix = "[T=%d" % tick
+    if seconds is not None:
+        prefix += " %.0fs" % seconds
+    prefix += "] "
     if elapsed is not None:
         prefix += "(%.1fs) " % elapsed
     return prefix + "；".join(parts)
@@ -900,7 +903,14 @@ def run(args):
                 policy.ok()
             for kind in kinds:
                 link.q.put(kind)
-            line = state_line(last_tick, kinds, errors, names, elapsed=elapsed)
+            line = state_line(
+                last_tick,
+                kinds,
+                errors,
+                names,
+                elapsed=elapsed,
+                seconds=last_tick / float(hs["tick_hz"]),
+            )
             print(line, flush=True)
             history.append(line)
             history = history[-6:]

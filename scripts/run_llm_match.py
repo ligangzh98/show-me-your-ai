@@ -166,7 +166,7 @@ def run_one(seed, args, base_url, model, tag):
     commands = [
         ln
         for ln in bot_lines
-        if re.match(r"\[T=\d+\]", ln.strip()) and "请求模型" not in ln
+        if re.match(r"\[T=\d+", ln.strip()) and "请求模型" not in ln
     ]
     built = any("造" in ln for ln in commands)
     placed = any("放置" in ln for ln in commands)
@@ -221,7 +221,7 @@ def report(bot_lines):
     idle = 0
     rounds = 0
     for line in bot_lines:
-        m = re.match(r"\[T=(\d+)\]\s*(.*)", line.strip())
+        m = re.match(r"\[T=(\d+)[^\]]*\]\s*(.*)", line.strip())
         if not m:
             continue
         rounds += 1

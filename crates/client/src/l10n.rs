@@ -227,6 +227,14 @@ pub fn ui(lang: Lang, key: &str) -> &'static str {
         ("ai_panel", false) => "LOCAL AI",
         ("ai_dead", true) => "AI 已掉线",
         ("ai_dead", false) => "AI DISCONNECTED",
+        ("ai_panel_latest", true) => "● 最新",
+        ("ai_panel_latest", false) => "● LIVE",
+        ("ai_panel_hist", true) => "↑ 历史（滚到底=最新）",
+        ("ai_panel_hist", false) => "↑ HISTORY (bottom = live)",
+        ("ai_panel_empty", true) => "（等待模型第一轮决策…）",
+        ("ai_panel_empty", false) => "(waiting for the first decision…)",
+        ("ai_panel_scroll_hint", true) => "滚轮滚动 · PgUp/PgDn 翻页",
+        ("ai_panel_scroll_hint", false) => "wheel to scroll · PgUp/PgDn",
         _ => "",
     }
 }

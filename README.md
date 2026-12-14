@@ -86,7 +86,7 @@ python3 scripts/run_multi_matches.py --seeds 11 12 --level0 weak --level1 master
 
 菜单里把「我的席位」切到 **本地 AI** → `配置…` 填地址/模型/密钥 → `检测` 通过 → `开始游戏`。
 开局后客户端以**旁观**身份进局，所有建造/出兵/采矿/移动/攻击指令都由本地模型发出，
-底部面板显示它每一轮在做什么。完整 prompt/响应落 `out/llm/<时间>-seed<种子>.log`。
+左侧栏显示它每一轮在做什么（`[T=320 16s] (3.2s) 造 power_plant…`，滚轮 / PgUp·PgDn 回看历史，滚到底跟随最新）。完整 prompt/响应落 `out/llm/<时间>-seed<种子>.log`。
 
 ```bash
 # 1) 起本地模型（以 Ollama 为例；任意 OpenAI 兼容端点都行）

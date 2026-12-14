@@ -1018,6 +1018,8 @@ async fn run(
     let mut last_build_sfx = Instant::now() - std::time::Duration::from_secs(5);
     let mut prev_funds: Option<i64> = None;
     let mut announced_end = false;
+    // 左侧 AI 决策栏的视图锚点：`None` = 跟随最新；`Some(end)` = 历史视图的底部行号。
+    let mut ai_view_end: Option<usize> = None;
     let mut last_obs: Option<Observation> = None;
     // 矿脉剩余储量（行主序）：初值取静态地图，之后每帧由观察面 `Observation::ore` 覆盖。
     let mut ore_now: Vec<u32> = map.ore.clone();
@@ -1639,8 +1641,28 @@ async fn run(
             // 注意：`end_guard` 已在上面持锁到本帧结束，这里**不能**再锁一次
             // （std::sync::Mutex 不可重入 → 会当场死锁，表现为窗口卡在启动画面）。
             let finished = end_guard.is_some();
-            ui::draw_ai_panel(
+            let (px, py, pw, ph) = ui::ai_panel_rect(screen_height());
+            let (mxp, myp) = mouse_position();
+            let hover = mxp >= px && mxp <= px + pw && myp >= py && myp <= py + ph;
+            let visible = ui::ai_panel_visible_rows(screen_height());
+            let total = ui::ai_panel_row_count(&lines);
+            if hover {
+                // macroquad 0.4 的 mouse_wheel 返回 (x, y)；只用纵向。
+                let (_, wheel_y) = mouse_wheel();
+                if wheel_y != 0.0 {
+                    ai_view_end =
+                        ui::ai_view_end(ai_view_end, wheel_y, total, visible);
+                }
+            }
+            if is_key_pressed(KeyCode::PageUp) {
+                ai_view_end = ui::ai_view_page(ai_view_end, 1, total, visible);
+            }
+            if is_key_pressed(KeyCode::PageDown) {
+                ai_view_end = ui::ai_view_page(ai_view_end, -1, total, visible);
+            }
+            ai_view_end = ui::draw_ai_panel(
                 ui::ai_panel_state(&lines, ui::panel_dead(dead.as_deref(), finished), true),
+                ai_view_end,
                 lang,
                 cjk_font.as_ref(),
             );

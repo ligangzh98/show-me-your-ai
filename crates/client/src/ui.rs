@@ -593,8 +593,15 @@ pub fn draw_selection_panel(
 // 本地 AI 决策面板（底部左侧；只在本地 AI 代打时显示）
 // ---------------------------------------------------------------------------
 
-/// AI 决策摘要缓冲上限（行）。
-pub const AI_PANEL_CAP: usize = 64;
+/// AI 决策摘要缓冲上限（行；左侧栏可滚动，留足历史）。
+pub const AI_PANEL_CAP: usize = 512;
+
+/// 左侧决策栏宽度。
+pub const AI_PANEL_W: f32 = 340.0;
+/// 单行最大显示宽度（半角单位；CJK 按 2 计）。
+pub const AI_PANEL_COLS: usize = 48;
+/// 行高。
+pub const AI_PANEL_LINE_H: f32 = 16.0;
 
 /// 追加一行 AI 摘要（超过上限丢最旧）。
 pub fn push_ai_line(buf: &mut std::collections::VecDeque<String>, line: String) {
@@ -604,9 +611,105 @@ pub fn push_ai_line(buf: &mut std::collections::VecDeque<String>, line: String) 
     buf.push_back(line);
 }
 
-/// 面板单行截断（按字符，UTF-8 安全）。
-pub fn truncate_for_panel(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
+/// 左侧决策栏矩形（顶到「消息条」上方的整条左缘）。
+pub fn ai_panel_rect(sh: f32) -> (f32, f32, f32, f32) {
+    let h = (sh - 8.0 - 50.0).max(140.0);
+    (8.0, 8.0, AI_PANEL_W, h)
+}
+
+/// 一屏能显示多少行（给滚动钳制用）。
+pub fn ai_panel_visible_rows(sh: f32) -> usize {
+    let (_, _, _, h) = ai_panel_rect(sh);
+    (((h - 44.0) / AI_PANEL_LINE_H).floor() as usize).max(1)
+}
+
+/// 显示宽度：ASCII 记 1，CJK/全角记 2。
+pub fn display_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        1
+    } else {
+        2
+    }
+}
+
+/// 按显示宽度折行（保留全部信息，不截断）。
+pub fn wrap_for_panel(s: &str, cols: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = display_width(ch);
+        if w + cw > cols && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            w = 0;
+        }
+        cur.push(ch);
+        w += cw;
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 所有历史行折行后的行数（滚动钳制用）。
+pub fn ai_panel_row_count(lines: &std::collections::VecDeque<String>) -> usize {
+    lines
+        .iter()
+        .map(|l| wrap_for_panel(l, AI_PANEL_COLS).len())
+        .sum()
+}
+
+/// 滚轮 → 新的视图底部行号（`None` = 跟随最新）。
+///
+/// 用**绝对行号锚点**而不是「距底行数」：往上翻历史时新消息继续追加，
+/// 视图钉在原地不漂移；只有翻回最底才恢复 `None`（跟随最新）。
+/// 正滚轮（`wheel > 0`）= 往上看更早的消息。
+pub fn ai_view_end(
+    current: Option<usize>,
+    wheel: f32,
+    total_rows: usize,
+    visible: usize,
+) -> Option<usize> {
+    if total_rows <= visible {
+        return None; // 不足一屏，没有历史可翻
+    }
+    let cur = current.unwrap_or(total_rows);
+    if wheel > 0.0 {
+        Some(cur.saturating_sub(3).max(visible).min(total_rows))
+    } else if wheel < 0.0 {
+        let next = cur.saturating_add(3);
+        if next >= total_rows {
+            None
+        } else {
+            Some(next.max(visible))
+        }
+    } else {
+        current.map(|e| e.max(visible).min(total_rows))
+    }
+}
+
+/// PgUp / PgDn 翻页（`dir > 0` = 往上看更早，`< 0` = 往下）。返回新的视图底部行号。
+pub fn ai_view_page(
+    current: Option<usize>,
+    dir: i32,
+    total_rows: usize,
+    visible: usize,
+) -> Option<usize> {
+    if total_rows <= visible {
+        return None;
+    }
+    let cur = current.unwrap_or(total_rows);
+    let next = if dir > 0 {
+        cur.saturating_sub(visible)
+    } else {
+        cur.saturating_add(visible)
+    };
+    if next >= total_rows {
+        None
+    } else {
+        Some(next.max(visible))
+    }
 }
 
 /// 面板状态（隐藏 / 正常 / 掉线）。
@@ -643,37 +746,82 @@ pub fn ai_panel_state<'a>(
     }
 }
 
-/// 画 AI 决策面板：底部左侧、消息条上方，最多 4 行。
-pub fn draw_ai_panel(state: AiPanelState<'_>, lang: Lang, font: Option<&Font>) {
+/// 画左侧 AI 决策栏；返回钳制后的滚动位置（调用方存回去）。
+///
+/// `scroll_from_bottom` = 0 跟随最新；> 0 表示往上翻了多少行（历史）。
+pub fn draw_ai_panel(
+    state: AiPanelState<'_>,
+    view_end: Option<usize>,
+    lang: Lang,
+    font: Option<&Font>,
+) -> Option<usize> {
     let (lines, dead) = match state {
-        AiPanelState::Hidden => return,
+        AiPanelState::Hidden => return view_end,
         AiPanelState::Live(l) => (l, None),
         AiPanelState::Dead { lines, reason } => (lines, Some(reason)),
     };
-    let sw = screen_width();
     let sh = screen_height();
-    let shown: Vec<String> = lines
+    let (x, y, w, h) = ai_panel_rect(sh);
+    panel(x, y, w, h, 0x0b0f12, true);
+    l10n::text(font, l10n::ui(lang, "ai_panel"), x + 10.0, y + 20.0, 13.0, c(ACCENT));
+
+    let rows: Vec<String> = lines
         .iter()
-        .rev()
-        .take(4)
-        .rev()
-        .map(|s| truncate_for_panel(s, 60))
+        .flat_map(|l| wrap_for_panel(l, AI_PANEL_COLS))
         .collect();
-    let rows = shown.len().max(1) + 1;
-    let h = 12.0 + rows as f32 * 16.0;
-    let w = (sw - SIDEBAR_W - 24.0).max(240.0);
-    let y = sh - 42.0 - 8.0 - h;
-    panel(12.0, y, w, h, 0x0b0f12, true);
-    l10n::text(font, l10n::ui(lang, "ai_panel"), 20.0, y + 16.0, 12.5, c(ACCENT));
-    let mut ty = y + 32.0;
-    for line in &shown {
-        l10n::text(font, line, 20.0, ty, 12.5, c(TEXT_DIM));
-        ty += 16.0;
+    let visible = ai_panel_visible_rows(sh);
+    let len = rows.len();
+    let end = match view_end {
+        None => len,
+        Some(e) => e.min(len).max(visible.min(len)),
+    };
+    let clamped = if end >= len { None } else { Some(end) };
+
+    let (tag, tag_col) = if clamped.is_none() {
+        (l10n::ui(lang, "ai_panel_latest"), 0x8ae09a)
+    } else {
+        (l10n::ui(lang, "ai_panel_hist"), ACCENT)
+    };
+    let tag_dim = l10n::measure(font, tag, 11.5);
+    l10n::text(
+        font,
+        tag,
+        x + w - 10.0 - tag_dim.width,
+        y + 20.0,
+        11.5,
+        c(tag_col),
+    );
+
+    let start = end.saturating_sub(visible);
+    let mut ty = y + 38.0;
+    if rows.is_empty() {
+        l10n::text(
+            font,
+            l10n::ui(lang, "ai_panel_empty"),
+            x + 10.0,
+            ty,
+            12.0,
+            c(TEXT_DIM),
+        );
+    }
+    for row in &rows[start..end] {
+        l10n::text(font, row, x + 10.0, ty, 12.0, c(TEXT_DIM));
+        ty += AI_PANEL_LINE_H;
+    }
+
+    if rows.len() > visible {
+        let hint = l10n::ui(lang, "ai_panel_scroll_hint");
+        l10n::text(font, hint, x + 10.0, y + h - 8.0, 11.0, c(0x5a6470));
     }
     if let Some(reason) = dead {
-        let txt = format!("{}（{}）", l10n::ui(lang, "ai_dead"), reason);
-        l10n::text(font, &txt, 20.0, ty, 12.5, c(0xe06a6a));
+        let txt = wrap_for_panel(
+            &format!("{}（{}）", l10n::ui(lang, "ai_dead"), reason),
+            AI_PANEL_COLS,
+        )
+        .join(" ");
+        l10n::text(font, &txt, x + 10.0, y + h - 24.0, 12.0, c(0xe06a6a));
     }
+    clamped
 }
 
 /// 底部消息条（EVA 文本）。
@@ -1237,21 +1385,65 @@ mod tests {
     }
 
     #[test]
-    fn test_push_ai_line_caps_at_64() {
+    fn test_push_ai_line_caps_at_panel_cap() {
         let mut b = std::collections::VecDeque::new();
-        for i in 0..70 {
+        for i in 0..(AI_PANEL_CAP + 10) {
             push_ai_line(&mut b, format!("{i}"));
         }
-        assert_eq!(b.len(), 64);
-        assert_eq!(b.front().unwrap(), "6");
-        assert_eq!(b.back().unwrap(), "69");
+        assert_eq!(b.len(), AI_PANEL_CAP);
+        assert_eq!(b.front().unwrap(), "10");
+        assert_eq!(b.back().unwrap(), &(AI_PANEL_CAP + 9).to_string());
     }
 
     #[test]
-    fn test_truncate_for_panel_is_char_safe() {
-        assert_eq!(truncate_for_panel("abcdef", 3), "abc");
-        assert_eq!(truncate_for_panel("中文中文", 3), "中文中");
-        assert_eq!(truncate_for_panel("ab", 5), "ab");
+    fn test_wrap_for_panel_respects_display_width() {
+        assert_eq!(wrap_for_panel("abcdef", 3), vec!["abc", "def"]);
+        // CJK 按 2 列：宽 4 → 每行 2 个汉字
+        assert_eq!(wrap_for_panel("中文中文", 4), vec!["中文", "中文"]);
+        assert_eq!(wrap_for_panel("", 10), vec![""]);
+        // 折行不丢字符
+        let joined: String = wrap_for_panel("造 power_plant@(30,40)；推兵→(55,60)", AI_PANEL_COLS)
+            .join("");
+        assert!(joined.contains("power_plant") && joined.contains("推兵"));
+    }
+
+    #[test]
+    fn test_ai_view_end_follows_latest_and_scrolls_history() {
+        // 100 行历史、一屏 10 行：跟随最新 → 往上翻 3 行 → 再往上翻
+        assert_eq!(ai_view_end(None, 1.0, 100, 10), Some(97));
+        assert_eq!(ai_view_end(Some(97), 1.0, 100, 10), Some(94));
+        // 顶到最旧：停在 visible（屏幕刚好填满历史前 10 行）
+        assert_eq!(ai_view_end(Some(10), 1.0, 100, 10), Some(10));
+        // 往下翻回最底 → 恢复跟随最新
+        assert_eq!(ai_view_end(Some(98), -1.0, 100, 10), None);
+        assert_eq!(ai_view_end(Some(90), -1.0, 100, 10), Some(93));
+        // 历史不足一屏：只能跟随最新
+        assert_eq!(ai_view_end(None, 1.0, 5, 10), None);
+        assert_eq!(ai_view_end(Some(4), 1.0, 5, 10), None);
+        // 没有滚动事件：保持锚点（新消息进来时视图不漂移）
+        assert_eq!(ai_view_end(Some(50), 0.0, 100, 10), Some(50));
+    }
+
+    #[test]
+    fn test_ai_view_page_paging() {
+        // 100 行、一屏 10：跟随最新时翻上一页 → 90（显示 80..90）
+        assert_eq!(ai_view_page(None, 1, 100, 10), Some(90));
+        assert_eq!(ai_view_page(Some(90), 1, 100, 10), Some(80));
+        // 顶到最旧：停在 visible
+        assert_eq!(ai_view_page(Some(10), 1, 100, 10), Some(10));
+        // 往下翻回最底 → 跟随最新
+        assert_eq!(ai_view_page(Some(95), -1, 100, 10), None);
+        assert_eq!(ai_view_page(Some(50), -1, 100, 10), Some(60));
+        // 历史不足一屏
+        assert_eq!(ai_view_page(None, 1, 5, 10), None);
+    }
+
+    #[test]
+    fn test_ai_panel_geometry_fits_screen() {
+        let (x, y, w, h) = ai_panel_rect(720.0);
+        assert_eq!((x, y, w), (8.0, 8.0, AI_PANEL_W));
+        assert!(y + h <= 720.0 - 50.0 + 0.01, "不能压到消息条");
+        assert!(ai_panel_visible_rows(720.0) >= 20, "侧栏应该能显示很多行");
     }
 
     #[test]
