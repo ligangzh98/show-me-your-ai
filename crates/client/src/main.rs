@@ -26,7 +26,7 @@ mod sprites_meta;
 mod terrain;
 mod ui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -109,6 +109,8 @@ struct Cfg {
     shot_dir: Option<PathBuf>,
     /// 精灵校验图目录（`--sprite-sheet`：把烘焙精灵画成一张接触表后退出）。
     sprite_sheet: Option<PathBuf>,
+    /// 本地 AI 代打的本局参数（`None` = 我自己玩）。
+    llm: Option<menu::LlmLaunch>,
 }
 
 fn usage() -> &'static str {
@@ -137,6 +139,7 @@ fn parse_args() -> Result<Cfg, String> {
         demo: false,
         shot_dir: None,
         sprite_sheet: None,
+        llm: None,
     };
     let mut slot_set = false;
     let mut i = 0;
@@ -201,6 +204,10 @@ fn parse_args() -> Result<Cfg, String> {
 
 /// 客户端网络面：观察帧（最新帧覆盖）、终局、断线标记、指令通道。
 struct Net {
+    /// 本地 AI Bot 的 stdout 摘要（最近若干行）。
+    ai_lines: Arc<Mutex<std::collections::VecDeque<String>>>,
+    /// Bot 掉线原因（`Some` = 已掉线）。
+    ai_dead: Arc<Mutex<Option<String>>>,
     obs: Arc<Mutex<Option<Observation>>>,
     end: Arc<Mutex<Option<EndState>>>,
     closed: Arc<AtomicBool>,
@@ -472,7 +479,12 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         .map_err(|e| format!("启动 tcp_host 失败: {e}"))?;
     children.push(host);
 
-    // 作为席位 1 连接（同一条公开握手；重试直到宿主监听就绪）。
+    // 席位模式：我自己玩 = 席位 1 玩家；本地 AI 代打 = 旁观席位 8（Bot 坐 1）。
+    let (my_slot, my_role) = match launch.my_seat {
+        menu::MySeat::Human => (1u8, Role::Player),
+        menu::MySeat::LocalAi => (8u8, Role::Spectator),
+    };
+    // 作为本席位连接（同一条公开握手；重试直到宿主监听就绪）。
     let hs = Handshake {
         engine_version: ENGINE_VERSION.to_string(),
         ruleset_hash: rules.hash(),
@@ -481,8 +493,8 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         hp_scale: HP_SCALE as u32,
         money_scale: MONEY_SCALE as u32,
         tick_hz: rules.tick_hz,
-        slot: 1,
-        role: Role::Player,
+        slot: my_slot,
+        role: my_role,
     };
     let mut last = String::new();
     let mut conn = None;
@@ -567,6 +579,49 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         kill_children(&mut children);
         return Err(format!("对手 Bot 启动失败（{st}）"));
     }
+
+    // 本地 AI：再拉起替身 Bot，并确认对局真的推起来了（看门狗 20 s）。
+    if let (menu::MySeat::LocalAi, Some(llm)) = (&launch.my_seat, &launch.llm) {
+        let meta = launch.log_path.with_extension("handshake.json");
+        let stem = launch
+            .log_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("match");
+        let bot_log = PathBuf::from("out/llm").join(format!("{stem}.log"));
+        let bot = match spawn_ai_bot(&addr, &meta, &launch.map, llm, &bot_log) {
+            Ok(c) => c,
+            Err(e) => {
+                kill_children(&mut children);
+                return Err(e);
+            }
+        };
+        children.push(bot);
+        let mut net = spawn_io(conn);
+        if let Err(e) = wait_first_frame(&net, &mut children) {
+            kill_children(&mut children);
+            return Err(e);
+        }
+        net.children = children;
+        trace(&format!("开局: 本地 AI 代打（Bot 席位 1，旁观 {addr}）"));
+        let cfg = Cfg {
+            connect_addr: Some(addr),
+            embedded: false,
+            menu: false,
+            quick: false,
+            initial_speed_permille: launch.speed_permille,
+            map: launch.map,
+            slot: 8,
+            spectator: true,
+            seed: launch.seed,
+            echo_bots: 0,
+            demo: false,
+            shot_dir: None,
+            sprite_sheet: None,
+            llm: Some(llm.clone()),
+        };
+        return Ok((cfg, map, rules, net));
+    }
     trace(&format!("开局: TCP 已连接 {addr}（席位 1，{map_arg}）"));
 
     let mut net = spawn_io(conn);
@@ -585,8 +640,67 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         demo: false,
         shot_dir: None,
         sprite_sheet: None,
+        llm: None,
     };
     Ok((cfg, map, rules, net))
+}
+
+/// 拉起本地 AI 替身 Bot（密钥走环境变量，不进 argv）。
+fn spawn_ai_bot(
+    addr: &str,
+    meta: &Path,
+    map: &Path,
+    llm: &menu::LlmLaunch,
+    log: &Path,
+) -> Result<Child, String> {
+    if let Some(dir) = log.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建 AI 日志目录失败：{e}"))?;
+    }
+    let meta_arg = meta.to_str().ok_or_else(|| "meta 路径非 UTF-8".to_string())?;
+    let map_arg = map.to_str().ok_or_else(|| "地图路径非 UTF-8".to_string())?;
+    let log_arg = log.to_str().ok_or_else(|| "AI 日志路径非 UTF-8".to_string())?;
+    let args = llm::llm_bot_argv(addr, meta_arg, map_arg, llm.cadence_secs, log_arg);
+    let mut cmd = Command::new("python3");
+    cmd.args(args)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    for (k, v) in llm::check_env(&llm.api_key) {
+        cmd.env(k, v);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("启动本地 AI Bot 失败（找不到 python3？）：{e}"))
+}
+
+/// 开局看门狗：等 `tick >= 1` 的第一帧；20 s 没等到（或子进程退出）就报错。
+fn wait_first_frame(net: &Net, children: &mut [Child]) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        let saw = net
+            .obs
+            .lock()
+            .ok()
+            .and_then(|o| o.as_ref().map(|x| x.tick >= 1))
+            .unwrap_or(false);
+        if saw {
+            return Ok(());
+        }
+        let exit = children.iter_mut().find_map(|c| match c.try_wait() {
+            Ok(Some(st)) => Some(st.code().unwrap_or(-1)),
+            _ => None,
+        });
+        match llm::watch_verdict(start.elapsed(), false, exit) {
+            llm::WatchVerdict::Continue => thread::sleep(Duration::from_millis(100)),
+            llm::WatchVerdict::Timeout => {
+                return Err(
+                    "本地 AI 在 20 秒内没有把对局推起来（看 out/llm/ 下的 Bot 日志）"
+                        .to_string(),
+                )
+            }
+            llm::WatchVerdict::ChildExited(code) => {
+                return Err(format!("子进程提前退出（{code}）：本地 AI 没连上宿主"))
+            }
+        }
+    }
 }
 
 /// TCP 连宿主（真实 socket；I/O 线程独占 [`Connection`]，指令走通道）。
@@ -690,7 +804,15 @@ fn spawn_embedded(cfg: &Cfg, map: &MapData, rules: &Ruleset) -> Result<Net, Stri
             }
         }
     });
-    Ok(Net { obs: obs_slot, end: end_slot, closed, cmd_tx, children: Vec::new() })
+    Ok(Net {
+        ai_lines: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        ai_dead: Arc::new(Mutex::new(None)),
+        obs: obs_slot,
+        end: end_slot,
+        closed,
+        cmd_tx,
+        children: Vec::new(),
+    })
 }
 
 /// 宿主侧推帧（每席位一队列；满则丢新帧，模拟永不阻塞）。
@@ -724,7 +846,15 @@ fn spawn_io(mut conn: Connection) -> Net {
             }
         }
     });
-    Net { obs: obs_slot, end: end_slot, closed, cmd_tx, children: Vec::new() }
+    Net {
+        ai_lines: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        ai_dead: Arc::new(Mutex::new(None)),
+        obs: obs_slot,
+        end: end_slot,
+        closed,
+        cmd_tx,
+        children: Vec::new(),
+    }
 }
 
 /// 游戏主循环（macroquad 帧循环）。

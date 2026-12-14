@@ -192,6 +192,57 @@ impl ProfileStore {
 }
 
 // ---------------------------------------------------------------------------
+// 开局编排（旁观闸门 + 开局看门狗）
+// ---------------------------------------------------------------------------
+
+/// 开局看门狗：拉起两个 Bot 后，这么久没看到 `tick >= 1` 的帧就回菜单。
+pub const START_WATCHDOG: Duration = Duration::from_secs(20);
+
+/// 开局看门狗判定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchVerdict {
+    /// 继续等（或对局已经在跑）。
+    Continue,
+    /// 超时：两个 Bot 没把对局推起来。
+    Timeout,
+    /// 子进程提前退出（退出码）。
+    ChildExited(i32),
+}
+
+/// 纯函数：给定「已等多久 / 是否见到帧 / 子进程是否退出」给出判定。
+pub fn watch_verdict(elapsed: Duration, saw_frame: bool, child_exit: Option<i32>) -> WatchVerdict {
+    if saw_frame {
+        return WatchVerdict::Continue;
+    }
+    if let Some(code) = child_exit {
+        return WatchVerdict::ChildExited(code);
+    }
+    if elapsed >= START_WATCHDOG {
+        return WatchVerdict::Timeout;
+    }
+    WatchVerdict::Continue
+}
+
+/// 替身 Bot 的启动参数（密钥不在这里：走环境变量）。
+pub fn llm_bot_argv(addr: &str, meta: &str, map: &str, cadence: u64, log: &str) -> Vec<String> {
+    vec![
+        "bots/llm_commander/main.py".to_string(),
+        "--addr".to_string(),
+        addr.to_string(),
+        "--slot".to_string(),
+        "1".to_string(),
+        "--meta".to_string(),
+        meta.to_string(),
+        "--map".to_string(),
+        map.to_string(),
+        "--cadence".to_string(),
+        cadence.to_string(),
+        "--log".to_string(),
+        log.to_string(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
 // 检测（开局前的真实链路探活）
 // ---------------------------------------------------------------------------
 
@@ -596,6 +647,44 @@ mod tests {
         assert!(matches!(s, CheckState::Ready { .. }));
         s.apply(CheckOutcome::Timeout);
         assert!(matches!(s, CheckState::Failed { .. }));
+    }
+
+    // ---- 开局编排（Task 5）----------------------------------------------
+
+    #[test]
+    fn test_llm_bot_argv_shape() {
+        let a = llm_bot_argv(
+            "127.0.0.1:9",
+            "out/m.handshake.json",
+            "data/maps/field_96.toml",
+            3,
+            "out/llm/x.log",
+        );
+        assert_eq!(a[0], "bots/llm_commander/main.py");
+        assert_eq!(a[a.len() - 1], "out/llm/x.log");
+        assert!(a.windows(2).any(|w| w == ["--slot", "1"]));
+        assert!(a.windows(2).any(|w| w == ["--addr", "127.0.0.1:9"]));
+    }
+
+    #[test]
+    fn test_watch_verdict() {
+        assert_eq!(
+            watch_verdict(Duration::from_secs(3), true, None),
+            WatchVerdict::Continue
+        );
+        assert_eq!(
+            watch_verdict(Duration::from_secs(21), false, None),
+            WatchVerdict::Timeout
+        );
+        assert_eq!(
+            watch_verdict(Duration::from_secs(2), false, Some(2)),
+            WatchVerdict::ChildExited(2)
+        );
+        // 已有帧就不再看门狗（对局已经在跑）。
+        assert_eq!(
+            watch_verdict(Duration::from_secs(60), true, Some(2)),
+            WatchVerdict::Continue
+        );
     }
 
     #[cfg(unix)]
