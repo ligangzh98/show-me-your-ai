@@ -156,6 +156,16 @@ def selftest():
     empty_cmds, empty_errs = commander.parse_model_output("")
     assert empty_cmds == [] and "空内容" in empty_errs[0], empty_errs
 
+    # ---- 客户端关窗口 → stdout 管道断开：不许抛 BrokenPipeError ----
+    class _Boom:
+        def write(self, _s):
+            raise BrokenPipeError
+
+        def flush(self):
+            raise BrokenPipeError
+
+    assert commander.safe_print("x", _Boom()) is False
+
     # ---- 失败策略与摘要行（Task 10）----
     # 校验错误不算掉线（模型答了、只是指令不合法：回喂即可）。
     assert commander.should_count_failure(True, []) is True

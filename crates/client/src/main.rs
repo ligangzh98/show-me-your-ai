@@ -976,7 +976,7 @@ async fn run(
     cfg: Cfg,
     map: MapData,
     rules: Ruleset,
-    net: Net,
+    mut net: Net,
     cjk_font: Option<Font>,
     lang: l10n::Lang,
 ) {
@@ -1157,7 +1157,10 @@ async fn run(
                 if inside(ui::quit_button_rect()) {
                     handled = true;
                     if ui.quit_armed {
-                        trace("退出游戏（用户确认）——关闭窗口，宿主与 AI 自行收尾");
+                        trace("退出游戏（用户确认）——收尾：杀掉宿主与 AI 子进程");
+                        // 显式退出时把子进程收干净；否则 Bot 的 stdout 会被截断成
+                        // BrokenPipe 堆栈，宿主还要靠「席位掉线」才能结束。
+                        kill_children(&mut net.children);
                         std::process::exit(0);
                     }
                     ui.quit_armed = true;

@@ -6,8 +6,10 @@
 import ast
 import json
 import pathlib
+import os
 import queue
 import socket
+import sys
 import threading
 import time
 import urllib.request
@@ -597,6 +599,39 @@ def render_prompt(digest, rules):
 # ---------------------------------------------------------------------------
 
 
+_STDOUT_OK = True
+
+
+def stdout_ok():
+    """stdout 管道还活着吗（客户端关窗口会把读端关掉）。"""
+    return _STDOUT_OK
+
+
+def silence_stdout():
+    """把 stdout 指向 /dev/null：解释器退出时就不会再 flush 到断掉的管道。"""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
+def safe_print(text, stream=None):
+    """打一行到 stdout；父进程关掉管道（EPIPE）时返回 False，不抛栈。"""
+    global _STDOUT_OK
+    if stream is None:
+        if not _STDOUT_OK:
+            return False
+        stream = sys.stdout
+    try:
+        stream.write(str(text) + "\n")
+        stream.flush()
+    except (BrokenPipeError, OSError):
+        _STDOUT_OK = False
+        return False
+    return True
+
+
 class FailurePolicy:
     """连续失败计数：成功一次清零，连续 N 次返回 True（该退出）。"""
 
@@ -833,19 +868,18 @@ def _log(path, text):
 def run(args):
     """棋盘循环：每 `cadence` 秒问一次模型，把指令交给读线程发出。"""
     if not args.meta:
-        print("[llm] 需要 --meta <host>.handshake.json", flush=True)
+        safe_print("[llm] 需要 --meta <host>.handshake.json")
         return 2
     if not args.model:
-        print("[llm] 需要 --model <模型名>", flush=True)
+        safe_print("[llm] 需要 --model <模型名>")
         return 2
 
     meta = protocol.load_meta(args.meta, args.slot)
     sock = socket.create_connection(_addr(args.addr), timeout=30)
     hs = handshake(sock, args.slot, meta)
-    print(
+    safe_print(
         "[llm] 握手通过：coord_scale=%d hp_scale=%d money_scale=%d tick_hz=%d"
-        % (hs["coord_scale"], hs["hp_scale"], hs["money_scale"], hs["tick_hz"]),
-        flush=True,
+        % (hs["coord_scale"], hs["hp_scale"], hs["money_scale"], hs["tick_hz"])
     )
 
     rules = load_rules(args.map)
@@ -867,7 +901,7 @@ def run(args):
             digest = build_digest(obs, rules, walk, history, (w, h))
             msgs = render_prompt(digest, rules)
             # 本地大模型一轮可能十几秒：先给一行「在等模型」，别让面板看着像死了。
-            print("[T=%d] 请求模型…" % last_tick, flush=True)
+            safe_print("[T=%d] 请求模型…" % last_tick)
             started_call = time.time()
             content, err = call_model(
                 args.base_url,
@@ -897,7 +931,7 @@ def run(args):
                 )
             if should_count_failure(bool(err), kinds):
                 if policy.fail(err):
-                    print("[llm] AI 掉线：%s" % err, flush=True)
+                    safe_print("[llm] AI 掉线：%s" % err)
                     return 2
             else:
                 policy.ok()
@@ -911,13 +945,23 @@ def run(args):
                 elapsed=elapsed,
                 seconds=last_tick / float(hs["tick_hz"]),
             )
-            print(line, flush=True)
+            safe_print(line)
+            if not stdout_ok():
+                # 父进程（客户端）没了：静默退出，让宿主按掉线收尾。
+                link.closed = True
+                break
             history.append(line)
             history = history[-6:]
         elapsed = time.time() - started
         time.sleep(max(0.05, float(args.cadence) - elapsed))
 
-    print("[llm] 对端关闭，正常收尾", flush=True)
+    safe_print("[llm] 对端关闭，正常收尾")
+    try:
+        sock.close()
+    except OSError:
+        pass
+    if not stdout_ok():
+        silence_stdout()
     return 0
 
 
