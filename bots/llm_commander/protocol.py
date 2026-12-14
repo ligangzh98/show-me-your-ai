@@ -169,7 +169,9 @@ def decode_observation(obj, hs):
                 "kind": strict_int(e["kind"], "entities[%d].kind" % i),
                 "gx": to_grid(strict_int(e["pos_x"], "entities[%d].pos_x" % i), coord_scale),
                 "gy": to_grid(strict_int(e["pos_y"], "entities[%d].pos_y" % i), coord_scale),
-                "hp": to_hp(strict_int(e["hp"], "entities[%d].hp" % i), hp_scale),
+                # 引擎 `entity_view` 发的是**原始 HP**（`hp: e.hp`），并未按 HP_SCALE 缩放；
+                # 除以 256 会把 1000 血显示成 4，模型会误判「基地车快死了」。
+                "hp": strict_int(e["hp"], "entities[%d].hp" % i),
                 "constructing": constructing,
                 "primary": bool(e.get("primary", False)),
             }

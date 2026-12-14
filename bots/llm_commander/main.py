@@ -40,8 +40,8 @@ def sample_obs():
         "tick": 120,
         "you": 1,
         "entities": [
-            {"id": 5, "owner": 1, "kind": 2, "pos_x": 5 * 1024, "pos_y": 6 * 1024, "hp": 1500 * 256},
-            {"id": 77, "owner": 0, "kind": 8, "pos_x": 40 * 1024, "pos_y": 42 * 1024, "hp": 200 * 256},
+            {"id": 5, "owner": 1, "kind": 2, "pos_x": 5 * 1024, "pos_y": 6 * 1024, "hp": 1500},
+            {"id": 77, "owner": 0, "kind": 8, "pos_x": 40 * 1024, "pos_y": 42 * 1024, "hp": 200},
         ],
         "economy": {"funds": 10000, "power_supply": 200, "power_demand": 120},
         "production": [
@@ -57,6 +57,8 @@ def selftest():
     assert protocol.decode_line('{"a":1}')["a"] == 1
     obs = protocol.decode_observation(sample_obs(), hs)
     assert obs["entities"][0]["gx"] == 5, obs["entities"][0]
+    # 原始 HP（引擎未应用 HP_SCALE）：1000 血不能显示成 4
+    assert obs["entities"][0]["hp"] == 1500, obs["entities"][0]
     assert obs["entities"][0]["gy"] == 6
     assert obs["pending_placement"] == [7]
     assert obs["ore"][0]["amount"] == 5000
@@ -74,6 +76,7 @@ def selftest():
 
     digest = commander.build_digest(obs, rules, walk, [], (96, 96))
     assert "power_plant" in digest, digest[:200]
+    assert "hp 1500/1500" in digest, digest[:400]
     assert "资金" in digest or "funds" in digest
     assert len(digest) < 12000, len(digest)
 
@@ -142,6 +145,16 @@ def selftest():
         "base_url",
         "model",
     } <= opts, opts
+
+    # ---- thinking 模型：content 空时回退 reasoning_content（review 后修复）----
+    content, err = commander.extract_content(
+        {"choices": [{"message": {"content": "", "reasoning_content": '{"commands":[]}'}}]}
+    )
+    assert err == "" and '"commands"' in content, (content, err)
+    content, err = commander.extract_content({"choices": [{"message": {"content": "  "}}]})
+    assert err == "" and content == ""
+    empty_cmds, empty_errs = commander.parse_model_output("")
+    assert empty_cmds == [] and "空内容" in empty_errs[0], empty_errs
 
     # ---- 失败策略与摘要行（Task 10）----
     # 校验错误不算掉线（模型答了、只是指令不合法：回喂即可）。

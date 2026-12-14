@@ -239,8 +239,16 @@ def _own_summary(obs, rules):
         if e.get("primary"):
             extra.append("主厂")
         lines.append(
-            "- #%d %s @ (%.0f,%.0f) hp %.0f %s"
-            % (e["id"], name, e["gx"], e["gy"], e["hp"], " ".join(extra))
+            "- #%d %s @ (%.0f,%.0f) hp %d/%d %s"
+            % (
+                e["id"],
+                name,
+                e["gx"],
+                e["gy"],
+                e["hp"],
+                rules.get(name, {}).get("hp", 0),
+                " ".join(extra),
+            )
         )
     return "\n".join(lines)
 
@@ -375,6 +383,10 @@ def parse_model_output(text):
     """
     if not isinstance(text, str):
         return [], ["模型输出不是字符串"]
+    if not text.strip():
+        return [], [
+            "模型返回了空内容（thinking 模式把 token 用光了？可加 /no_think 或关思考）"
+        ]
     obj = _extract_json_obj(text)
     if obj is None:
         return [], ["输出里没有可解析的 JSON 对象"]
@@ -524,6 +536,9 @@ def render_system(rules):
     lines = []
     lines.append("你是一局即时战略游戏的指挥官。你只能操作自己的阵营，输出必须是 JSON。")
     lines.append("")
+    lines.append("只输出 JSON，不要输出思考过程、不要解释、不要代码块。")
+    lines.append("（Qwen3 系模型请按 /no_think 处理：直接给 JSON。）")
+    lines.append("")
     lines.append("输出格式（严格）：")
     lines.append('{"reasoning":"一句话为什么","commands":[ ... ]}')
     lines.append("commands 为空数组表示本轮不动。不要输出 JSON 以外的任何文字。")
@@ -562,6 +577,8 @@ def render_system(rules):
     lines.append("")
     lines.append("一条参考开局（参考，不强制）：")
     lines.append("deploy 基地车 → 建造厂 → 电厂 → 精炼厂 → 战车工厂/兵营 → 矿车 → 出兵推线。")
+    lines.append("")
+    lines.append("/no_think")
     return "\n".join(lines)
 
 
@@ -659,6 +676,22 @@ def state_line(tick, kinds, errors, names=None, elapsed=None):
 # ---------------------------------------------------------------------------
 
 
+def extract_content(obj):
+    """从 `/chat/completions` 响应里取助手文本。
+
+    thinking 模型（Qwen3 等）可能把内容全写进 `reasoning_content`、`content` 为空，
+    这里回退到 reasoning 字段，保证「模型其实答了」的轮次不被当成空回复。
+    """
+    try:
+        message = obj["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError):
+        return "", "响应缺少 choices[0].message"
+    content = message.get("content") or ""
+    if not content.strip():
+        content = message.get("reasoning_content") or message.get("reasoning") or ""
+    return content, ""
+
+
 def call_model(base_url, model, api_key, messages, timeout=60.0):
     """调 `/chat/completions`；返回 `(content, error)`（error 非空即失败）。"""
     url = base_url.rstrip("/") + "/chat/completions"
@@ -679,10 +712,7 @@ def call_model(base_url, model, api_key, messages, timeout=60.0):
         obj = json.loads(raw)
     except Exception:  # noqa: BLE001
         return "", "端点返回的不是 JSON（可能不是 OpenAI 兼容端点）"
-    try:
-        return obj["choices"][0]["message"]["content"], ""
-    except Exception:  # noqa: BLE001
-        return "", "响应缺少 choices[0].message.content"
+    return extract_content(obj)
 
 
 # ---------------------------------------------------------------------------
