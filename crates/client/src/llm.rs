@@ -10,7 +10,12 @@
 //! - 档案上限 [`MAX_PROFILES`]；超限拒绝保存且不改动内存状态。
 
 use std::fs;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -186,6 +191,192 @@ impl ProfileStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 检测（开局前的真实链路探活）
+// ---------------------------------------------------------------------------
+
+/// 检测结果（`--check` 的一行 JSON 解码后）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckReport {
+    pub ok: bool,
+    pub model: String,
+    pub latency_ms: u64,
+    pub step: String,
+    pub error: String,
+    pub hint: String,
+}
+
+/// 检测状态（菜单徽标与开始闸门都只认这个）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckState {
+    /// 没有可用的表单内容。
+    NotConfigured,
+    /// 有配置，但从未检测 / 字段改过。
+    Unchecked,
+    /// 后台检测进行中。
+    Checking,
+    /// 通过：显示模型名与延迟。
+    Ready { model: String, latency_ms: u64 },
+    /// 失败：给原因与排查提示。
+    Failed { error: String, hint: String },
+}
+
+/// 解析 `--check` 的一行输出；**永不 panic**。
+///
+/// 非 JSON / 缺字段 / 空对象一律视为「检测输出无法解析」（`step = "client"`）。
+pub fn parse_check_line(line: &str) -> CheckReport {
+    #[derive(Deserialize, Default)]
+    struct Raw {
+        #[serde(default)]
+        ok: bool,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        latency_ms: u64,
+        #[serde(default)]
+        step: String,
+        #[serde(default)]
+        error: String,
+        #[serde(default)]
+        hint: String,
+    }
+    let Ok(raw) = serde_json::from_str::<Raw>(line.trim()) else {
+        return CheckReport {
+            ok: false,
+            step: "client".to_string(),
+            error: "检测输出无法解析".to_string(),
+            ..Default::default()
+        };
+    };
+    // `{}` 这类「解析成功但什么都没说」同样归为解析失败：不给假失败原因。
+    if !raw.ok && raw.step.is_empty() {
+        return CheckReport {
+            ok: false,
+            step: "client".to_string(),
+            error: "检测输出无法解析".to_string(),
+            ..Default::default()
+        };
+    }
+    CheckReport {
+        ok: raw.ok,
+        model: raw.model,
+        latency_ms: raw.latency_ms,
+        step: raw.step,
+        error: raw.error,
+        hint: raw.hint,
+    }
+}
+
+/// `--check` 子进程参数（脚本路径 + 两个值旗标）。
+pub fn check_argv(base_url: &str, model: &str) -> Vec<String> {
+    vec![
+        "bots/llm_commander/main.py".to_string(),
+        "--check".to_string(),
+        "--base-url".to_string(),
+        base_url.to_string(),
+        "--model".to_string(),
+        model.to_string(),
+    ]
+}
+
+/// 密钥走环境变量（不进 argv，`ps` 看不到）。
+pub fn check_env(api_key: &str) -> Vec<(String, String)> {
+    if api_key.is_empty() {
+        Vec::new()
+    } else {
+        vec![("LLM_API_KEY".to_string(), api_key.to_string())]
+    }
+}
+
+/// 检测子进程超时（记住：菜单帧循环绝不阻塞）。
+pub const CHECK_WATCHDOG: Duration = Duration::from_secs(25);
+
+/// 是否已超过检测看门狗期限。
+pub fn check_expired(elapsed: Duration) -> bool {
+    elapsed >= CHECK_WATCHDOG
+}
+
+/// 检测结果（异步返回）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    Report(CheckReport),
+    Timeout,
+    SpawnFailed(String),
+}
+
+/// 后台检测句柄：每帧 `poll` 一次，超时则杀子进程。
+pub struct CheckHandle {
+    pub rx: Receiver<CheckOutcome>,
+    pub started: Instant,
+    pub child: Child,
+}
+
+impl CheckHandle {
+    /// 轮询结果；返回 `Some` 时调用方应丢弃本句柄（子进程已收尾或已杀）。
+    pub fn poll(&mut self) -> Option<CheckOutcome> {
+        if let Ok(out) = self.rx.try_recv() {
+            let _ = self.child.wait();
+            return Some(out);
+        }
+        if check_expired(self.started.elapsed()) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            return Some(CheckOutcome::Timeout);
+        }
+        None
+    }
+}
+
+/// 起一次检测（`python3 bots/llm_commander/main.py --check …`）。
+pub fn start_check(base_url: &str, model: &str, api_key: &str) -> Result<CheckHandle, String> {
+    let mut cmd = Command::new("python3");
+    cmd.args(check_argv(base_url, model))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in check_env(api_key) {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动检测失败（找不到 python3？）：{e}"))?;
+    let Some(stdout) = child.stdout.take() else {
+        return Err("检测子进程没有 stdout".to_string());
+    };
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let mut reader = std::io::BufReader::new(stdout);
+        if reader.read_line(&mut line).is_ok() {
+            let _ = tx.send(CheckOutcome::Report(parse_check_line(&line)));
+        }
+    });
+    Ok(CheckHandle { rx, started: Instant::now(), child })
+}
+
+impl CheckState {
+    /// 把一次检测结果落到状态上。
+    pub fn apply(&mut self, out: CheckOutcome) {
+        *self = match out {
+            CheckOutcome::Report(r) if r.ok => CheckState::Ready {
+                model: r.model,
+                latency_ms: r.latency_ms,
+            },
+            CheckOutcome::Report(r) => CheckState::Failed {
+                error: if r.error.is_empty() { "检测失败".to_string() } else { r.error },
+                hint: r.hint,
+            },
+            CheckOutcome::Timeout => CheckState::Failed {
+                error: "检测超时".to_string(),
+                hint: "端点没有在 25 秒内回应".to_string(),
+            },
+            CheckOutcome::SpawnFailed(e) => CheckState::Failed {
+                error: e,
+                hint: "确认 python3 可用".to_string(),
+            },
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +532,82 @@ mod tests {
         ProfileStore::default().save(&path).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    // ---- 检测状态机（Task 2）--------------------------------------------
+
+    #[test]
+    fn test_parse_check_line_ok_and_fail() {
+        let ok =
+            parse_check_line(r#"{"ok":true,"model":"qwen2.5:14b","latency_ms":318,"json_ok":true}"#);
+        assert!(ok.ok);
+        assert_eq!(ok.model, "qwen2.5:14b");
+        assert_eq!(ok.latency_ms, 318);
+
+        let bad = parse_check_line(
+            r#"{"ok":false,"step":"connect","error":"refused","hint":"ollama serve"}"#,
+        );
+        assert!(!bad.ok);
+        assert_eq!(bad.step, "connect");
+        assert_eq!(bad.hint, "ollama serve");
+    }
+
+    #[test]
+    fn test_parse_check_line_garbage_is_a_failure_not_a_panic() {
+        for line in ["", "not json", "{}", "[1,2]"] {
+            let r = parse_check_line(line);
+            assert!(!r.ok, "line={line:?}");
+            assert_eq!(r.step, "client", "line={line:?}");
+        }
+    }
+
+    #[test]
+    fn test_check_argv_and_env() {
+        assert_eq!(
+            check_argv("http://127.0.0.1:11434/v1", "qwen2.5:14b"),
+            vec![
+                "bots/llm_commander/main.py".to_string(),
+                "--check".to_string(),
+                "--base-url".to_string(),
+                "http://127.0.0.1:11434/v1".to_string(),
+                "--model".to_string(),
+                "qwen2.5:14b".to_string(),
+            ]
+        );
+        assert!(check_env("").is_empty());
+        assert_eq!(
+            check_env("sk-1"),
+            vec![("LLM_API_KEY".to_string(), "sk-1".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_check_expired_after_watchdog() {
+        assert!(!check_expired(Duration::from_millis(24_000)));
+        assert!(check_expired(Duration::from_millis(25_000)));
+    }
+
+    #[test]
+    fn test_check_state_applies_outcomes() {
+        let mut s = CheckState::NotConfigured;
+        s.apply(CheckOutcome::Report(parse_check_line(
+            r#"{"ok":true,"model":"m","latency_ms":12}"#,
+        )));
+        assert!(matches!(s, CheckState::Ready { .. }));
+        s.apply(CheckOutcome::Timeout);
+        assert!(matches!(s, CheckState::Failed { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_poll_kills_child_on_timeout() {
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut h = CheckHandle {
+            rx,
+            started: Instant::now() - Duration::from_secs(26),
+            child,
+        };
+        assert_eq!(h.poll(), Some(CheckOutcome::Timeout));
     }
 }
