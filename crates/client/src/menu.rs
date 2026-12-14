@@ -290,16 +290,18 @@ pub fn backspace(f: &mut AiForm, fld: Field) {
     field_slot(f, fld).pop();
 }
 
-/// 粘贴：清洗控制字符后追加，超上限截断（**不写换行进配置**）。
+/// 粘贴：**替换**该栏内容（清洗控制字符、超上限截断、不写换行进配置）。
+///
+/// 地址/密钥这类字段，粘贴的语义几乎总是「换成我剪贴板里这份」；
+/// 追加会把旧前缀留在前面（例如预填的 Ollama 地址），反而容易出错。
 pub fn paste(f: &mut AiForm, fld: Field, text: &str) {
     let limit = field_limit(fld);
-    let s = field_slot(f, fld);
-    for ch in text.chars().filter(|c| !c.is_control()) {
-        if s.chars().count() >= limit {
-            break;
-        }
-        s.push(ch);
-    }
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect();
+    *field_slot(f, fld) = clean;
 }
 
 /// 档案 → 表单。
@@ -399,7 +401,9 @@ pub enum ModalButton {
     Next,
     Save,
     Delete,
+    New,
     Check,
+    Paste,
     Close,
 }
 
@@ -412,7 +416,9 @@ pub fn modal_button_rect(sw: f32, sh: f32, which: ModalButton) -> (f32, f32, f32
         ModalButton::Next => (mx + 468.0, my + 58.0, 32.0, 28.0),
         ModalButton::Save => (mx + 512.0, my + 58.0, 84.0, 28.0),
         ModalButton::Delete => (mx + 604.0, my + 58.0, 84.0, 28.0),
+        ModalButton::New => (mx + 696.0, my + 58.0, 68.0, 28.0),
         ModalButton::Check => (mx + 118.0, my + 372.0, 110.0, 32.0),
+        ModalButton::Paste => (mx + 690.0, my + 372.0, 74.0, 32.0),
     }
 }
 
@@ -447,6 +453,21 @@ pub fn default_speed_idx(seat: MySeat, touched: bool, current: usize) -> usize {
 /// 清空某字段（最简的「替换」入口：⌘A / ⌘U）。
 pub fn clear_field(f: &mut AiForm, fld: Field) {
     field_slot(f, fld).clear();
+}
+
+/// 路径显示：把 HOME 前缀缩成 `~`。
+pub fn pretty_path(path: &std::path::Path) -> String {
+    let home = std::env::var("HOME").ok();
+    pretty_path_with(path, home.as_deref())
+}
+
+/// 纯函数版（便于单测）。
+pub fn pretty_path_with(path: &std::path::Path, home: Option<&str>) -> String {
+    let s = path.to_string_lossy().to_string();
+    match home {
+        Some(h) if !h.is_empty() && s.starts_with(h) => format!("~{}", &s[h.len()..]),
+        _ => s,
+    }
 }
 
 /// 本地 AI 代打目前只支持 1v1（多席位模式还没接替身 Bot）。
@@ -569,6 +590,7 @@ impl AiModalState {
             return;
         }
         self.store.selected = Some(p.name.clone());
+        self.form.name = p.name.clone();
         self.saved = Some(p);
         self.error = match self.store.save(&crate::llm::profiles_path()) {
             Ok(()) => Some("已保存".to_string()),
@@ -648,6 +670,12 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
 
     // 档案行
     l10n::text(font, l10n::ui(lang, "ai_profiles"), mx + 24.0, my + 78.0, 15.0, art::c(TEXT));
+    let count_txt = format!(
+        "{}/{}",
+        ai.store.profiles.len(),
+        crate::llm::MAX_PROFILES
+    );
+    l10n::text(font, &count_txt, mx + 66.0, my + 78.0, 12.0, art::c(DIM));
     if button(font, modal_button_rect(sw, sh, ModalButton::Prev), "<", false, 14.0, mxp, myp, pressed) && !checking {
         ai.cycle_profile(-1);
     }
@@ -669,6 +697,16 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
     let can_del = ai.saved.is_some() && !checking;
     if button(font, modal_button_rect(sw, sh, ModalButton::Delete), l10n::ui(lang, "delete"), can_del, 14.0, mxp, myp, pressed) && can_del {
         ai.delete_profile();
+    }
+    let can_new = !checking && ai.store.profiles.len() < crate::llm::MAX_PROFILES;
+    if button(font, modal_button_rect(sw, sh, ModalButton::New), l10n::ui(lang, "new_profile"), can_new, 14.0, mxp, myp, pressed) && can_new {
+        // 新建：清空表单、脱离当前档案（保存时用新名字落盘 —— 多档案入口）。
+        ai.form = AiForm::new_profile();
+        ai.saved = None;
+        ai.check = CheckState::Unchecked;
+        ai.error = None;
+        ai.confirm_close = false;
+        ai.focus = Some(Field::Name);
     }
 
     // 四个输入框
@@ -793,6 +831,27 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
     if is_key_pressed(KeyCode::Enter) && !checking {
         ai.start_check();
     }
+    if button(font, modal_button_rect(sw, sh, ModalButton::Paste), l10n::ui(lang, "paste"), !checking, 14.0, mxp, myp, pressed) && !checking {
+        if let Some(fld) = ai.focus {
+            if let Some(txt) = macroquad::miniquad::window::clipboard_get() {
+                paste(&mut ai.form, fld, &txt);
+                ai.mark_edited();
+                ai.error = None;
+            }
+        } else {
+            ai.error = Some(l10n::ui(lang, "paste_first").to_string());
+        }
+    }
+    // 配置文件位置（方便直接改 json；显示时把 HOME 缩成 ~）。
+    let cfg_path = pretty_path(&crate::llm::profiles_path());
+    l10n::text(
+        font,
+        &format!("{}: {cfg_path}", if zh { "配置文件" } else { "CONFIG" }),
+        mx + 24.0,
+        my + 438.0,
+        11.0,
+        art::c(DIM),
+    );
     let status = ai.badge(lang);
     let (scol, stext) = match &ai.check {
         CheckState::Ready { .. } => (0x8ae09a, status),
@@ -1541,6 +1600,55 @@ mod tests {
         let mut g = AiForm::default();
         paste(&mut g, Field::ApiKey, &"k".repeat(400));
         assert_eq!(g.api_key.chars().count(), 200);
+    }
+
+    #[test]
+    fn test_paste_replaces_whole_field() {
+        let mut f = AiForm {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            ..Default::default()
+        };
+        paste(&mut f, Field::BaseUrl, "http://127.0.0.1:47831/v1");
+        assert_eq!(f.base_url, "http://127.0.0.1:47831/v1");
+        let mut g = AiForm { api_key: "old-key".into(), ..Default::default() };
+        paste(&mut g, Field::ApiKey, "sk-new\n");
+        assert_eq!(g.api_key, "sk-new");
+    }
+
+    #[test]
+    fn test_pretty_path_hides_home() {
+        let p = PathBuf::from("/Users/me/Library/Application Support/show-me-your-ai/llm_profiles.json");
+        assert_eq!(
+            pretty_path_with(&p, Some("/Users/me")),
+            "~/Library/Application Support/show-me-your-ai/llm_profiles.json"
+        );
+        assert_eq!(
+            pretty_path_with(&p, None),
+            "/Users/me/Library/Application Support/show-me-your-ai/llm_profiles.json"
+        );
+    }
+
+    #[test]
+    fn test_modal_buttons_do_not_overlap() {
+        let b = |w| modal_button_rect(1280.0, 720.0, w);
+        let rects = [
+            b(ModalButton::Prev),
+            b(ModalButton::Next),
+            b(ModalButton::Save),
+            b(ModalButton::Delete),
+            b(ModalButton::New),
+        ];
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (a, c) = (rects[i], rects[j]);
+                let overlap = a.0 < c.0 + c.2 && c.0 < a.0 + a.2 && a.1 < c.1 + c.3 && c.1 < a.1 + a.3;
+                assert!(!overlap, "按钮 {i} 与 {j} 重叠");
+            }
+        }
+        // 新建按钮不能越出模态右缘
+        let (mx, _, mw, _) = modal_rect(1280.0, 720.0);
+        let n = b(ModalButton::New);
+        assert!(n.0 + n.2 <= mx + mw - 8.0);
     }
 
     #[test]

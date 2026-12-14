@@ -86,7 +86,7 @@ python3 scripts/run_multi_matches.py --seeds 11 12 --level0 weak --level1 master
 
 菜单里把「我的席位」切到 **本地 AI** → `配置…` 填地址/模型/密钥 → `检测` 通过 → `开始游戏`。
 开局后客户端以**旁观**身份进局，所有建造/出兵/采矿/移动/攻击指令都由本地模型发出，
-左侧栏显示它每一轮在做什么（`[T=320 16s] (3.2s) 造 power_plant…`，滚轮 / PgUp·PgDn 回看历史，滚到底跟随最新）。完整 prompt/响应落 `out/llm/<时间>-seed<种子>.log`。
+左侧半透明侧栏显示它每一轮在做什么（`[T=320 16s] (3.2s) 造 power_plant…`，滚轮 / PgUp·PgDn 回看历史，滚到底跟随最新）。完整 prompt/响应落 `out/llm/<时间>-seed<种子>.log`。
 
 ```bash
 # 1) 起本地模型（以 Ollama 为例；任意 OpenAI 兼容端点都行）
@@ -103,8 +103,34 @@ python3 scripts/run_llm_match.py --mock --seeds 1
 python3 scripts/run_llm_match.py --report --model qwen2.5:14b
 ```
 
-- 档案存在用户配置目录（macOS `~/Library/Application Support/show-me-your-ai/llm_profiles.json`），
-  勾「记住密钥」才落盘；文件权限 0600、密钥不进命令行参数。
+- **多份档案**：`配置…` 里点 `新建` → 填名字/地址/模型/密钥 → 勾「记住密钥」→ `保存`；
+  `< >` 切换档案，`删除` 移除。最多 20 份，下次开游戏默认选中上次用的那份。
+- 输入框支持**粘贴即替换整栏**：点一下输入框（出现光标）后 `⌘V`，或点模态右下角的 `粘贴` 按钮。
+- 档案存在用户配置目录，勾「记住密钥」才落盘；文件权限 0600、密钥不进命令行参数。
+  配置文件位置也直接印在配置模态底部，**可以直接编辑**：
+
+  `~/Library/Application Support/show-me-your-ai/llm_profiles.json`（macOS；Linux 为
+  `$XDG_CONFIG_HOME/show-me-your-ai/llm_profiles.json`）
+
+  ```json
+  {
+    "version": 1,
+    "selected": "strata-qwen4",
+    "profiles": [
+      {
+        "name": "strata-qwen4",
+        "base_url": "http://127.0.0.1:47831/v1",
+        "model": "qwen4-35b-a3b-compact",
+        "api_key": "sk-换成你的密钥",
+        "remember_key": true,
+        "cadence_secs": 3
+      }
+    ]
+  }
+  ```
+
+  `name` 显示在列表里（1–24 字）、`selected` 是下次默认选哪份、`api_key` 可空、
+  `cadence_secs` 是决策节奏（秒）。手改前先关游戏。
 - 模型连续 3 轮调不通（≈45 秒）→ Bot 退出，按掉线判负；不会静默空转。
 - **名字输入不支持输入法**：用英文名，或把中文粘贴进去。
 

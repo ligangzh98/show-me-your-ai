@@ -762,7 +762,9 @@ pub fn draw_ai_panel(
     };
     let sh = screen_height();
     let (x, y, w, h) = ai_panel_rect(sh);
-    panel(x, y, w, h, 0x0b0f12, true);
+    // 半透明底：能透出后面的地图，又压得住文字（不抢视野）。
+    draw_rectangle(x, y, w, h, Color::new(0.043, 0.059, 0.071, 0.72));
+    draw_rectangle_lines(x, y, w, h, 1.0, c(EDGE_DARK));
     l10n::text(font, l10n::ui(lang, "ai_panel"), x + 10.0, y + 20.0, 13.0, c(ACCENT));
 
     let rows: Vec<String> = lines
@@ -812,6 +814,14 @@ pub fn draw_ai_panel(
     if rows.len() > visible {
         let hint = l10n::ui(lang, "ai_panel_scroll_hint");
         l10n::text(font, hint, x + 10.0, y + h - 8.0, 11.0, c(0x5a6470));
+        // 细滚动条（右缘）：滑块位置 = 当前视图在历史中的比例。
+        let track_y = y + 30.0;
+        let track_h = h - 58.0;
+        let frac = (end as f32 / rows.len() as f32).clamp(0.0, 1.0);
+        let thumb_h = (track_h * visible as f32 / rows.len() as f32).max(12.0);
+        let thumb_y = track_y + (track_h - thumb_h) * frac;
+        draw_rectangle(x + w - 6.0, track_y, 3.0, track_h, Color::new(1.0, 1.0, 1.0, 0.06));
+        draw_rectangle(x + w - 6.0, thumb_y, 3.0, thumb_h, Color::new(0.85, 0.70, 0.23, 0.55));
     }
     if let Some(reason) = dead {
         let txt = wrap_for_panel(
