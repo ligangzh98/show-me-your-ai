@@ -517,12 +517,13 @@ impl OfficialBot {
                 if seen {
                     st.confirmed = true;
                     if pending_now {
-                        // 已完成待放置：下一 tick 就能放，不再等生产完成估算
-                        //（估算按 1× 写死，全局 2× 下会白等一整段）。
+                        // 已完成待放置：下一 tick 就能放，不再等生产完成估算。
                         st.ready_est = obs.tick;
                     } else {
+                        // 估算与当前全局速率一致：充足档 4× → cost/4 tick；
+                        // 低电地板（250‰×4 = 1000‰）→ cost tick。
                         let powered = obs.economy.power_supply >= obs.economy.power_demand;
-                        let speed_ticks = (if powered { cost } else { cost * 4 }) as u64;
+                        let speed_ticks = (if powered { (cost + 3) / 4 } else { cost }) as u64;
                         st.ready_est = sent + speed_ticks + EST_MARGIN;
                     }
                 } else if obs.tick >= st.next_action {

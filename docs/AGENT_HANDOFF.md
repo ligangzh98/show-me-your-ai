@@ -582,3 +582,21 @@ data/maps/*
   日志基线 y=504 重叠）。
 - 单测 `test_menu_layout_has_no_log_status_overlap` 锁住日志/状态/按钮/面板不重叠。
 - 验证：`cargo test -p client` 73 passed；`cargo build --release -p client` 通过。
+
+---
+
+## 16. 2026-12-14 基准生产速度再翻倍（2× → 4×）
+
+- `PRODUCTION_RATE_PERMILLE`（`crates/engine/src/economy/production.rs`）**2000 → 4000**：
+  基础建造耗时从 2× 加速变为 4×（再减半）。20 Hz 下参考耗时：步兵（200）50 tick =
+  2.5s、载具（700）175 tick = 8.75s、矿车（1400）350 tick = 17.5s、电厂（600）150 tick =
+  7.5s、精炼/车厂（2000）500 tick = 25s。仍与电力倍率、多生产建筑倍率相乘。
+- engine 版本 **0.25.0 → 0.26.0**；protocol / 世界哈希域 / `LOG_FORMAT` /
+  `ruleset_hash` / `MAPGEN_VERSION` 均未变。
+- 官方 AI 的 `ready_est` 兜底估算同步到 4×（充足档 `cost/4` tick、低电地板 `cost` tick；
+  正常仍以 `pending_placement` 一出现就放置为准）。
+- 测试：同步更新引擎单测/集成测试里依赖 2× 的精确进度、tick 数与渐进扣款断言
+  （4× 下每 tick 进度 +4000‰、每 tick 扣款 = 4 资金当量；低电地板 250‰×4 =
+  1000‰/tick）。`cargo test --workspace` 全绿，`cargo build --release --workspace` 成功。
+- 注意：生产速度属于模拟规则，旧 engine 宿主/Bot 会被 `engine_version` 握手拒连；
+  同 seed 旧回放也会因规则变化与新版不同。
