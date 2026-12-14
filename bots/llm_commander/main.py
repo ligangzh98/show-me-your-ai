@@ -155,6 +155,10 @@ def selftest():
     assert err == "" and content == ""
     empty_cmds, empty_errs = commander.parse_model_output("")
     assert empty_cmds == [] and "空内容" in empty_errs[0], empty_errs
+    # 只有长段思考、没有 JSON 的回复：报错要指出「可能被 max_tokens 截断」
+    ramble = "We need answer only JSON. " * 20
+    rcmds, rerrs = commander.parse_model_output(ramble)
+    assert rcmds == [] and "思考" in rerrs[0], rerrs
 
     # ---- 客户端关窗口 → stdout 管道断开：不许抛 BrokenPipeError ----
     class _Boom:
@@ -278,6 +282,13 @@ def build_parser():
         type=float,
         default=60.0,
         help="单轮模型请求超时秒数（本地大模型建议 60+）",
+    )
+    ap.add_argument(
+        "--max-tokens",
+        dest="max_tokens",
+        type=int,
+        default=1536,
+        help="单轮回复 token 上限（思考型模型需要更大；非思考模型 512 足够）",
     )
     ap.add_argument("--log", default="", help="完整日志路径（prompt 摘要/响应/指令）")
     ap.add_argument("--base-url", default="http://127.0.0.1:11434/v1", help="OpenAI 兼容端点")

@@ -390,6 +390,10 @@ def parse_model_output(text):
             "模型返回了空内容（thinking 模式把 token 用光了？可加 /no_think 或关思考）"
         ]
     obj = _extract_json_obj(text)
+    if obj is None and len(text.strip()) > 200 and "{" not in text:
+        return [], [
+            "只输出了一堆思考、没等到 JSON（max_tokens 不够？换非思考模型更稳）"
+        ]
     if obj is None:
         return [], ["输出里没有可解析的 JSON 对象"]
     if not isinstance(obj, dict):
@@ -730,11 +734,15 @@ def extract_content(obj):
     return content, ""
 
 
-def call_model(base_url, model, api_key, messages, timeout=60.0):
-    """调 `/chat/completions`；返回 `(content, error)`（error 非空即失败）。"""
+def call_model(base_url, model, api_key, messages, timeout=60.0, max_tokens=1536):
+    """调 `/chat/completions`；返回 `(content, error)`（error 非空即失败）。
+
+    `max_tokens` 默认 1536：deepseek-flash / qwen3 这类会先写思考过程的模型，
+    512 会在思考中途被截断、永远等不到 JSON。
+    """
     url = base_url.rstrip("/") + "/chat/completions"
     body = json.dumps(
-        {"model": model, "messages": messages, "temperature": 0, "max_tokens": 512}
+        {"model": model, "messages": messages, "temperature": 0, "max_tokens": int(max_tokens)}
     ).encode("utf-8")
     req = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"}
@@ -909,6 +917,7 @@ def run(args):
                 key,
                 msgs,
                 timeout=float(getattr(args, "timeout", 60.0)),
+                max_tokens=int(getattr(args, "max_tokens", 1536)),
             )
             elapsed = time.time() - started_call
             errors = []
