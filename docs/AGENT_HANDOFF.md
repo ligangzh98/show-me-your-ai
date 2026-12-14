@@ -17,6 +17,27 @@
 用户明确抱怨过：**一轮简单修复要 10 分钟才回复**。绝大部分时间不是花在写代码上，
 而是花在"等"上。下面几条是硬规矩，违反就是浪费用户时间。
 
+### 0.0.0 冷启动：这类任务先读哪几个文件
+
+新会话不需要通读仓库（12.6k 行 Rust 读完才是浪费）。按任务类型照表读 3~5 个文件，
+再用 `grep -n "fn xxx"` 定位到具体函数读那一段，不要整篇读大文件
+（`input.rs` 1552 行、`ui.rs` 1150 行、`render.rs` 966 行）。
+
+| 任务类型 | 先读这些 | 注意 |
+|---|---|---|
+| AI 行为 / 难度 / 建造序 | `bots/official/src/lib.rs`、`data/factions/first.toml`、`scripts/README.md` | AI 只走公开协议；**能改数据表就别改代码** |
+| 战斗 / 伤害 / 索敌 | `crates/engine/src/combat.rs`、`crates/engine/src/verdict/`、`docs/测试规约.md` | 同 tick 同时结算 + 顺手还击，有测试锁住 |
+| 经济 / 采矿 / 生产 / 电力 | `crates/engine/src/economy/{mining,production,power}.rs` | |
+| 移动 / 寻路 | `crates/engine/src/move_/{path,integrator}.rs` | 确定性关键路径，改必须同步改测试 |
+| 地图 / 初始基地 / 矿田 | `data/maps/*.toml`、`crates/engine/src/map.rs` | 点对称是公平性前提 |
+| 协议 / 指令 / 观察面 | `crates/protocol/src/{lib,types}.rs`、`crates/engine/src/intake.rs`、`crates/engine/src/hash.rs` | 改指令要同步 hash 编码 + 升版本号 |
+| 客户端渲染（实体/投影/深度） | `crates/client/src/render.rs`、`art.rs`、`input.rs` 的 `IsoCam` | 投影基准 `HW/HH/Z_SCALE` 在 `art.rs` 顶部 |
+| 客户端 UI / 侧栏 / 输入映射 | `crates/client/src/ui.rs`、`input.rs` | |
+| 精灵资产（Blender 烘焙） | `tools/art/make_sprites.py`、`crates/client/src/sprites.rs`、`sprites_meta.rs` | 资产在 `assets/sprites/`；**改参数先渲 1~3 张试片** |
+| 宿主 / 对局脚本 / 压测 | `crates/engine/src/tcp_host.rs`、`scripts/README.md` | 验证方式见 §0.0.1，别 `sleep` |
+
+改完先按 §0.0.1 选验证方式，再按 §0.0.2 一条命令拿结果。
+
 ### 0.0.1 别用 `sleep` 等实时对局
 
 反面教材（真实发生过）：验证「敌军来袭」误报时，用 `--speed 6/8` + `sleep 40 / 35 / 75`
