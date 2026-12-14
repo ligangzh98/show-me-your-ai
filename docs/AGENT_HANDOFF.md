@@ -540,7 +540,7 @@ data/maps/*
 
 **改动**：
 - **新手 AI 档**（`AiLevel::Rookie`，CLI `rookie`，菜单默认，循环 新手→弱→中→大师）：
-  两座电厂（不建第三座冗余）、1 台矿车、核心建造序后只出步兵；首波延迟 4800 tick
+  两座电厂（不建第三座冗余）、2 台矿车、步兵/载具正常交替；首波延迟 4800 tick
   （4 分钟），之后每 900 tick（45 秒）派最多 2 个**尚未派出过**的陆军（`sent_wave`
   记录 id）；不扩建、低电不自动补电厂；目标选择同弱版（最近实体）。
 - **移动中还击**（`combat.rs`）：有武器且无攻击目标的移动单位也能自动索敌并开火，
@@ -557,14 +557,15 @@ data/maps/*
 **验证**：
 - `cargo test --workspace 2>&1 | grep -E "^test result|FAILED|error\["` 全绿。
 - `cargo build --release --workspace` 成功（宿主/Bot 握手 engine_version 一致）。
-- `scripts/run_multi_matches.py --seeds 1..10 --level0 rookie --level1 weak`：
-  弱版 **10/10** 胜，全部约 8234–8351 tick 击溃（无超时/卡死）。
+- `scripts/run_multi_matches.py --seeds 1..10 --level0 rookie --level1 weak`（修正前）：
+  弱版 **10/10** 胜，全部约 8234–8351 tick 击溃（无超时/卡死）。修正后 8/8，见 §17。
 - 独立代码审查（fresh-context subagent）：0 Critical / 1 Important（`apply_sell`
   清移动中还击单位的 `move_target`，已修并补测）/ 5 Minor（见会话记录，未修）。
 
 **已知取舍**：
 - 未做方案 C（AI 收入/伤害/生产倍率让分）、未做集结点（`SetRally` 仍为空操作）。
-- 新手不重建/不维修（与所有档一致）；只出步兵后车厂只用于第一台矿车。
+- 新手不重建/不维修（与所有档一致）；仍正常造 2 台矿车与坦克，靠晚出兵/添油/
+  不扩建/不补电变弱，而不是靠“不出矿车”。
 - 移动中还击是全局规则（AI 也受益），但 AI 主要用显式 `Attack`，实际主要帮到真人。
 - 20 seed 抽样未跑；10 seed 已足以确认新手明显弱于弱版（可选继续抽样）。
 
@@ -600,3 +601,63 @@ data/maps/*
   1000‰/tick）。`cargo test --workspace` 全绿，`cargo build --release --workspace` 成功。
 - 注意：生产速度属于模拟规则，旧 engine 宿主/Bot 会被 `engine_version` 握手拒连；
   同 seed 旧回放也会因规则变化与新版不同。
+
+---
+
+## 17. 2026-12-15 新手档恢复正常经济（修复「发展停滞」）
+
+**现象**：用户实战（`out/matches/1797264180-seed720055.ndjson`）发现 rookie AI 造完电厂/
+精炼/兵营/车厂后只出步兵，不再造矿车和坦克，经济完全停滞。
+
+**根因**（用 match.ndjson 复核：player 0 只 `Train` 步兵 14 次、矿车 0 次）：
+- 旧设计 `Rookie.miner_target = 1` + `infantry_only = true`。
+- 「只出步兵」绕过了弱版靠「奇数队容→想出载具→无车厂则等待」形成的资金节流；
+  车厂建成前它会持续买步兵，把资金花到 < 矿车价 + 缓冲（1600）。
+- 车厂建成后也永远凑不出第一台矿车；没有矿车 → 没有收入 → 一直卡死。
+
+**修复**：
+- `Rookie.miner_target` 1 → **2**（与弱版相同）；删除 `infantry_only`，恢复
+  步兵/载具交替（会正常出坦克）。
+- 保留真正降低难度的部分：两座电厂、首波 4 分钟延迟、每 45 秒最多 2 个添油、
+  不扩建、低电不补电厂。
+
+**验证**：
+- 官方 bot 新单测 `rookie_builds_miners_and_trains_both_infantry_and_vehicles`：
+  无车厂/无矿车时不继续买步兵；2 台矿车后奇数队容出载具、偶数出步兵。
+- 实战 1 seed 解析 match.ndjson：player 0 `Train` 矿车 2、步兵 6、载具 6。
+- `run_multi_matches.py` rookie vs weak 8 seeds：弱版 8/8 胜（仍明显更弱）。
+
+---
+
+## 18. 2026-12-15 建筑建造范围（Build Radius）
+
+**需求**：不能在全图任意位置放建筑，必须靠近已有建筑；允许链式外扩。
+
+**规则**：
+- 新建筑足迹与**己方任意已有建筑**足迹的**边到边 Chebyshev 距离** ≤ **8 格**。
+- 敌建筑不计入；MCV 部署不受限（首个建造厂由部署产生）。
+- 超范围 `Place` → `PlaceError::TooFarFromBase { at, radius }`，保留
+  `pending_placement` 可重试；客户端预览同口径显示红框。
+
+**实现**：
+- `crates/engine/src/map.rs`：`pub const BUILD_RADIUS = 8`、
+  `rects_within_radius(...)`、`in_build_radius(world, rules, player, item, at)`；
+  `can_place` 保持只查边界/地形/占地（部署复用）。
+- `crates/engine/src/economy/production.rs::apply_place`：`can_place` 通过后追加
+  `in_build_radius` 权威校验。
+- `crates/client/src/input.rs::placement_ok` 增加 `owner` 参数，与引擎同一
+  `rects_within_radius` / `BUILD_RADIUS` 口径；`render.rs` / `main.rs` 调用同步。
+- engine **0.28.0**；protocol / 哈希域 / `LOG_FORMAT` / `ruleset_hash` /
+  `MAPGEN_VERSION` 不变。
+
+**测试**：
+- engine `test_place_building_requires_own_building_within_radius`：远放置拒绝 +
+  保留 pending、近处成功、链式扩建、敌建筑不扩范围。
+- client `test_placement_preview_requires_nearby_own_building`：绿框/红框/敌建筑。
+- `cargo test --workspace` 全绿；`cargo build --release --workspace` 成功；
+  2 局 AI 冒烟正常终局（placed 建筑未被半径误杀）。
+
+**设计文档**：`docs/superpowers/specs/2026-12-15-build-radius-design.md`。
+**调参**：8 格是单点常量（`map.rs`），约基地贴脸一圈；想够到更远的矿/位置需要
+先造前哨建筑再继续铺。若要更紧/更松只改这个常量并升 engine 版本（本次 16→8 已
+升到 engine **0.28.0**）。

@@ -66,7 +66,7 @@ use protocol::{EntityId, Fixed, GridPos, ItemId, PlayerId, COORD_SCALE};
 use crate::deploy::{initial_deploy_state, CmdError};
 use crate::economy::mining::initial_miner_state;
 use crate::economy::power::{production_speed_permille, PowerState};
-use crate::map::{can_place, MapData};
+use crate::map::{can_place, in_build_radius, MapData, PlaceError, BUILD_RADIUS};
 use crate::ruleset::{ItemCategory, ItemDef, Ruleset};
 use crate::state::{DeployState, MoveIntegrator, QueueEntry, WorldState};
 
@@ -502,7 +502,9 @@ fn complete_entry(world: &mut WorldState, rules: &Ruleset, player: PlayerId, ent
 ///
 /// 校验顺序写死（失败整体拒绝、绝不动世界）：`pending_placement` 存在
 /// `(player, item)` 条目（FIFO 消除**最早**完成的一条；[`CmdError::NoPendingPlacement`]）
-/// → 地形/占地合法（[`can_place`]，[`CmdError::Placement`]——**失败保留条目可重试**）
+/// → 地形/占地合法（[`can_place`]，[`CmdError::Placement`]）→ **建造范围**
+/// （[`in_build_radius`]，距己方任意建筑 ≤ [`BUILD_RADIUS`] 格，否则
+/// [`PlaceError::TooFarFromBase`]）——失败均保留条目可重试
 /// → 消除条目并创建**完成**实体（满血；普通建筑 `deploy: None`）。返回新实体 id。
 /// 放置生效的建筑自**下一次** `settle_power`（下一 tick ⓪ 相位）计入电力
 /// （结算不追补）。
@@ -521,6 +523,12 @@ pub fn apply_place(
         .ok_or(CmdError::NoPendingPlacement { player, item })?;
     let def = rules.items.get(&item).ok_or(CmdError::UnknownItem { item })?;
     can_place(map, world, rules, item, at.clone()).map_err(CmdError::Placement)?;
+    if !in_build_radius(world, rules, player, item, at.clone()) {
+        return Err(CmdError::Placement(PlaceError::TooFarFromBase {
+            at,
+            radius: BUILD_RADIUS,
+        }));
+    }
     world.pending_placement.remove(idx);
     let (gx, gy) = (i64::from(at.x), i64::from(at.y));
     Ok(create_entity(world, player, item, def, gx, gy))

@@ -291,12 +291,14 @@ pub fn select_screen_rect(
 }
 
 /// 放置预览合法性（**渲染层提示**，非权威）：边界 + `walk`/`build` 两层
-/// （与引擎 `cell_placeable` 同口径）+ 与可见实体占地不撞。
-/// 引擎 `Place` 应用阶段（`can_place` + `pending_placement`）才是权威。
+/// （与引擎 `cell_placeable` 同口径）+ 与可见实体占地不撞 + **己方建造范围**
+/// （与引擎 `in_build_radius` / `BUILD_RADIUS` 同口径：距己方任意建筑 ≤ 8 格）。
+/// 引擎 `Place` 应用阶段（`can_place` + `in_build_radius` + `pending_placement`）才是权威。
 pub fn placement_ok(
     map: &MapData,
     rules: &Ruleset,
     entities: &[EntityView],
+    owner: PlayerId,
     item: ItemId,
     at: &GridPos,
 ) -> bool {
@@ -321,7 +323,33 @@ pub fn placement_ok(
             return false;
         }
     }
-    true
+    // 建造范围：必须靠近己方已有建筑（敌建筑不扩范围）。
+    let mut near_own_building = false;
+    for e in entities {
+        if e.owner != owner {
+            continue;
+        }
+        let Some(ed) = rules.items.get(&e.kind) else { continue };
+        if ed.category != ItemCategory::Building {
+            continue;
+        }
+        let (ex, ey, ew, eh) = entity_cells(rules, e);
+        if engine::map::rects_within_radius(
+            ax,
+            ay,
+            fw,
+            fh,
+            ex,
+            ey,
+            ew,
+            eh,
+            engine::map::BUILD_RADIUS,
+        ) {
+            near_own_building = true;
+            break;
+        }
+    }
+    near_own_building
 }
 
 /// 小地图矩形（屏幕像素）：右下角。
@@ -760,7 +788,7 @@ impl UiState {
         //（无回执），销账会谎报——保留预览供重试，观察出现新己方实体才收敛（`sync`）。
         if let Some(item) = self.placing {
             let at = screen_to_grid(&self.camera, view.screen, x, y);
-            if placement_ok(view.map, view.rules, view.entities, item, &at) {
+            if placement_ok(view.map, view.rules, view.entities, self.slot, item, &at) {
                 self.status = format!(
                     "已发送放置：item {item} @ ({}, {})（被拒会保留预览，Esc 取消）",
                     at.x, at.y
@@ -1285,13 +1313,41 @@ mod tests {
         let (m, r) = (map(), rules());
         let ents = vec![ent(7, 0, 2, 2, 2)];
         // (0,0) 不可走 → 非法。
-        assert!(!placement_ok(&m, &r, &ents, 2, &GridPos { x: 0, y: 0 }));
+        assert!(!placement_ok(&m, &r, &ents, 0, 2, &GridPos { x: 0, y: 0 }));
         // 越界（2×2 伸出 6×6 边）→ 非法。
-        assert!(!placement_ok(&m, &r, &ents, 2, &GridPos { x: 5, y: 5 }));
+        assert!(!placement_ok(&m, &r, &ents, 0, 2, &GridPos { x: 5, y: 5 }));
         // 与实体占地（(2,2)-(3,3)）重叠 → 非法。
-        assert!(!placement_ok(&m, &r, &ents, 2, &GridPos { x: 1, y: 1 }));
-        // 空可建 2×2（(4,4)-(5,5)）→ 合法。
-        assert!(placement_ok(&m, &r, &ents, 2, &GridPos { x: 4, y: 4 }));
+        assert!(!placement_ok(&m, &r, &ents, 0, 2, &GridPos { x: 1, y: 1 }));
+        // 空可建 2×2（(4,4)-(5,5)）且在己方建筑 8 格内 → 合法。
+        assert!(placement_ok(&m, &r, &ents, 0, 2, &GridPos { x: 4, y: 4 }));
+    }
+
+    /// 放置预览与引擎同口径：必须靠近**己方**建筑；敌建筑不扩范围。
+    #[test]
+    fn test_placement_preview_requires_nearby_own_building() {
+        let r = rules();
+        let m = MapData {
+            w: 48,
+            h: 48,
+            walk: vec![1; 48 * 48],
+            build: vec![1; 48 * 48],
+            ore: vec![0; 48 * 48],
+            ore_regen_per_tick: 0,
+            initial: Vec::new(),
+        };
+        let ents = vec![ent(7, 0, 2, 2, 2)];
+        assert!(
+            placement_ok(&m, &r, &ents, 0, 2, &GridPos { x: 4, y: 4 }),
+            "己方建筑 8 格内应显示绿框"
+        );
+        assert!(
+            !placement_ok(&m, &r, &ents, 0, 2, &GridPos { x: 40, y: 40 }),
+            "超出建造范围应显示红框"
+        );
+        assert!(
+            !placement_ok(&m, &r, &ents, 1, 2, &GridPos { x: 4, y: 4 }),
+            "敌建筑不能扩己方建造范围"
+        );
     }
 
     /// 框选 → 右键敌方 = Attack（带选择集 + seq 递增）；点空地 = Move（格坐标）。
@@ -1561,7 +1617,8 @@ mod tests {
     #[test]
     fn test_deploy_build_place_resign() {
         let (m, r) = (map(), rules());
-        let ents = vec![ent(5, 0, 1, 1, 1)];
+        // 己方建造厂（item 2，2×2）在 (0,2)：放置预览需要己方建筑在建造范围内。
+        let ents = vec![ent(5, 0, 1, 1, 1), ent(6, 0, 2, 0, 2)];
         let mut u = ui(false);
         let v = view(&m, &r, &ents);
         u.selection = vec![5];

@@ -605,6 +605,60 @@ fn test_production_queue_speed_modulated_by_power() {
 // 决议 ⑥ 补充：建筑完成进 pending_placement（不否决 rout 的数据面）+ 放置
 // ===========================================================================
 
+/// 建造范围：新建筑必须落在**己方已有建筑**足迹 8 格（Chebyshev）内；
+/// 敌建筑不扩范围；范围随新建建筑向外扩展（链式扩建）。
+#[test]
+fn test_place_building_requires_own_building_within_radius() {
+    use engine::map::{in_build_radius, BUILD_RADIUS};
+    use engine::PlaceError;
+
+    let r = rules();
+    // 48×48 全可走/可建图：确保「远」是范围问题而不是越界。
+    let m = MapData {
+        w: 48,
+        h: 48,
+        walk: vec![1; 48 * 48],
+        build: vec![1; 48 * 48],
+        ore: vec![0; 48 * 48],
+        ore_regen_per_tick: 0,
+        initial: Vec::new(),
+    };
+    let mut w = world(10_000, vec![conyard_ent(1, 0, CONYARD, 4, 4)]);
+    w.pending_placement.push((0, BARRACKS));
+
+    // 远在 (40,40)：地形合法但超出建造范围 → 拒绝且保留待放置。
+    let far = GridPos { x: 40, y: 40 };
+    assert!(!in_build_radius(&w, &r, 0, BARRACKS, far), "40 格外不应可建");
+    let err = apply_place(&mut w, &m, &r, 0, BARRACKS, far).unwrap_err();
+    assert!(
+        matches!(err, engine::CmdError::Placement(PlaceError::TooFarFromBase { .. })),
+        "超范围应报 TooFarFromBase：{err:?}"
+    );
+    assert_eq!(w.pending_placement, vec![(0, BARRACKS)], "失败保留待放置");
+
+    // 近处 (8,4)：在范围内 → 成功。
+    let near = GridPos { x: 8, y: 4 };
+    assert!(in_build_radius(&w, &r, 0, BARRACKS, near), "近处应可建");
+    apply_place(&mut w, &m, &r, 0, BARRACKS, near).expect("范围内应可放置");
+
+    // 新建筑向外扩展范围：以新兵营（8..=9）为锚，(16,4) 距它 7 格，可建；
+    // 但从建造厂（4..=6）看是 10 格，已超出 8 格。
+    let chained = GridPos { x: 16, y: 4 };
+    assert_eq!(BUILD_RADIUS, 8, "建造半径应为 8 格");
+    assert!(
+        in_build_radius(&w, &r, 0, BARRACKS, chained),
+        "范围应随新建建筑扩展（链式扩建）"
+    );
+
+    // 敌建筑不计入己方建造范围。
+    let mut w2 = world(10_000, vec![ent(1, 1, BARRACKS, 4, 4)]);
+    w2.pending_placement.push((0, BARRACKS));
+    assert!(
+        !in_build_radius(&w2, &r, 0, BARRACKS, GridPos { x: 8, y: 4 }),
+        "敌建筑不扩己方建造范围"
+    );
+}
+
 #[test]
 fn test_completed_building_pending_placement_not_build_means() {
     let r = rules();

@@ -47,7 +47,7 @@ use items::*;
 /// 目标选择 / 出兵节奏**，不碰引擎、不额外读状态——公平性红线不破。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiLevel {
-    /// 新手：更晚出兵、添油进攻、只出步兵——给真人留出学习空间。
+    /// 新手：更晚出兵、添油进攻（仍正常造 2 台矿车与步兵/坦克交替）——给真人留出学习空间。
     Rookie,
     Weak,
     Medium,
@@ -87,7 +87,7 @@ impl AiLevel {
     ///
     /// 弱/中/大师共享核心建造序：两座电厂（在车厂耗电落地前补第二座）、精炼、兵营、
     /// 车厂、第三座冗余电厂；**新手**只用两座电厂。难度差异不靠“多盖房子拖死自己”，
-    /// 而是：矿车数量（1/2/3/4）、推线阈值（2/3/4/4）、是否优先打敌方作战单位，
+    /// 而是：矿车数量（2/2/3/4）、推线阈值（2/3/4/4）、是否优先打敌方作战单位，
     /// 以及新手的 4 分钟首波延迟 + 每波最多 2 个添油。
     fn build_order(self) -> &'static [(ItemId, i64, u64)] {
         // 新手：两座电厂就够（精炼 60 + 兵营 30 + 车厂 60 = 150 ≤ 200），
@@ -114,11 +114,11 @@ impl AiLevel {
         }
     }
 
-    /// 矿车目标数量（经济底线；训练优先于军备）。
+    /// 矿车目标数量（经济底线；训练优先于军备）。新手与弱版同为 2 台，
+    /// 保证它会持续采矿/发展，而不是靠“不造矿车”变弱。
     fn miner_target(self) -> usize {
         match self {
-            AiLevel::Rookie => 1,
-            AiLevel::Weak => 2,
+            AiLevel::Rookie | AiLevel::Weak => 2,
             AiLevel::Medium => 3,
             AiLevel::Master => 4,
         }
@@ -137,11 +137,6 @@ impl AiLevel {
     /// 中/大师优先把敌人的**作战单位**作为 Attack 目标（弱/新手只打最近实体）。
     fn prefer_units(self) -> bool {
         matches!(self, AiLevel::Medium | AiLevel::Master)
-    }
-
-    /// 新手：核心建造序完成后只出步兵（不按步兵/载具交替）。
-    fn infantry_only(self) -> bool {
-        self == AiLevel::Rookie
     }
 
     /// 新手：首波延迟 tick（4 分钟），之前只在家防守。
@@ -590,7 +585,7 @@ impl OfficialBot {
         // ② 军备：正在等矿车钱时留出预算，避免把最后一点钱拿去出兵；
         //    不卡钱时正常攒兵（额外矿车让位给作战单位）。
         let reserve = if want_miner { MINER_COST + 200 } else { 800 };
-        let (item, cost, ok) = if self.level.infantry_only() || army % 2 == 0 {
+        let (item, cost, ok) = if army % 2 == 0 {
             (INFANTRY, INFANTRY_COST, counts.get(BARRACKS) > 0 && !infantry_busy)
         } else {
             (VEHICLE, VEHICLE_COST, counts.get(WAR_FACTORY) > 0 && !vehicle_busy)
@@ -1289,7 +1284,11 @@ mod tests {
 
     #[test]
     fn levels_increase_economy_and_army_thresholds() {
-        assert!(AiLevel::Rookie.miner_target() < AiLevel::Weak.miner_target());
+        assert_eq!(
+            AiLevel::Rookie.miner_target(),
+            AiLevel::Weak.miner_target(),
+            "新手也要正常采矿（不再是 1 台矿车）"
+        );
         assert!(AiLevel::Weak.miner_target() < AiLevel::Medium.miner_target());
         assert!(AiLevel::Medium.miner_target() < AiLevel::Master.miner_target());
         assert_eq!(AiLevel::Rookie.push_min(), 2);
@@ -1307,10 +1306,9 @@ mod tests {
     #[test]
     fn rookie_level_identity_and_economy() {
         assert_eq!(AiLevel::Rookie.id(), "rookie");
-        assert_eq!(AiLevel::Rookie.miner_target(), 1);
+        assert_eq!(AiLevel::Rookie.miner_target(), 2);
         assert_eq!(AiLevel::Rookie.push_min(), 2);
         assert!(!AiLevel::Rookie.prefer_units());
-        assert!(AiLevel::Rookie.infantry_only());
         assert_eq!(AiLevel::Rookie.first_push_tick(), 4_800);
         assert_eq!(AiLevel::Rookie.wave_size(), 2);
         assert_eq!(AiLevel::Rookie.wave_interval(), 900);
@@ -1331,27 +1329,86 @@ mod tests {
         );
     }
 
-    /// 新手只出步兵：队容为奇数（1 个步兵）时也不能因为「想要载具」停训。
+    /// 新手也要正常发展：2 台矿车；之后步兵/载具交替（不会只出步兵、也不会没钱造矿车）。
     #[test]
-    fn rookie_trains_infantry_even_when_army_is_odd() {
-        let entities = vec![
-            ev(0, 0, CONYARD, 10, 10),
-            ev(1, 0, BARRACKS, 12, 10),
-            ev(2, 0, WAR_FACTORY, 14, 10),
-            ev(3, 0, MINER, 10, 12),
-            ev(4, 0, INFANTRY, 11, 12),
-        ];
-        let obs = obs_at(1000, entities, 5_000);
+    fn rookie_builds_miners_and_trains_both_infantry_and_vehicles() {
+        // ① 有车厂、没有矿车 → 优先出矿车。
+        let obs = obs_at(
+            1000,
+            vec![
+                ev(0, 0, CONYARD, 10, 10),
+                ev(1, 0, BARRACKS, 12, 10),
+                ev(2, 0, WAR_FACTORY, 14, 10),
+            ],
+            5_000,
+        );
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == MINER)),
+            "新手应优先造矿车：{cmds:?}"
+        );
+
+        // ② 已有 2 台矿车、1 个步兵（奇数队容）→ 出载具（坦克），不能卡住。
+        let obs = obs_at(
+            1000,
+            vec![
+                ev(0, 0, CONYARD, 10, 10),
+                ev(1, 0, BARRACKS, 12, 10),
+                ev(2, 0, WAR_FACTORY, 14, 10),
+                ev(3, 0, MINER, 10, 12),
+                ev(4, 0, MINER, 10, 13),
+                ev(5, 0, INFANTRY, 11, 12),
+            ],
+            5_000,
+        );
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == VEHICLE)),
+            "奇数队容时新手应训练载具（坦克）：{cmds:?}"
+        );
+
+        // ③ 已有 2 台矿车、2 个步兵（偶数队容）→ 出步兵。
+        let obs = obs_at(
+            1000,
+            vec![
+                ev(0, 0, CONYARD, 10, 10),
+                ev(1, 0, BARRACKS, 12, 10),
+                ev(2, 0, WAR_FACTORY, 14, 10),
+                ev(3, 0, MINER, 10, 12),
+                ev(4, 0, MINER, 10, 13),
+                ev(5, 0, INFANTRY, 11, 12),
+                ev(6, 0, INFANTRY, 11, 13),
+            ],
+            5_000,
+        );
         let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
         bot.stage = bot.level.build_order().len();
         let cmds = bot.on_observation(&obs);
         assert!(
             cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == INFANTRY)),
-            "奇数队容时新手仍应训练步兵：{cmds:?}"
+            "偶数队容时新手应训练步兵：{cmds:?}"
         );
+
+        // ④ 还没造车厂、只有 1 个步兵（奇数队容）：不能继续把矿车预算花在步兵上。
+        let obs = obs_at(
+            1000,
+            vec![
+                ev(0, 0, CONYARD, 10, 10),
+                ev(1, 0, BARRACKS, 12, 10),
+                ev(5, 0, INFANTRY, 11, 12),
+            ],
+            5_000,
+        );
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs);
         assert!(
-            !cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == VEHICLE)),
-            "新手不应训练载具：{cmds:?}"
+            !cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == INFANTRY)),
+            "无车厂/无矿车时不能继续造步兵把矿车钱花光：{cmds:?}"
         );
     }
 

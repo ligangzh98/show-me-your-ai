@@ -793,7 +793,7 @@ fn draw_ghost(scene: &Scene) {
     let iso = ui.camera.iso();
     let at = screen_to_grid(&ui.camera, (sw, sh), ui.cursor.0, ui.cursor.1);
     let ents: Vec<EntityView> = obs.map(|o| o.entities.clone()).unwrap_or_default();
-    let ok = placement_ok(map, rules, &ents, item, &at);
+    let ok = placement_ok(map, rules, &ents, ui.slot, item, &at);
     let (fw, fh) = (def.footprint.0 as f32, def.footprint.1 as f32);
     let corner = |dx: f32, dy: f32| {
         iso.project((sw, sh), at.x as f32 + dx, at.y as f32 + dy, 0.0)

@@ -2023,7 +2023,7 @@ fn demo_legal_cell(
             let base = ui.camera.screen_to_world(screen, screen.0 / 2.0, screen.1 / 2.0);
             let (cx, cy) = (base.0.floor() as i32 + dx, base.1.floor() as i32 + dy);
             let at = protocol::GridPos { x: cx, y: cy };
-            if input::placement_ok(map, rules, ents, 2, &at) {
+            if input::placement_ok(map, rules, ents, slot, 2, &at) {
                 let (px, py) = ui.camera.world_to_screen(screen, cx as f32 + 0.5, cy as f32 + 0.5);
                 if px > 40.0 && px < screen.0 - 240.0 && py > 40.0 && py < screen.1 - 60.0 {
                     return (cx as f32, cy as f32);
@@ -2031,6 +2031,5 @@ fn demo_legal_cell(
             }
         }
     }
-    let _ = slot;
     (1.0, 1.0)
 }

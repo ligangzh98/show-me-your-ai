@@ -13,6 +13,10 @@
 //! - **[`can_place`] 多格占地校验**：条目 `footprint` 逐格查边界（[`PlaceError::OutOfBounds`]）、
 //!   walk/build 两层（[`PlaceError::BlockedCell`]）、与 [`WorldState::entities`] 碰撞
 //!   （[`PlaceError::Occupied`]）。`Ok` 返回条目占地（供放置预览）。
+//! - **建筑建造范围（[`in_build_radius`] / [`BUILD_RADIUS`]）**：`Place` 放置建筑
+//!   还必须落在**己方任意已有建筑**足迹的 8 格（边到边 Chebyshev）内，防止全图
+//!   任意放置；范围随新建建筑向外扩展。敌建筑不计入；MCV 部署（`deploy`）只走
+//!   [`can_place`]，不受建造范围限制。
 //! - **锚点语义**：`at` 与实体 `pos_*` 均为**占地矩形左上角格**（实体定点坐标 =
 //!   格坐标 × [`protocol::COORD_SCALE`]）；矩形为 `[x, x+w) × [y, y+h)` 左闭右开。
 //!   世界中查不到条目的实体保守按 1×1 占地。
@@ -25,7 +29,7 @@ use std::fmt;
 
 use protocol::{Fixed, GridPos, ItemId, PlayerId, COORD_SCALE, MAX_SEATS};
 
-use crate::ruleset::{Footprint, Ruleset};
+use crate::ruleset::{Footprint, ItemCategory, Ruleset};
 use crate::state::{Entity, MapState, MoveIntegrator, WorldState};
 
 /// 静态地图定义（64×64 为第一版对局图；结构本身不限尺寸）。
@@ -104,6 +108,8 @@ pub enum PlaceError {
     BlockedCell { at: GridPos },
     /// 占地压到已有实体（报放置锚点）。
     Occupied { at: GridPos },
+    /// 新建筑离己方任意建筑过远（建造范围外）。
+    TooFarFromBase { at: GridPos, radius: i64 },
 }
 
 impl fmt::Display for MapError {
@@ -148,6 +154,9 @@ impl fmt::Display for PlaceError {
             PlaceError::OutOfBounds { at } => write!(f, "放置越界: ({}, {})", at.x, at.y),
             PlaceError::BlockedCell { at } => write!(f, "放置压不可走/不可建格: ({}, {})", at.x, at.y),
             PlaceError::Occupied { at } => write!(f, "放置压到已有实体: ({}, {})", at.x, at.y),
+            PlaceError::TooFarFromBase { at, radius } => {
+                write!(f, "建造范围外（距己方建筑 > {radius} 格）: ({}, {})", at.x, at.y)
+            }
         }
     }
 }
@@ -223,10 +232,65 @@ pub fn validate_map(map: &MapData, rules: &Ruleset) -> Result<(), MapError> {
     Ok(())
 }
 
+/// 建筑建造半径（格，边到边 Chebyshev）：新建筑必须落在**己方任意已有建筑**
+/// 足迹的 `BUILD_RADIUS` 格内。防止玩家在全图任意位置无限制建造；范围随新建
+/// 建筑向外扩展（链式扩建）。8 格是紧贴基地的一圈：想要扩张/够远处的矿，需要
+/// 先造一个前哨建筑再继续铺。规则变更 = engine 版本升级。
+pub const BUILD_RADIUS: i64 = 8;
+
+/// 两个轴对齐占地矩形（左闭右开）的边到边 Chebyshev 距离是否 ≤ `radius`。
+/// 参数顺序：新建筑 `(ax, ay, aw, ah)` → 已有建筑 `(bx, by, bw, bh)`。
+pub fn rects_within_radius(
+    ax: i64,
+    ay: i64,
+    aw: i64,
+    ah: i64,
+    bx: i64,
+    by: i64,
+    bw: i64,
+    bh: i64,
+    radius: i64,
+) -> bool {
+    let dx = (bx - (ax + aw - 1)).max(ax - (bx + bw - 1)).max(0);
+    let dy = (by - (ay + ah - 1)).max(ay - (by + bh - 1)).max(0);
+    dx.max(dy) <= radius
+}
+
+/// 新建筑是否在己方建造范围内：与**己方任意建筑**足迹的边到边 Chebyshev 距离
+/// ≤ [`BUILD_RADIUS`]。没有己方建筑 → `false`（首个建造厂由 MCV 部署产生，
+/// 不走 `Place`，因此不会误伤部署）。
+pub fn in_build_radius(
+    world: &WorldState,
+    rules: &Ruleset,
+    player: PlayerId,
+    item: ItemId,
+    at: GridPos,
+) -> bool {
+    let Some(def) = rules.items.get(&item) else { return false };
+    let (aw, ah) = (i64::from(def.footprint.0), i64::from(def.footprint.1));
+    let (ax, ay) = (i64::from(at.x), i64::from(at.y));
+    world.entities.values().any(|e| {
+        if e.owner != player {
+            return false;
+        }
+        let Some(ed) = rules.items.get(&e.kind) else {
+            return false;
+        };
+        if ed.category != ItemCategory::Building {
+            return false;
+        }
+        let (bw, bh) = (i64::from(ed.footprint.0), i64::from(ed.footprint.1));
+        let bx = e.pos_x.0.div_euclid(COORD_SCALE);
+        let by = e.pos_y.0.div_euclid(COORD_SCALE);
+        rects_within_radius(ax, ay, aw, ah, bx, by, bw, bh, BUILD_RADIUS)
+    })
+}
+
 /// 多格占地放置校验：边界 + walk/build 两层 + 与世界实体碰撞。
 ///
 /// `Ok` 返回条目 [`Footprint`]（供放置预览）；`at` = 占地矩形左上角格。
 /// 与 [`validate_map`] 同源规则：地形判定、建造手段锚点共用同一数据表。
+/// **不含建造范围**：建筑 `Place` 还需 [`in_build_radius`]；MCV 部署只走本函数。
 pub fn can_place(
     map: &MapData,
     world: &WorldState,
