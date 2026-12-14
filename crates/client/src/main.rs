@@ -21,6 +21,8 @@ mod input;
 mod l10n;
 mod menu;
 mod render;
+mod sprites;
+mod sprites_meta;
 mod ui;
 
 use std::path::PathBuf;
@@ -99,12 +101,15 @@ struct Cfg {
     demo: bool,
     /// 冒烟截图目录（`--shot-dir`：关键画面状态渲染到 RT 存 BMP；缺省关闭）。
     shot_dir: Option<PathBuf>,
+    /// 精灵校验图目录（`--sprite-sheet`：把烘焙精灵画成一张接触表后退出）。
+    sprite_sheet: Option<PathBuf>,
 }
 
 fn usage() -> &'static str {
     "用法: client                       # 无参数 = 启动器菜单（选地图/对手/种子/速度，一键开局）\n\
      \tclient [--connect <host:port> | --embedded] [--map <map.toml>] [--slot <u8>]\n\
      \t[--spectate] [--seed <u64>] [--echo-bots <n>] [--demo] [--shot-dir <dir>]\n\
+     \t[--sprite-sheet <dir>]\n\
      \t--connect 走 TCP 连宿主；--embedded 内嵌宿主（调试用）；--quick 跳过菜单直接开局。\n\
      \t键位: 左键拖拽=框选 左键点地=移动/攻击 右键=取消选中 B=建造菜单 D=部署 Esc=取消/设置 F10=投降\n\
      \t\tCtrl+1..9=设编队 1..9=选编队 方向键=平移 滚轮=缩放 小地图点击=跳转"
@@ -125,6 +130,7 @@ fn parse_args() -> Result<Cfg, String> {
         echo_bots: 1,
         demo: false,
         shot_dir: None,
+        sprite_sheet: None,
     };
     let mut slot_set = false;
     let mut i = 0;
@@ -150,7 +156,8 @@ fn parse_args() -> Result<Cfg, String> {
                 i += 1;
             }
             // 值旗标：指针前进 2。
-            "--connect" | "--map" | "--slot" | "--seed" | "--echo-bots" | "--shot-dir" => {
+            "--connect" | "--map" | "--slot" | "--seed" | "--echo-bots" | "--shot-dir"
+            | "--sprite-sheet" => {
                 let v = args
                     .get(i + 1)
                     .cloned()
@@ -166,6 +173,7 @@ fn parse_args() -> Result<Cfg, String> {
                         cfg.seed = v.parse::<u64>().map_err(|_| format!("--seed 需要 u64: {v}"))?
                     }
                     "--shot-dir" => cfg.shot_dir = Some(PathBuf::from(v)),
+                    "--sprite-sheet" => cfg.sprite_sheet = Some(PathBuf::from(v)),
                     _ => {
                         cfg.echo_bots =
                             v.parse::<u8>().map_err(|_| format!("--echo-bots 需要 u8: {v}"))?
@@ -181,7 +189,7 @@ fn parse_args() -> Result<Cfg, String> {
         cfg.slot = 8;
     }
     // 无参数（既没 --connect 也没 --embedded/--demo）= 启动器菜单。
-    cfg.menu = cfg.connect_addr.is_none() && !cfg.embedded && !cfg.demo;
+    cfg.menu = cfg.connect_addr.is_none() && !cfg.embedded && !cfg.demo && cfg.sprite_sheet.is_none();
     Ok(cfg)
 }
 
@@ -303,6 +311,13 @@ async fn app(cfg: Cfg) {
     macroquad::window::gl_set_drawcall_buffer_capacity(65_536, 262_144);
     let cjk_font = l10n::load_cjk_font().await;
     let lang = l10n::Lang::pick(cjk_font.is_some());
+
+    // 资产校验模式：把烘焙精灵画成接触表存 BMP 后退出（不需要连接宿主）。
+    if let Some(dir) = &cfg.sprite_sheet {
+        let sprites = sprites::Sprites::load();
+        save_sprite_sheet(dir, sprites.as_ref());
+        return;
+    }
 
     if cfg.menu {
         // 启动器：菜单 → 拉宿主/对手 → 连接 → 进游戏。启动失败回到菜单（带错误提示）。
@@ -563,6 +578,7 @@ fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), St
         echo_bots: 0,
         demo: false,
         shot_dir: None,
+        sprite_sheet: None,
     };
     Ok((cfg, map, rules, net))
 }
@@ -720,6 +736,12 @@ async fn run(
         Camera { x: map.w as f32 / 2.0, y: map.h as f32 / 2.0, zoom: 48.0 },
     );
     let mut facings = Facings::default();
+    // 离线烘焙精灵（缺失则整局退回程序化几何，不阻塞开局）。
+    let sprites = sprites::Sprites::load();
+    trace(&format!(
+        "精灵资产: {}",
+        if sprites.is_some() { "已加载（Blender 方案 B）" } else { "缺失 → 程序化几何" }
+    ));
     let sfx = audio::Audio::load().await;
     // 启动器选过的初始速度：只影响 UI 显示（真正节拍由宿主 `--speed` 决定）。
     ui.speed_permille = cfg.initial_speed_permille;
@@ -1265,6 +1287,7 @@ async fn run(
             rules: &rules,
             ui: &ui,
             facings: &facings,
+            sprites: sprites.as_ref(),
             lang,
             font: cjk_font.as_ref(),
             end: end_guard.as_ref(),
@@ -1355,6 +1378,58 @@ fn collect_events() -> Vec<Ev> {
 }
 
 // ---- `--demo` 冒烟自检脚本（合成输入走同一条 on_event 路径）----
+
+/// 资产校验：把烘焙精灵按 `k = zoom/64` 画成接触表存 BMP（`--sprite-sheet`）。
+///
+/// 只用于人工/CI 目视核对比例、锚点与朝向——与游戏内走同一套 `Sprites` 绘制。
+fn save_sprite_sheet(dir: &std::path::Path, sprites: Option<&sprites::Sprites>) {
+    let (w, h) = (1280u32, 720u32);
+    let rt = macroquad::texture::render_target(w, h);
+    let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, w as f32, h as f32));
+    cam.render_target = Some(rt.clone());
+    set_camera(&cam);
+    clear_background(Color::new(0.05, 0.06, 0.07, 1.0));
+    // 参考地面：等轴菱形格（1 格 = 64×32 @ k=1），用来核对脚底锚点。
+    for gy in 0..14 {
+        for gx in 0..20 {
+            let (cx, cy) = (640.0, 300.0);
+            let px = cx + (gx as f32 - gy as f32) * 32.0;
+            let py = cy + (gx as f32 + gy as f32) * 16.0;
+            if py < 120.0 || py > 700.0 {
+                continue;
+            }
+            let dark = (gx + gy) % 2 == 0;
+            let col = if dark { Color::new(0.10, 0.13, 0.09, 1.0) } else { Color::new(0.13, 0.16, 0.11, 1.0) };
+            let pts = [
+                Vec2::new(px, py),
+                Vec2::new(px + 32.0, py + 16.0),
+                Vec2::new(px, py + 32.0),
+                Vec2::new(px - 32.0, py + 16.0),
+            ];
+            draw_triangle(pts[0], pts[1], pts[2], col);
+            draw_triangle(pts[0], pts[2], pts[3], col);
+        }
+    }
+    if let Some(sp) = sprites {
+        // 电厂：8 阵营，k=1
+        for seat in 0..8u8 {
+            sp.draw_plant(seat, 120.0 + seat as f32 * 140.0, 250.0, 1.0);
+        }
+        // 坦克：阵营 0 / 1 的 8 向（k=1），阵营 2 的 8 向（k=0.75，默认 zoom）
+        for d in 0..8u8 {
+            sp.draw_tank(0, d, 0, 90.0 + d as f32 * 140.0, 430.0, 1.0);
+            sp.draw_tank(1, d, 1, 90.0 + d as f32 * 140.0, 560.0, 1.0);
+            sp.draw_tank(2, d, 2, 90.0 + d as f32 * 140.0, 690.0, 0.75);
+        }
+    }
+    set_default_camera();
+    let img = rt.texture.get_texture_data();
+    let path = dir.join("sprite_sheet.bmp");
+    match save_bmp(&path, &img) {
+        Ok(()) => trace(&format!("精灵接触表 {}", path.display())),
+        Err(e) => trace(&format!("精灵接触表失败 {}: {e}", path.display())),
+    }
+}
 
 /// 关键画面截图点（demo 步骤号, 文件名）：`--shot-dir` 时渲染到 RT 存 BMP。
 const SHOT_STEPS: [(usize, &str); 5] = [

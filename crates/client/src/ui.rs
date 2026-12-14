@@ -245,7 +245,7 @@ pub fn draw_sidebar(
         for e in &obs.entities {
             let gx = e.pos_x as f32 / protocol::COORD_SCALE as f32;
             let gy = e.pos_y as f32 / protocol::COORD_SCALE as f32;
-            let col = art::c(art::FACTION[e.owner as usize % 4][2]);
+            let col = art::c(art::FACTION[e.owner as usize % 8][2]);
             draw_rectangle(rx + gx * kx - 2.0, ry + gy * ky - 2.0, 4.0, 4.0, col);
         }
     }

@@ -46,6 +46,8 @@ pub struct Scene<'a> {
     pub closed: bool,
     /// 单位朝向（渲染用，从位移推导；不进权威状态）。
     pub facings: &'a crate::input::Facings,
+    /// 离线烘焙精灵（`None` = 资产缺失，全部退回程序化几何）。
+    pub sprites: Option<&'a crate::sprites::Sprites>,
     /// 语言（中文/英文；由 CJK 字体是否加载决定）。
     pub lang: crate::l10n::Lang,
     /// CJK 字体（无则用内置 ASCII 字体）。
@@ -475,6 +477,38 @@ fn draw_ground(scene: &Scene) {
     }
 }
 
+/// 这一帧用哪套离线精灵（`None` = 程序化几何）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpriteSlot {
+    None,
+    /// 电厂：2×2、单朝向、8 阵营。
+    Plant,
+    /// 主战坦克：1×1、8 向 × 4 帧车体 + 独立炮塔层。
+    Tank,
+}
+
+impl SpriteSlot {
+    /// 按规则表判定（与 `art::building_for` / 单位分支同源，避免 id 硬编码）。
+    fn for_item(def: Option<&engine::ruleset::ItemDef>, is_unit: bool) -> Self {
+        let Some(d) = def else { return Self::None };
+        if is_unit {
+            let is_tank = d.category == ItemCategory::Vehicle
+                && d.weapon.is_some()
+                && d.mine_ore.is_none()
+                && !d.can_deploy;
+            if is_tank {
+                Self::Tank
+            } else {
+                Self::None
+            }
+        } else if !d.is_conyard && !d.is_refinery && d.produces.is_none() && d.power > 0 {
+            Self::Plant
+        } else {
+            Self::None
+        }
+    }
+}
+
 /// 实体：等轴网格渲染（建筑/单位同一套几何）+ 血条 + 选中框 + 悬停提示。
 /// 深度按 `gx + gy + 占地` 升序（远 → 近），这是等轴「近压远」的唯一依据。
 fn draw_entities(scene: &Scene) {
@@ -498,6 +532,10 @@ fn draw_entities(scene: &Scene) {
         fh: f32,
         /// 在建进度（MCV → 建造厂过渡态）：建筑上方直接显示，不必点选。
         constructing: Option<protocol::ConstructionView>,
+        /// 这一帧用哪套离线精灵（`None` = 程序化几何）。
+        sprite: SpriteSlot,
+        /// 正在移动（决定履带帧是否推进）。
+        moving: bool,
     }
     let mut items: Vec<Item> = Vec::with_capacity(obs.entities.len());
     for e in &obs.entities {
@@ -513,6 +551,9 @@ fn draw_entities(scene: &Scene) {
         let is_unit = def
             .map(|d| d.category != engine::ruleset::ItemCategory::Building)
             .unwrap_or(true);
+        // 履带帧只在「显示位置落后于权威位置」时推进（停下就回第 0 帧）。
+        let moving = (gx - art::fixed_to_grid(e.pos_x)).abs() > 0.02
+            || (gy - art::fixed_to_grid(e.pos_y)).abs() > 0.02;
         items.push(Item {
             depth: art::depth_key(gx, gy, fw, fh),
             id: e.id,
@@ -526,6 +567,8 @@ fn draw_entities(scene: &Scene) {
             fw,
             fh,
             constructing: e.constructing,
+            sprite: SpriteSlot::for_item(def, is_unit),
+            moving,
         });
     }
     items.sort_by(|a, b| {
@@ -542,31 +585,51 @@ fn draw_entities(scene: &Scene) {
         let ry = (it.fw + it.fh) * 0.5 * 8.0 * (ui.camera.zoom / 64.0);
         draw_ellipse(cx, cy, rx, ry, 0.0, Color::new(0.03, 0.04, 0.05, 0.35));
 
-        let mesh = if it.is_unit {
-            let def = rules.items.get(&it.kind);
-            if def.map(|d| d.mine_ore.is_some()).unwrap_or(false) {
-                art::harvester(0)
-            } else if def.map(|d| d.can_deploy).unwrap_or(false) {
-                art::harvester(0) // MCV：复用矿车底盘（车头感）
-            } else if def
-                .map(|d| d.category == engine::ruleset::ItemCategory::Infantry)
-                .unwrap_or(false)
-            {
-                art::infantry(0)
-            } else {
-                art::tank(0)
-            }
-        } else {
-            art::building_for(it.kind, rules)
-        };
-
         let yaw = if it.is_unit {
             let dir = facings.peek(it.id);
             dir as f32 * std::f32::consts::FRAC_PI_4
         } else {
             0.0
         };
-        art::draw_mesh(&iso, (sw, sh), &mesh, (it.gx, it.gy), it.owner, 1.0, None, yaw);
+        // 有烘焙精灵就贴图，否则退回程序化几何（同一套投影与锚点）。
+        let k = ui.camera.zoom / 64.0;
+        let drawn = match (scene.sprites, it.sprite) {
+            (Some(sp), SpriteSlot::Plant) => {
+                sp.draw_plant(it.owner, cx, cy, k);
+                true
+            }
+            (Some(sp), SpriteSlot::Tank) => {
+                let dir = facings.peek(it.id) % crate::sprites::DIRS as u8;
+                let frame = if it.moving {
+                    ((get_time() * 10.0 + it.id as f64 * 0.37) as usize) % crate::sprites::FRAMES
+                } else {
+                    0
+                };
+                sp.draw_tank(it.owner, dir, frame as u8, cx, cy, k);
+                true
+            }
+            _ => false,
+        };
+        if !drawn {
+            let mesh = if it.is_unit {
+                let def = rules.items.get(&it.kind);
+                if def.map(|d| d.mine_ore.is_some()).unwrap_or(false) {
+                    art::harvester(0)
+                } else if def.map(|d| d.can_deploy).unwrap_or(false) {
+                    art::harvester(0) // MCV：复用矿车底盘（车头感）
+                } else if def
+                    .map(|d| d.category == engine::ruleset::ItemCategory::Infantry)
+                    .unwrap_or(false)
+                {
+                    art::infantry(0)
+                } else {
+                    art::tank(0)
+                }
+            } else {
+                art::building_for(it.kind, rules)
+            };
+            art::draw_mesh(&iso, (sw, sh), &mesh, (it.gx, it.gy), it.owner, 1.0, None, yaw);
+        }
 
         // 血条（屏幕空间，画在体块上方）
         let max_hp = rules.items.get(&it.kind).map(|d| d.hp).unwrap_or(it.hp.max(1));

@@ -70,11 +70,15 @@ pub const GLASS: [u32; 3] = [0xd8a24e, 0xf0c06a, 0xffe0a0];
 pub const UI_ACCENT: u32 = 0xe0bb46;
 
 /// 阵营 ramp（暗/中/亮）——整体提亮，远看也认得出阵营。
-pub const FACTION: [[u32; 3]; 4] = [
-    [0x1f4d7a, 0x3d82c4, 0x7db9ec],
-    [0x7a2620, 0xc14b3c, 0xef8e78],
-    [0x25603a, 0x4ea463, 0x94d09a],
-    [0x77621f, 0xc0a63e, 0xecd679],
+pub const FACTION: [[u32; 3]; 8] = [
+    [0x1f4d7a, 0x3d82c4, 0x7db9ec], // 蓝
+    [0x7a2620, 0xc14b3c, 0xef8e78], // 红
+    [0x25603a, 0x4ea463, 0x94d09a], // 绿
+    [0x77621f, 0xc0a63e, 0xecd679], // 黄
+    [0x1f5a60, 0x3fa9b0, 0x84d6db], // 青
+    [0x4a2a66, 0x8a5bb5, 0xc49ae0], // 紫
+    [0x6e3f14, 0xc07a34, 0xe8a863], // 橙
+    [0x767e86, 0xb9c0c6, 0xe2e8ec], // 白
 ];
 
 /// 材质：三阶色由调色板 + 光照档位选出。
@@ -102,7 +106,7 @@ impl Mat {
             Mat::Concrete => c(CONCRETE[[0, 1, 3][l]]),
             Mat::Dark => c(DARK[if l == 2 { 1 } else { 0 }]),
             Mat::Bright => c(BRIGHT[l]),
-            Mat::Faction => c(FACTION[(seat as usize) % 4][l]),
+            Mat::Faction => c(FACTION[(seat as usize) % 8][l]),
             Mat::Hazard => c(UI_ACCENT),
             Mat::Glass => c(GLASS[l]),
             Mat::Black => c(BLACK[if l == 2 { 1 } else { 0 }]),
