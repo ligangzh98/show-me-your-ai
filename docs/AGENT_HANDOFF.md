@@ -209,6 +209,34 @@ python3 -c "from PIL import Image;im=Image.open('a.png');im.resize((im.width//2,
 已知取舍：坦克纵向用 `scale.z = 1.3`（不是 1.5）——按 1.5 严格对齐游戏 `Z_SCALE`
 会让车体变"面包"，1.0 又太扁。批量做其它单位时应先标定一次统一比例。
 
+### 0.5.1b 2026-12-14 补齐其余 7 个条目（9/9 全部精灵化）
+
+上一版只有电厂 + 坦克是 Blender 精灵，其余 7 个条目还是 `art.rs` 的运行时几何。
+本轮补齐：**建造厂 / 精炼厂 / 兵营 / 战车工厂 / 矿车 / 基地车 / 步兵**。
+
+- **可复跑建模脚本**：新增 `tools/art/blender_models.py`（之前只有 `.blend` 在 `out/` 里，
+  不可复跑）。材质（噪波 + 色带 + 按世界 Z 的积灰压暗）、灯光、相机参数**抄自**
+  `sample_v2.blend`，所以新建筑与既有电厂同一套质感；8 阵营按材质换色离线烘焙。
+- **坐标约定**：与 `art.rs` 完全一致（1 单位 = 1 格）。建筑占 `[0,fw]×[0,fh]`、
+  单位占 `[0,1]` 且 y 对称、**+x = 车头**；发射时平移到「锚点 = 占地中心」，
+  8 方向靠绕原点旋转 45°×d + 后期水平镜像（与坦克同一约定，已用 alpha IoU=1.000 对齐验证）。
+- **纵轴标定**：建筑 `scale.z = 1.5`、车辆/步兵 `1.3`（与既有电厂/坦克一致）。
+- **`make_sprites.py` 泛化**：条目表驱动，读 `out/blender_models/raw/<item>/render.json`
+  拿 `ortho/帧数/占地`（不再硬编码尺寸），产出 `assets/sprites/<item>/f0..f7.png`
+  + 生成 `sprites_meta.rs` 的 `Meta` 规格表（cell/origin/dirs/frames/turret）。
+  裁切留 1px 余量给描边。电厂/坦克标记为 legacy，仍从 `out/blender_sample_v2/raw_game/` 烘。
+- **客户端**：`render.rs` 的 `SpriteSlot` 枚举换成 `sprite_key(def, is_unit) -> Option<&str>`
+  （按规则表字段判，不硬编码 id）；`sprites.rs` 改成表驱动 `draw(key, seat, dir, frame, …)`
+  与 `draw_icon`；**侧栏 / 选中面板图标也改走精灵**（之前是程序化网格，与场上两套长相）。
+- **新模型要点**：建筑统一「底座 + 倒角墙 + 阵营色檐带 + 女儿墙 + 屋顶设施 + 门窗卷帘 +
+  爬梯/管廊/危险条 + 污渍锈斑」；矿车/基地车车头朝 +x（旧 `art.rs` 矿车驾驶室在车尾，
+  精灵版已纠正），基地车是「驾驶室 + 设备舱 + 折叠臂 + 打包的建造厂钢板」，2×2。
+- **校验**：`cargo run -p client -- --sprite-sheet out/shots` 一张图看 8 阵营（建筑）
+  与 8 方向（单位）。
+
+耗时参考：全量重渲 `8 阵营 × 100 张 ≈ 3 分钟`（EEVEE 0.25s/张），改参数时先
+`--faction 0 --res 400` 出试片，别直接全量。
+
 ### 0.5.2 2026-12-14 修复「敌军来袭」误报
 
 现象：对局里一直频繁播「敌军来袭」，但根本没交战。

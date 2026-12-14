@@ -1,37 +1,42 @@
-"""Blender 原始渲染 → 游戏用精灵图集。
+"""Blender 原始渲染 → 游戏用精灵图集（全部 9 个条目的统一烘焙管线）。
 
-把 `out/blender_sample_v2/raw_game/` 的 768² 透明渲染，按游戏投影换算成
-zoom=64 下 1 格 = 32px 的像素精灵，输出到 `assets/sprites/`。
+上游：
+    tools/art/blender_models.py   →  `out/blender_models/raw/<item>/f<seat>/*.png`
+    out/blender_sample_v2/raw_game（电厂 / 坦克的既有烘焙，沿用不重渲）
 
 换算依据（与 crates/client/src/art.rs 的 IsoCam 一致）：
     screen_x = HW * (x - y)              HW = 32
     screen_y = HH * (x + y) - Z_SCALE*z  HH = 16, Z_SCALE = 64
 
-Blender 正交相机（方位 45°、仰角 27.3°）的投影：
-    screen_x = 0.7071 * P * (x - y)
-    screen_y = 0.3243 * P * (x + y) - 0.8890 * P * (z * zstretch)
-    其中 P = 分辨率 / ortho_scale
+Blender 正交相机（方位 45°、仰角 20.7°）的投影在 render 像素上是
+`0.7071 * P * (y - x)`（P = 分辨率 / ortho_scale），所以
+    render→game 比例 s = 32 / (0.7071 * P)
+即 **游戏 1 格 = 32px 水平**；纵轴由建模时的 zstretch 预拉伸对齐 Z_SCALE
+（建筑 1.5、车辆 1.3）。
 
-于是 render→game 的比例 s = 32 / (0.7071 * P)，坦克在 Blender 里已按
-zstretch=1.6 预拉伸，使纵向也落到 64px/单位。
-
-渲染相机对准世界原点，所以屏幕中心 (res/2, res/2) 就是模型原点（脚底中心）；
+相机对准世界原点，所以屏幕中心 (res/2, res/2) 就是模型原点（脚底中心）；
 裁切后记下原点在精灵里的位置，运行时用它做锚点。
 
-另外**水平镜像**：Blender 相机在 (+X,+Y) 象限时 +X 落在屏幕左侧，而游戏
+**水平镜像**：Blender 相机在 (+X,+Y) 象限时 +X 落在屏幕左侧，而游戏
 `IsoCam` 的 +x 落在屏幕右侧 —— 两者互为镜像。镜像后方向序号 d 与游戏
-facing 一一对应，光照亮面也回到游戏约定的一侧。
+facing 一一对应（0=e, 1=se, … 与 `input::Facings` 同序）。
+
+跑法：
+    python3 -m tools.art.make_sprites            # 全量烘焙 + 生成 sprites_meta.rs
+    python3 -m tools.art.make_sprites --preview  # 只出接触表，不写资产
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 
 from PIL import Image, ImageDraw
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-RAW = os.path.join(ROOT, "out", "blender_sample_v2", "raw_game")
+DEFAULT_RAW = os.path.join(ROOT, "out", "blender_models", "raw")
+LEGACY_RAW = os.path.join(ROOT, "out", "blender_sample_v2", "raw_game")
 OUT = os.path.join(ROOT, "assets", "sprites")
 
 sys.path.insert(0, ROOT)
@@ -49,10 +54,30 @@ FCOL = [
     (0xB9C0C6, 0xE2E8EC, 0x767E86),
 ]
 RES = 768
-ORTHO_BUILDING = 7.0
-ORTHO_TANK = 4.4
-HW, HH = 32.0, 16.0
+HW = 32.0
 COS45 = 0.70710678
+
+# 既有烘焙（不在 blender_models.py 里重建）：资产与规格**锁死**，本脚本不再重烤，
+# 只把它们并进 sprites_meta.rs 的规格表里（改动它们要单独走一次重渲 + 目视核对）。
+LEGACY = {
+    "tank": {"kind": "unit", "cell": (102.0, 61.0), "origin": (51.0, 50.0),
+             "dirs": 8, "frames": 4, "turret": True},
+    "power_plant": {"kind": "building", "cell": (126.0, 158.0), "origin": (63.0, 135.0),
+                    "dirs": 1, "frames": 1, "turret": False},
+}
+
+# 烘焙顺序 = 客户端 key 顺序（与 render.rs 的 sprite_key 一致）
+ORDER = [
+    "conyard",
+    "power_plant",
+    "refinery",
+    "barracks",
+    "war_factory",
+    "miner",
+    "mcv",
+    "infantry",
+    "tank",
+]
 
 
 def rgb(h: int) -> tuple[int, int, int]:
@@ -77,11 +102,6 @@ PAL = build_palette()
 
 def nearest(c: tuple[int, int, int]) -> tuple[int, int, int]:
     return min(PAL, key=lambda p: (c[0] - p[0]) ** 2 + (c[1] - p[1]) ** 2 + (c[2] - p[2]) ** 2)
-
-
-def scale_for(ortho: float) -> float:
-    """render 像素 → 游戏像素（zoom=64）比例。"""
-    return HW / (COS45 * (RES / ortho))
 
 
 def quantize(img: Image.Image) -> Image.Image:
@@ -117,6 +137,8 @@ def union_bbox(paths: list[str]) -> tuple[int, int, int, int]:
         b = Image.open(p).convert("RGBA").getbbox()
         if b:
             boxes.append(b)
+    if not boxes:
+        raise SystemExit(f"空渲染（全透明）：{paths[0]}")
     return (
         min(b[0] for b in boxes),
         min(b[1] for b in boxes),
@@ -125,7 +147,7 @@ def union_bbox(paths: list[str]) -> tuple[int, int, int, int]:
     )
 
 
-def render_cell(path: str, box: tuple[int, int, int, int], scale: float, mirror: bool) -> Image.Image:
+def render_cell(path: str, box, scale: float, mirror: bool) -> Image.Image:
     im = Image.open(path).convert("RGBA").crop(box)
     w = max(1, int(round(im.width * scale)))
     h = max(1, int(round(im.height * scale)))
@@ -135,7 +157,7 @@ def render_cell(path: str, box: tuple[int, int, int, int], scale: float, mirror:
     return quantize(im)
 
 
-def origin_in_cell(box: tuple[int, int, int, int], scale: float, cell: tuple[int, int], mirror: bool) -> tuple[int, int]:
+def origin_in_cell(box, scale: float, cell: tuple[int, int], mirror: bool) -> tuple[int, int]:
     ox = (RES / 2.0 - box[0]) * scale
     oy = (RES / 2.0 - box[1]) * scale
     if mirror:
@@ -143,71 +165,220 @@ def origin_in_cell(box: tuple[int, int, int, int], scale: float, cell: tuple[int
     return (int(round(ox)), int(round(oy)))
 
 
-def main() -> None:
-    os.makedirs(OUT, exist_ok=True)
+def load_item(key: str, raw_root: str) -> dict:
+    """把「条目 → 原始渲染路径 / 换算参数」整理成统一描述。"""
+    if key in LEGACY:
+        spec = dict(LEGACY[key])
+        spec["key"] = key
+        spec["dirs"] = 8 if spec["kind"] == "unit" else 1
+        spec["res"] = RES
+        return spec
+    meta_path = os.path.join(raw_root, key, "render.json")
+    with open(meta_path, encoding="utf-8") as f:
+        meta = json.load(f)
+    return {
+        "key": key,
+        "kind": meta["kind"],
+        "raw": raw_root,
+        "ortho": meta["ortho"],
+        "res": meta["res"],
+        "dirs": meta["dirs"],
+        "frames": meta["frames"],
+        "turret": False,
+    }
 
-    # ---- 电厂：单朝向，8 阵营 ----
-    bpaths = [os.path.join(RAW, f"f{i}", "building.png") for i in range(8)]
-    bbox = union_bbox(bpaths)
-    bs = scale_for(ORTHO_BUILDING)
-    cell = (int(round((bbox[2] - bbox[0]) * bs)), int(round((bbox[3] - bbox[1]) * bs)))
-    bo = origin_in_cell(bbox, bs, cell, True)
-    bp_dir = os.path.join(OUT, "power_plant")
-    os.makedirs(bp_dir, exist_ok=True)
-    for i in range(8):
-        render_cell(bpaths[i], bbox, bs, True).save(os.path.join(bp_dir, f"f{i}.png"))
-    print(f"power_plant cell={cell} origin={bo}")
 
-    # ---- 坦克：8 阵营 × 8 向 × (4 车体帧 + 1 炮塔)，打成一图集 ----
-    tpaths = []
-    for i in range(8):
-        for d in range(8):
-            for f in range(4):
-                tpaths.append(os.path.join(RAW, f"f{i}", f"hull_d{d}_f{f}.png"))
-            tpaths.append(os.path.join(RAW, f"f{i}", f"turret_d{d}.png"))
-    tbox = union_bbox(tpaths)
-    ts = scale_for(ORTHO_TANK)
-    tcell = (int(round((tbox[2] - tbox[0]) * ts)), int(round((tbox[3] - tbox[1]) * ts)))
-    to = origin_in_cell(tbox, ts, tcell, True)
-    cols, rows = 8, 5  # 行 0..3 = 车体帧，行 4 = 炮塔
-    tk_dir = os.path.join(OUT, "tank")
-    os.makedirs(tk_dir, exist_ok=True)
-    for i in range(8):
-        atlas = Image.new("RGBA", (cols * tcell[0], rows * tcell[1]), (0, 0, 0, 0))
-        for d in range(8):
-            for f in range(4):
-                c = render_cell(os.path.join(RAW, f"f{i}", f"hull_d{d}_f{f}.png"), tbox, ts, True)
-                atlas.alpha_composite(c, (d * tcell[0], f * tcell[1]))
-            c = render_cell(os.path.join(RAW, f"f{i}", f"turret_d{d}.png"), tbox, ts, True)
-            atlas.alpha_composite(c, (d * tcell[0], 4 * tcell[1]))
-        atlas.save(os.path.join(tk_dir, f"f{i}.png"))
-    print(f"tank cell={tcell} origin={to} atlas={cols}x{rows}")
+def bake_legacy(key: str) -> dict:
+    """既有资产原样并入规格表（不重烤、不改文件）。"""
+    spec = LEGACY[key]
+    atlas = Image.open(os.path.join(OUT, key, "f0.png")).convert("RGBA")
+    return {
+        "key": key,
+        "cell": spec["cell"],
+        "origin": spec["origin"],
+        "dirs": spec["dirs"],
+        "frames": spec["frames"],
+        "turret": spec["turret"],
+        "atlases": [atlas],
+        "box": atlas.size,
+    }
 
-    # ---- 预览接触表 ----
-    sheet = Image.new("RGBA", (8 * tcell[0], 5 * tcell[1] + 20), (16, 18, 20, 255))
-    sheet.alpha_composite(Image.open(os.path.join(tk_dir, "f0.png")).convert("RGBA"), (0, 20))
-    ImageDraw.Draw(sheet).text((6, 4), "tank atlas f0 (rows: frame 0-3, turret)", fill=(210, 215, 220, 255))
-    sheet.resize((sheet.width * 2, sheet.height * 2), Image.Resampling.NEAREST).save(
-        os.path.join(ROOT, "out", "blender_sample_v2", "atlas_tank_f0.png")
-    )
-    sheet2 = Image.new("RGBA", (8 * cell[0], cell[1] + 20), (16, 18, 20, 255))
-    for i in range(8):
-        sheet2.alpha_composite(Image.open(os.path.join(bp_dir, f"f{i}.png")).convert("RGBA"), (i * cell[0], 20))
-    ImageDraw.Draw(sheet2).text((6, 4), "power plant 8 factions", fill=(210, 215, 220, 255))
-    sheet2.resize((sheet2.width * 2, sheet2.height * 2), Image.Resampling.NEAREST).save(
-        os.path.join(ROOT, "out", "blender_sample_v2", "atlas_building.png")
-    )
-    # ---- 生成客户端常量（尺寸/锚点与资产同步）----
-    meta = os.path.join(ROOT, "crates", "client", "src", "sprites_meta.rs")
-    with open(meta, "w", encoding="utf-8") as f:
+
+def bake(spec: dict, preview: bool = False) -> dict:
+    key = spec["key"]
+    seats = range(8)
+    # 逐阵营收集路径：图集要按阵营拼
+    per_seat: list[list[list[str]]] = []
+    for seat in seats:
+        rows = []
+        for d in range(spec["dirs"]):
+            row = []
+            for f in range(spec["frames"]):
+                if key == "tank":
+                    name = f"hull_d{d}_f{f}.png"
+                elif spec["kind"] == "building":
+                    name = "building.png"
+                else:
+                    name = f"body_d{d}_f{f}.png"
+                if key in LEGACY:
+                    # 既有烘焙：raw_game/f<seat>/<file>（没有条目子目录）
+                    path = os.path.join(spec["raw"], f"f{seat}", name)
+                else:
+                    path = os.path.join(spec["raw"], key, f"f{seat}", name)
+                row.append(path)
+            rows.append(row)
+        per_seat.append(rows)
+    turret_paths = []
+    if spec["turret"]:
+        for seat in seats:
+            if key in LEGACY:
+                turret_paths.append(
+                    [os.path.join(spec["raw"], f"f{seat}", f"turret_d{d}.png") for d in range(spec["dirs"])]
+                )
+            else:
+                turret_paths.append(
+                    [os.path.join(spec["raw"], key, f"f{seat}", f"turret_d{d}.png") for d in range(spec["dirs"])]
+                )
+
+    all_paths = [p for seat in per_seat for row in seat for p in row]
+    if turret_paths:
+        all_paths += [p for seat in turret_paths for p in seat]
+    box = union_bbox(all_paths)
+    scale = HW / (COS45 * (spec["res"] / spec["ortho"]))
+    # 留 1px 余量：1px 深色描边画在轮廓外，紧贴边会被切掉
+    pad = int(round(1.0 / scale))
+    box = (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad)
+    cw = int(round((box[2] - box[0]) * scale))
+    ch = int(round((box[3] - box[1]) * scale))
+    ox, oy = origin_in_cell(box, scale, (cw, ch), True)
+
+    rows_n = spec["frames"] + (1 if spec["turret"] else 0)
+    atlases = []
+    for seat in seats:
+        atlas = Image.new("RGBA", (spec["dirs"] * cw, rows_n * ch), (0, 0, 0, 0))
+        for d in range(spec["dirs"]):
+            for f in range(spec["frames"]):
+                cell = render_cell(per_seat[seat][d][f], box, scale, True)
+                atlas.alpha_composite(cell, (d * cw, f * ch))
+            if spec["turret"]:
+                cell = render_cell(turret_paths[seat][d], box, scale, True)
+                atlas.alpha_composite(cell, (d * cw, spec["frames"] * ch))
+        atlases.append(atlas)
+
+    if not preview:
+        d = os.path.join(OUT, key)
+        os.makedirs(d, exist_ok=True)
+        for seat, atlas in enumerate(atlases):
+            atlas.save(os.path.join(d, f"f{seat}.png"))
+
+    return {
+        "key": key,
+        "cell": (cw, ch),
+        "origin": (ox, oy),
+        "dirs": spec["dirs"],
+        "frames": spec["frames"],
+        "turret": bool(spec["turret"]),
+        "atlases": atlases,
+        "box": box,
+    }
+
+
+def write_meta(results: list[dict]) -> None:
+    path = os.path.join(ROOT, "crates", "client", "src", "sprites_meta.rs")
+    with open(path, "w", encoding="utf-8") as f:
         f.write("// 由 tools/art/make_sprites.py 生成，请勿手改。\n")
-        f.write("// 单位：zoom=64 下的像素（游戏 1 格 = 64x32）。\n\n")
-        f.write(f"pub const PLANT_SIZE: (f32, f32) = ({cell[0]}.0, {cell[1]}.0);\n")
-        f.write(f"pub const PLANT_ORIGIN: (f32, f32) = ({bo[0]}.0, {bo[1]}.0);\n")
-        f.write(f"pub const TANK_CELL: (f32, f32) = ({tcell[0]}.0, {tcell[1]}.0);\n")
-        f.write(f"pub const TANK_ORIGIN: (f32, f32) = ({to[0]}.0, {to[1]}.0);\n")
-    print("meta", meta)
-    print("written", OUT)
+        f.write("// 尺寸 / 锚点单位：zoom=64 下的像素（游戏 1 格 = 64x32）。\n")
+        f.write("// `dirs` = 图集列数（建筑 1、单位 8）；`frames` = 行数（不含炮塔行）。\n\n")
+        f.write("/// 单个条目的精灵规格（每阵营一张图集）。\n")
+        f.write("pub struct Meta {\n")
+        f.write("    /// 条目 key（与 `render::sprite_key` 一致）。\n")
+        f.write("    pub key: &'static str,\n")
+        f.write("    /// 单格尺寸。\n")
+        f.write("    pub cell: (f32, f32),\n")
+        f.write("    /// 锚点（脚底中心）在格内的位置。\n")
+        f.write("    pub origin: (f32, f32),\n")
+        f.write("    /// 图集列数（朝向数）。\n")
+        f.write("    pub dirs: u8,\n")
+        f.write("    /// 图集行数（动画帧数，不含炮塔层）。\n")
+        f.write("    pub frames: u8,\n")
+        f.write("    /// 是否多一行炮塔层（坦克）。\n")
+        f.write("    pub turret: bool,\n")
+        f.write("}\n\n")
+        f.write("/// 全部烘培精灵（顺序即加载顺序）。\n")
+        f.write("pub const SPRITES: &[Meta] = &[\n")
+        for r in results:
+            f.write(
+                '    Meta { key: "%s", cell: (%.1f, %.1f), origin: (%.1f, %.1f), dirs: %d, frames: %d, turret: %s },\n'
+                % (
+                    r["key"],
+                    r["cell"][0],
+                    r["cell"][1],
+                    r["origin"][0],
+                    r["origin"][1],
+                    r["dirs"],
+                    r["frames"],
+                    "true" if r["turret"] else "false",
+                )
+            )
+        f.write("];\n\n")
+        f.write("/// 按 key 查规格（找不到 = 未烘焙）。\n")
+        f.write("pub fn meta(key: &str) -> Option<&'static Meta> {\n")
+        f.write("    SPRITES.iter().find(|m| m.key == key)\n")
+        f.write("}\n")
+    print("meta", path)
+
+
+def contact_sheet(results: list[dict], out_path: str) -> None:
+    """一张对照表：每个条目取 f0 的 8 朝向（建筑单列），2× 放大。"""
+    cell_h = 96
+    cols = []
+    for r in results:
+        atlas = r["atlases"][0]
+        cw, ch = int(r["cell"][0]), int(r["cell"][1])
+        strip = Image.new("RGBA", (cw * min(8, r["dirs"]), ch * r["frames"]), (0, 0, 0, 0))
+        strip.alpha_composite(atlas.crop((0, 0, cw * min(8, r["dirs"]), ch * r["frames"])))
+        sc = cell_h / ch
+        strip = strip.resize((int(strip.width * sc), cell_h), Image.Resampling.NEAREST)
+        cols.append((r["key"], strip))
+    W = sum(s.width + 12 for _, s in cols) + 12
+    sheet = Image.new("RGB", (W, cell_h + 28), (26, 30, 34))
+    d = ImageDraw.Draw(sheet)
+    x = 12
+    for key, s in cols:
+        sheet.paste(s, (x, 22), s)
+        d.text((x, 6), key, fill=(210, 215, 220))
+        x += s.width + 12
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    sheet.save(out_path)
+    print("sheet", out_path, sheet.size)
+
+
+def main() -> None:
+    raw_root = DEFAULT_RAW
+    preview = "--preview" in sys.argv
+    only = None
+    if "--only" in sys.argv:
+        only = sys.argv[sys.argv.index("--only") + 1]
+    keys = [only] if only else ORDER
+    results = []
+    for key in keys:
+        if key in LEGACY:
+            r = bake_legacy(key)
+            print(f"{key:12s} legacy cell={r['cell']} origin={r['origin']}（不重烤）")
+            results.append(r)
+            continue
+        spec = load_item(key, raw_root)
+        r = bake(spec, preview=preview)
+        print(
+            f"{key:12s} cell={r['cell']} origin={r['origin']} dirs={r['dirs']} "
+            f"frames={r['frames']} turret={r['turret']} bbox={r['box']}"
+        )
+        results.append(r)
+    if only:
+        preview = True
+    if not preview:
+        write_meta(results)
+    contact_sheet(results, os.path.join(ROOT, "out", "blender_models", "sprites_sheet.png"))
 
 
 if __name__ == "__main__":

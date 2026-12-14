@@ -477,35 +477,42 @@ fn draw_ground(scene: &Scene) {
     }
 }
 
-/// 这一帧用哪套离线精灵（`None` = 程序化几何）。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SpriteSlot {
-    None,
-    /// 电厂：2×2、单朝向、8 阵营。
-    Plant,
-    /// 主战坦克：1×1、8 向 × 4 帧车体 + 独立炮塔层。
-    Tank,
+/// 图标用：按条目类别推导 `is_unit`，其余同 [`sprite_key`]。
+pub fn sprite_key_for_icon(def: Option<&engine::ruleset::ItemDef>) -> Option<&'static str> {
+    let is_unit = def.map(|d| d.category != ItemCategory::Building).unwrap_or(false);
+    sprite_key(def, is_unit)
 }
 
-impl SpriteSlot {
-    /// 按规则表判定（与 `art::building_for` / 单位分支同源，避免 id 硬编码）。
-    fn for_item(def: Option<&engine::ruleset::ItemDef>, is_unit: bool) -> Self {
-        let Some(d) = def else { return Self::None };
-        if is_unit {
-            let is_tank = d.category == ItemCategory::Vehicle
-                && d.weapon.is_some()
-                && d.mine_ore.is_none()
-                && !d.can_deploy;
-            if is_tank {
-                Self::Tank
-            } else {
-                Self::None
-            }
-        } else if !d.is_conyard && !d.is_refinery && d.produces.is_none() && d.power > 0 {
-            Self::Plant
+/// 这一帧用哪套离线精灵（`None` = 程序化几何）。
+///
+/// 判定按**规则表字段**而不是 id / 名字（与 `art::building_for` 同源），
+/// 返回值是 `assets/sprites/<key>/` 的目录名，也是 `sprites_meta::meta` 的 key。
+fn sprite_key(def: Option<&engine::ruleset::ItemDef>, is_unit: bool) -> Option<&'static str> {
+    let d = def?;
+    if is_unit {
+        if d.mine_ore.is_some() {
+            Some("miner")
+        } else if d.can_deploy {
+            Some("mcv")
+        } else if d.category == ItemCategory::Infantry {
+            Some("infantry")
+        } else if d.category == ItemCategory::Vehicle && d.weapon.is_some() {
+            Some("tank")
         } else {
-            Self::None
+            None
         }
+    } else if d.is_conyard {
+        Some("conyard")
+    } else if d.is_refinery {
+        Some("refinery")
+    } else if d.produces == Some(ItemCategory::Infantry) {
+        Some("barracks")
+    } else if d.produces == Some(ItemCategory::Vehicle) {
+        Some("war_factory")
+    } else if d.power > 0 {
+        Some("power_plant")
+    } else {
+        None
     }
 }
 
@@ -532,8 +539,7 @@ fn draw_entities(scene: &Scene) {
         fh: f32,
         /// 在建进度（MCV → 建造厂过渡态）：建筑上方直接显示，不必点选。
         constructing: Option<protocol::ConstructionView>,
-        /// 这一帧用哪套离线精灵（`None` = 程序化几何）。
-        sprite: SpriteSlot,
+                sprite: Option<&'static str>,
         /// 正在移动（决定履带帧是否推进）。
         moving: bool,
     }
@@ -567,7 +573,7 @@ fn draw_entities(scene: &Scene) {
             fw,
             fh,
             constructing: e.constructing,
-            sprite: SpriteSlot::for_item(def, is_unit),
+            sprite: sprite_key(def, is_unit),
             moving,
         });
     }
@@ -593,20 +599,15 @@ fn draw_entities(scene: &Scene) {
         };
         // 有烘焙精灵就贴图，否则退回程序化几何（同一套投影与锚点）。
         let k = ui.camera.zoom / 64.0;
+        let frame = if it.moving {
+            ((get_time() * 10.0 + it.id as f64 * 0.37) as usize) as u8
+        } else {
+            0
+        };
         let drawn = match (scene.sprites, it.sprite) {
-            (Some(sp), SpriteSlot::Plant) => {
-                sp.draw_plant(it.owner, cx, cy, k);
-                true
-            }
-            (Some(sp), SpriteSlot::Tank) => {
-                let dir = facings.peek(it.id) % crate::sprites::DIRS as u8;
-                let frame = if it.moving {
-                    ((get_time() * 10.0 + it.id as f64 * 0.37) as usize) % crate::sprites::FRAMES
-                } else {
-                    0
-                };
-                sp.draw_tank(it.owner, dir, frame as u8, cx, cy, k);
-                true
+            (Some(sp), Some(key)) => {
+                let dir = if it.is_unit { facings.peek(it.id) } else { 0 };
+                sp.draw(key, it.owner, dir, frame, cx, cy, k)
             }
             _ => false,
         };

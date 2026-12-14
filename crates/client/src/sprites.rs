@@ -1,8 +1,11 @@
 //! 离线烘焙精灵（Blender 方案 B）。
 //!
-//! 建筑与坦克由 Blender 离线渲染 → 量化 → 描边（见 `tools/art/make_sprites.py`），
+//! 全部 9 个条目（4 建筑 + 5 单位）由 Blender 离线渲染 → 量化 → 描边
+//! （见 `tools/art/blender_models.py` 与 `tools/art/make_sprites.py`），
 //! 客户端只负责按**游戏投影**贴图：
 //!
+//! - 规格（单格尺寸 / 锚点 / 朝向数 / 帧数 / 是否带炮塔层）由
+//!   [`crate::sprites_meta`] 提供（脚本生成，勿手改）；
 //! - 换算基准：精灵是在 `zoom = 64`（1 格 = 64×32 px）下量出来的，
 //!   运行时按 `zoom / 64` 等比缩放；
 //! - 锚点：渲染相机对准模型原点（脚底中心），所以精灵的「原点」就是
@@ -15,68 +18,59 @@
 //! 资产目录默认 `<repo>/assets/sprites`，可用环境变量 `SHOWME_ART_DIR` 覆盖。
 
 use macroquad::prelude::*;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::sprites_meta::{PLANT_ORIGIN, PLANT_SIZE, TANK_CELL, TANK_ORIGIN};
+use crate::sprites_meta::{self, Meta};
 
 /// 阵营套数（与 `art::FACTION` 一致）。
 pub const FACTIONS: usize = 8;
-/// 方向数。
-pub const DIRS: usize = 8;
-/// 车体动画帧数。
-pub const FRAMES: usize = 4;
-/// 坦克图集：8 列（方向）× 5 行（车体帧 0..3 + 炮塔）。
-const TANK_COLS: usize = 8;
-const TANK_TURRET_ROW: usize = 4;
 
-/// 已加载的精灵集。
+/// 已加载的精灵集：条目 key → 每阵营一张图集。
 pub struct Sprites {
-    /// 电厂：每阵营一张（整图即一格）。
-    plant: Vec<Texture2D>,
-    /// 坦克图集：每阵营一张（8 列 × 5 行）。
-    tank: Vec<Texture2D>,
+    sets: BTreeMap<&'static str, Vec<Texture2D>>,
 }
 
 impl Sprites {
     /// 从磁盘加载；任何一个文件缺失/损坏都返回 `None`（整体退回程序化美术）。
     pub fn load() -> Option<Self> {
         let dir = art_dir();
-        let mut plant = Vec::with_capacity(FACTIONS);
-        let mut tank = Vec::with_capacity(FACTIONS);
-        for i in 0..FACTIONS {
-            plant.push(load_texture(
-                &dir.join("power_plant").join(format!("f{i}.png")),
-            )?);
-            tank.push(load_texture(&dir.join("tank").join(format!("f{i}.png")))?);
+        let mut sets = BTreeMap::new();
+        for meta in sprites_meta::SPRITES {
+            let mut texs = Vec::with_capacity(FACTIONS);
+            for i in 0..FACTIONS {
+                texs.push(load_texture(&dir.join(meta.key).join(format!("f{i}.png")))?);
+            }
+            sets.insert(meta.key, texs);
         }
-        Some(Self { plant, tank })
+        Some(Self { sets })
     }
 
-    /// 电厂：`ax/ay` = 脚底中心的地面投影点，`k` = zoom/64。
-    pub fn draw_plant(&self, seat: u8, ax: f32, ay: f32, k: f32) {
-        let tex = &self.plant[(seat as usize) % FACTIONS];
-        let (w, h) = PLANT_SIZE;
-        draw_texture_ex(
-            tex,
-            ax - PLANT_ORIGIN.0 * k,
-            ay - PLANT_ORIGIN.1 * k,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(vec2(w * k, h * k)),
-                ..Default::default()
-            },
-        );
+    /// 已加载条目数（启动日志用）。
+    pub fn len(&self) -> usize {
+        self.sets.len()
     }
 
-    /// 坦克：车体帧 + 炮塔层叠在同一锚点（两层同一相机、同一原点）。
-    pub fn draw_tank(&self, seat: u8, dir: u8, frame: u8, ax: f32, ay: f32, k: f32) {
-        let tex = &self.tank[(seat as usize) % FACTIONS];
-        let (cw, ch) = TANK_CELL;
-        let col = (dir as usize % TANK_COLS) as f32;
-        let x = ax - TANK_ORIGIN.0 * k;
-        let y = ay - TANK_ORIGIN.1 * k;
+    /// 贴图：`ax/ay` = 脚底中心的地面投影点，`k` = zoom/64。
+    ///
+    /// 返回 `false` 表示该 key 没有精灵（调用方退回程序化几何）。
+    /// 建筑走 `dir=0, frame=0`；带炮塔层的坦克按 `meta.turret` 叠第二层。
+    pub fn draw(&self, key: &str, seat: u8, dir: u8, frame: u8, ax: f32, ay: f32, k: f32) -> bool {
+        let (Some(tex), Some(m)) = (self.sets.get(key), sprites_meta::meta(key)) else {
+            return false;
+        };
+        let tex = &tex[(seat as usize) % FACTIONS];
+        let (cw, ch) = m.cell;
+        let x = ax - m.origin.0 * k;
+        let y = ay - m.origin.1 * k;
         let dest = Some(vec2(cw * k, ch * k));
-        for row in [frame as usize % FRAMES, TANK_TURRET_ROW] {
+        let col = if m.dirs > 1 { dir % m.dirs } else { 0 };
+        let row_main = if m.frames > 1 { frame % m.frames } else { 0 };
+        let mut rows = vec![row_main];
+        if m.turret {
+            rows.push(m.frames);
+        }
+        for row in rows {
             draw_texture_ex(
                 tex,
                 x,
@@ -84,11 +78,45 @@ impl Sprites {
                 WHITE,
                 DrawTextureParams {
                     dest_size: dest,
-                    source: Some(Rect::new(col * cw, row as f32 * ch, cw, ch)),
+                    source: Some(Rect::new(col as f32 * cw, row as f32 * ch, cw, ch)),
                     ..Default::default()
                 },
             );
         }
+        true
+    }
+
+    /// 侧栏 / 选择面板的图标：把首帧按比例塞进 `size × size` 的框里。
+    ///
+    /// 图标不参与游戏投影，只求「一眼认出是谁」：等比缩到框内，
+    /// 锚点放在框的中下部（建筑与单位混排时看着齐）。
+    pub fn draw_icon(&self, key: &str, seat: u8, x: f32, y: f32, size: f32) -> bool {
+        let (Some(tex), Some(m)) = (self.sets.get(key), sprites_meta::meta(key)) else {
+            return false;
+        };
+        let tex = &tex[(seat as usize) % FACTIONS];
+        let (cw, ch) = m.cell;
+        let k = (size * 0.80 / cw.max(ch)).min(size * 0.80 / ch.max(1.0));
+        let w = cw * k;
+        let h = ch * k;
+        let (ox, oy) = (m.origin.0 * k, m.origin.1 * k);
+        draw_texture_ex(
+            tex,
+            x + size * 0.5 - ox,
+            y + size * 0.86 - oy,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(w, h)),
+                source: Some(Rect::new(0.0, 0.0, cw, ch)),
+                ..Default::default()
+            },
+        );
+        true
+    }
+
+    /// 条目 key 的元数据（接触表等调试用途）。
+    pub fn all_meta() -> &'static [Meta] {
+        sprites_meta::SPRITES
     }
 }
 

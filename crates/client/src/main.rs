@@ -743,7 +743,10 @@ async fn run(
     let sprites = sprites::Sprites::load();
     trace(&format!(
         "精灵资产: {}",
-        if sprites.is_some() { "已加载（Blender 方案 B）" } else { "缺失 → 程序化几何" }
+        match &sprites {
+            Some(sp) => format!("已加载 {} 个条目（Blender 方案 B）", sp.len()),
+            None => "缺失 → 程序化几何".to_string(),
+        }
     ));
     let sfx = audio::Audio::load().await;
     // 启动器选过的初始速度：只影响 UI 显示（真正节拍由宿主 `--speed` 决定）。
@@ -1359,8 +1362,16 @@ async fn run(
             &last_obs.as_ref().map(|o| o.pending_placement.clone()).unwrap_or_default(),
             lang,
             cjk_font.as_ref(),
+            sprites.as_ref(),
         );
-        ui::draw_selection_panel(scene.obs, scene.rules, &ui.selection, lang, cjk_font.as_ref());
+        ui::draw_selection_panel(
+            scene.obs,
+            scene.rules,
+            &ui.selection,
+            lang,
+            cjk_font.as_ref(),
+            sprites.as_ref(),
+        );
         ui::draw_message_bar(&ui.status, lang, cjk_font.as_ref());
         ui::draw_settings_button(ui.settings_open, lang, cjk_font.as_ref());
         ui::draw_settings_panel(&ui, lang, cjk_font.as_ref());
@@ -1425,7 +1436,7 @@ fn collect_events() -> Vec<Ev> {
 ///
 /// 只用于人工/CI 目视核对比例、锚点与朝向——与游戏内走同一套 `Sprites` 绘制。
 fn save_sprite_sheet(dir: &std::path::Path, sprites: Option<&sprites::Sprites>) {
-    let (w, h) = (1280u32, 720u32);
+    let (w, h) = (1400u32, 1000u32);
     let rt = macroquad::texture::render_target(w, h);
     let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, w as f32, h as f32));
     cam.render_target = Some(rt.clone());
@@ -1453,15 +1464,26 @@ fn save_sprite_sheet(dir: &std::path::Path, sprites: Option<&sprites::Sprites>) 
         }
     }
     if let Some(sp) = sprites {
-        // 电厂：8 阵营，k=1
-        for seat in 0..8u8 {
-            sp.draw_plant(seat, 120.0 + seat as f32 * 140.0, 250.0, 1.0);
+        // 上半区：建筑 —— 每个条目一行，8 个阵营（k=0.62）
+        let kb = 0.62f32;
+        let mut y = 40.0;
+        for m in sprites::Sprites::all_meta().iter().filter(|m| m.dirs == 1) {
+            let mut x = 24.0;
+            for seat in 0..8u8 {
+                sp.draw(m.key, seat, 0, 0, x, y, kb);
+                x += m.cell.0 * kb + 6.0;
+            }
+            y += m.cell.1 * kb + 8.0;
         }
-        // 坦克：阵营 0 / 1 的 8 向（k=1），阵营 2 的 8 向（k=0.75，默认 zoom）
-        for d in 0..8u8 {
-            sp.draw_tank(0, d, 0, 90.0 + d as f32 * 140.0, 430.0, 1.0);
-            sp.draw_tank(1, d, 1, 90.0 + d as f32 * 140.0, 560.0, 1.0);
-            sp.draw_tank(2, d, 2, 90.0 + d as f32 * 140.0, 690.0, 0.75);
+        // 下半区：单位 —— 每个条目一行，8 个朝向（k=1，看投影与朝向）
+        y += 16.0;
+        for m in sprites::Sprites::all_meta().iter().filter(|m| m.dirs > 1) {
+            let mut x = 24.0;
+            for d in 0..8u8 {
+                sp.draw(m.key, 0, d, 0, x, y, 1.0);
+                x += m.cell.0 + 6.0;
+            }
+            y += m.cell.1 + 10.0;
         }
     }
     set_default_camera();
@@ -1502,8 +1524,16 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene, lang: l10n::Lan
         scene.obs.map(|o| o.pending_placement.as_slice()).unwrap_or(&[]),
         lang,
         cjk_font,
+        scene.sprites,
     );
-    ui::draw_selection_panel(scene.obs, scene.rules, &scene.ui.selection, lang, cjk_font);
+    ui::draw_selection_panel(
+        scene.obs,
+        scene.rules,
+        &scene.ui.selection,
+        lang,
+        cjk_font,
+        scene.sprites,
+    );
     ui::draw_message_bar(&scene.ui.status, lang, cjk_font);
     ui::draw_settings_button(scene.ui.settings_open, lang, cjk_font);
     ui::draw_settings_panel(scene.ui, lang, cjk_font);

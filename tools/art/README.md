@@ -3,15 +3,39 @@
 > 目标：**可复跑的资产生成**，不是手工 PSD。改一个参数重跑，整套一致。
 > 规格见 [`docs/art/style-bible.md`](../../docs/art/style-bible.md)。
 
+## 两条线路（现在的真实分工）
+
+| 线路 | 入口 | 用途 |
+|---|---|---|
+| **① Blender 烘焙精灵**（主线路） | `blender_models.py` → `make_sprites.py` → `assets/sprites/` | 游戏里看到的全部 9 个条目 |
+| ② 纯 Python 软光栅 | `render_units.py` / `scene.py` / `states.py` | 概念图、状态图、方案比对（不进游戏） |
+
+① 的完整流程：
+
+```bash
+# 单阵营试片（改模型参数时先跑这个，别直接全量）
+Blender -b --python tools/art/blender_models.py -- --item barracks --faction 0 --res 400 --out /tmp/p
+# 全量：8 阵营 × (4 建筑 + 3 单位 × 8 向 × 4 帧)，约 3 分钟
+Blender -b --python tools/art/blender_models.py -- --item all --faction all --out out/blender_models/raw
+# 烘焙 + 生成客户端常量
+python3 -m tools.art.make_sprites
+# 目视核对（脚本在同一张图上画 8 阵营 / 8 方向 / 等轴地面）
+cargo run -p client -- --sprite-sheet out/shots
+```
+
+`blender_models.py` 的坐标约定与 `crates/client/src/art.rs` 完全一致（1 单位 = 1 格）：
+建筑占 `[0, fw] × [0, fh]`，单位占 `[0, 1]` 且 y 关于 0 对称、**+x = 车头**；
+发射时整体平移到「锚点 = 占地中心」。纵轴预拉伸：建筑 `1.5`、车辆 `1.3`。
+相机与灯光参数抄自 `out/blender_sample_v2/sample_v2.blend`（方位 45°、仰角 20.7°、Track To 锁原点）。
+
 ## 为什么不用「模型一张张画」
 
 8 方向 × 5 帧 × 9 单位 = 360 张，图像模型无法保持「同一台车」。所以：
 
 | 资产 | 生成方式 | 一致性来源 |
 |---|---|---|
-| 单位 | **软光栅 3D→2D**（`render_units.py`） | 同一模型 + 同一相机 + 同一调色板 |
+| 单位 / 建筑 | **Blender 离线渲染**（`blender_models.py`） | 同一 `.py` 建模 + 同一相机/灯光 + 8 阵营换材质 |
 | 地形 / 过渡 | **程序化合成**（`compose_terrain.py`） | 同一噪声种子 + mask 选边 |
-| 建筑 | 图像生成 + **后处理**（`postprocess_buildings.py`） | 固定模板 + 调色板量化 + 自动描边/阴影 |
 | UI | PIL 九宫格（`build_ui.py`） | 像素对齐手算 |
 | 音效占位 | Python 合成 WAV（`sfx.py`） | 参数化 |
 

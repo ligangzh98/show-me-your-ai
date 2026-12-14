@@ -347,7 +347,7 @@ graph TD
 | `ui.rs` | RA 风格侧栏（雷达/页签/图标/电力/资金）、选中面板（维修/出售）、消息条、**自绘光标**、设置面板（游戏速度/缩放/音频开关） |
 | `art.rs` | 程序化几何美术（单位/建筑 3D→等轴几何拼装、调色板、光照、描边），与 `tools/art/*.py` 同参数 |
 | `sprites.rs` | 离线烘焙精灵（Blender 方案 B）：图集加载、按 `zoom/64` 贴图、脚底中心锚点；资产缺失自动退回 `art.rs` |
-| `sprites_meta.rs` | 由 `tools/art/make_sprites.py` 生成的精灵尺寸/锚点常量（勿手改） |
+| `sprites_meta.rs` | 由 `tools/art/make_sprites.py` 生成的精灵规格表（单格尺寸/锚点/朝向数/帧数/炮塔层，勿手改） |
 | `audio.rs` | EVA 中文播报（VoiceMagic TTS，编译期内嵌）+ 程序化音效；无设备时静音降级 |
 | `l10n.rs` | 中英文文案与字体探测（`GAME_CJK_FONT` → 仓内字体 → 系统字体，缺字体回落英文） |
 
@@ -359,8 +359,9 @@ graph TD
 | `data/maps/field_96.toml` | **96×96 大图**（默认）：外圈水域 + 随机岩脊 + 多个矿田，点对称保证公平 |
 | `data/maps/duel_64.toml` | 64×64 对称双人图（回归/测试用） |
 | `assets/audio/eva/*.wav` | EVA 播报音频（TTS 生成，见 `assets/audio/eva/README.md`） |
-| `assets/sprites/` | 离线烘焙精灵：`power_plant/f0..f7.png`（8 阵营）、`tank/f0..f7.png`（8 阵营 × 8 向 × 4 帧 + 炮塔行） |
+| `assets/sprites/` | 离线烘焙精灵（全部 9 个条目 × 8 阵营）：建筑 `<item>/f*.png` 单张、单位 `8 向 × 4 帧` 图集（坦克另有炮塔行） |
 | `tools/art/*.py` | 资产管线（软光栅 3D→2D、地形合成、UI 九宫格、音效合成），与 `art.rs` 参数镜像 |
+| `tools/art/blender_models.py` | Blender 建模 + 批量渲染（4 建筑 + 3 单位，含相机/灯光/材质/8 阵营换色），产出 `out/blender_models/raw/` |
 | `tools/art/make_sprites.py` | Blender 原始渲染 → 游戏精灵（量化 + 描边 + 水平镜像 + 生成 `sprites_meta.rs`） |
 | `scripts/run_bot_match.sh` | 一键无头双 Bot 对局（host + 官方 AI + Python 示例），失败即非零退出（单局串行） |
 | `scripts/run_multi_matches.py` | **并发多局**（host + 双官方 AI + 旁观摘要 + `results.tsv`），支持 AI 等级/跨档对比 |
@@ -386,7 +387,7 @@ graph TD
 │   ├── factions/first.toml
 │   └── maps/            # field_96.toml（默认大图）/ duel_64.toml（回归）
 ├── assets/audio/eva/    # EVA 播报音频
-├── assets/sprites/      # Blender 离线烘焙精灵（电厂 / 坦克，8 阵营）
+├── assets/sprites/      # Blender 离线烘焙精灵（9 个条目 × 8 阵营）
 ├── tools/art/           # 程序化资产管线（Python）
 ├── scripts/             # run_bot_match.sh 等
 ├── docs/                # 设计真源 / 规约 / 交接 / 美术
@@ -498,10 +499,13 @@ Python/JS 对手不会因为双精度丢精度而悄悄失真。
 - **加指令**：`protocol::CommandKind` 加变体 → `engine::hash::put_command` 补编码 →
   `Engine::step` ① 派发 → 升 protocol/engine 版本 → 补 serde/确定性测试。
 - **改造型/数值**：只改数据表 + `Ruleset` 解析；不要把平衡数值写进代码。
-- **换/加精灵资产**：Blender 渲染到 `out/blender_sample_v2/raw_game/` →
-  `python3 tools/art/make_sprites.py`（重写 `assets/sprites/` 与 `sprites_meta.rs`）→
+- **改/加精灵资产**：改 `tools/art/blender_models.py` 里的模型函数 →
+  `Blender -b --python tools/art/blender_models.py -- --item <key> --faction 0 --res 400 --out /tmp/试片`
+  先出单阵营试片（别直接全量，8 阵营 × 100 张是分钟级）→ 满意后
+  `--item all --faction all --out out/blender_models/raw` →
+  `python3 -m tools.art.make_sprites`（重写 `assets/sprites/` 与 `sprites_meta.rs`）→
   `cargo run -p client -- --sprite-sheet out/shots` 出接触表目视核对。
-  规格：建筑 2×2 单朝向、单位 8 向 × 4 帧 + 独立炮塔行、8 套阵营离线烘焙。
+  规格：建筑单朝向、单位 8 向 × 4 帧（坦克另有独立炮塔行）、8 套阵营离线烘焙。
 
 ---
 
@@ -523,9 +527,9 @@ Python/JS 对手不会因为双精度丢精度而悄悄失真。
 - **镜像局仍有座位偏差**：AI 建筑放置与「2×2 MCV 部署成 3×2 建造厂」的地图点对称
   不完全一致，100 局压测中同档镜像仍会出现单边胜率偏高（弱版约 16:4）。做平衡基准时
   应交换座位、多 seed 采样；彻底修复需要地图按占地矩形设计或部署时中心对齐（待定）。
-- **精灵覆盖范围**：目前只有**电厂**和**主战坦克**用了 Blender 烘焙精灵，其余建筑/单位
-  仍是程序化几何；两套美术并存期间，精灵的纵向比例按游戏 `Z_SCALE` 单独调过，
-  批量替换时应统一标定一次。
+- **程序化几何（`art.rs`）仍在**：它是精灵加载失败时的兜底，也是地图/侧栏未覆盖处的画法；
+  9 个条目全部有烘焙精灵，但两套美术要同时维护（改模型时不必改 `art.rs`）。
+  纵轴预拉伸按类别固定：建筑 `1.5`、车辆 `1.3`（对齐游戏 `Z_SCALE`）。
 - **坦克炮塔层暂不独立瞄准**：精灵已拆成车体 + 炮塔两层，但引擎没有独立炮塔朝向，
   当前炮塔跟随车体；将来加炮塔转向不用重渲资产。
 - **音频降级**：无音频设备时静音，不影响模拟。

@@ -58,8 +58,24 @@ fn bar(x: f32, y: f32, w: f32, h: f32, frac: f32, col: Color) {
     }
 }
 
-fn draw_icon(kind: u32, rules: &Ruleset, seat: PlayerId, x: f32, y: f32, size: f32) {
+fn draw_icon(
+    kind: u32,
+    rules: &Ruleset,
+    seat: PlayerId,
+    x: f32,
+    y: f32,
+    size: f32,
+    sprites: Option<&crate::sprites::Sprites>,
+) {
     let def = rules.items.get(&kind);
+    // 有烘焙精灵就直接贴（与场上同一套美术），否则退回程序化几何。
+    if let Some(sp) = sprites {
+        if let Some(key) = crate::render::sprite_key_for_icon(def) {
+            if sp.draw_icon(key, seat, x, y, size) {
+                return;
+            }
+        }
+    }
     let mesh = if def.map(|d| d.category != ItemCategory::Building).unwrap_or(false) {
         if def.map(|d| d.mine_ore.is_some()).unwrap_or(false) {
             art::harvester(0)
@@ -204,6 +220,7 @@ pub fn draw_sidebar(
     pending: &[u32],
     lang: Lang,
     font: Option<&Font>,
+    sprites: Option<&crate::sprites::Sprites>,
 ) {
     let sw = screen_width();
     let sh = screen_height();
@@ -290,7 +307,7 @@ pub fn draw_sidebar(
         let cy = gy0 + row * (CELL + GAP);
         let (enabled, _why) = can_enqueue(obs, rules, viewer, *kind);
         panel(cx, cy, CELL, CELL, if enabled { 0x232a31 } else { 0x141a1e }, true);
-        draw_icon(*kind, rules, viewer, cx, cy, CELL);
+        draw_icon(*kind, rules, viewer, cx, cy, CELL, sprites);
         if !enabled && !pending.contains(kind) {
             draw_rectangle(cx + 1.0, cy + 1.0, CELL - 2.0, CELL - 2.0, Color::new(0.04, 0.05, 0.06, 0.58));
         }
@@ -416,6 +433,7 @@ pub fn draw_selection_panel(
     selection: &[u64],
     lang: Lang,
     font: Option<&Font>,
+    sprites: Option<&crate::sprites::Sprites>,
 ) {
     if selection.is_empty() {
         return;
@@ -429,7 +447,7 @@ pub fn draw_selection_panel(
     };
     let Some(def) = rules.items.get(&e.kind) else { return };
     panel(px + 8.0, py + 8.0, 76.0, 76.0, PANEL_DARK, true);
-    draw_icon(e.kind, rules, e.owner, px + 10.0, py + 10.0, 72.0);
+    draw_icon(e.kind, rules, e.owner, px + 10.0, py + 10.0, 72.0, sprites);
     l10n::text(font, l10n::item_name(lang, def), px + 94.0, py + 22.0, 15.0, c(TEXT));
     let frac = (e.hp as f32 / def.hp.max(1) as f32).clamp(0.0, 1.0);
     bar(px + 94.0, py + 32.0, 186.0, 10.0, frac, c(0x5ac86e));
