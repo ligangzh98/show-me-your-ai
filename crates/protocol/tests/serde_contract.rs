@@ -224,6 +224,7 @@ fn test_message_roundtrip_all_core_types() {
             repairing: false,
             primary: false,
             constructing: Some(ConstructionView { progress: 3, total: 100 }),
+            turret: Some(5),
         }],
         economy: EconomySummary {
             funds: 5000,
@@ -286,6 +287,7 @@ fn test_protocol_ints_within_53_bits() {
         repairing: false,
         primary: false,
         constructing: None,
+        turret: None,
     };
     assert!(
         serde_json::to_string(&view(MAX_SAFE as u64)).is_ok(),

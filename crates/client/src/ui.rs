@@ -1100,6 +1100,7 @@ mod tests {
             repairing: false,
             primary: false,
             constructing,
+            turret: None,
         }
     }
 

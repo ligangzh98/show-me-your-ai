@@ -119,6 +119,10 @@ impl Camera {
 }
 
 /// 单位朝向（渲染用）：从相邻两帧位置差推导 8 方向下标；静止保持上次朝向。
+///
+/// 下标口径 = [`protocol::facing8`]（0=+x 东、1=东南 … 7=东北），与精灵图集的列号
+/// 一一对应。**必须用同一个函数**：早先这里是手写的 `atan2` + 偏转，实际是个镜像
+/// 映射（+x 被映射到第 6 列），车体会横着开——`facing8` 是唯一正确口径。
 #[derive(Debug, Default, Clone)]
 pub struct Facings {
     last: std::collections::BTreeMap<EntityId, (i64, i64)>,
@@ -132,12 +136,7 @@ impl Facings {
         if let Some((px, py)) = prev {
             let (dx, dy) = (x - px, y - py);
             if dx != 0 || dy != 0 {
-                // 屏幕等轴：+x 向右下、+y 向左下 → 用 atan2 落到 8 档
-                let ang = (dy as f32).atan2(dx as f32); // 世界角
-                let idx = ((-ang / (std::f32::consts::PI / 4.0)).round() as i32).rem_euclid(8) as u8;
-                // 世界 +y 在屏幕上向左下：映射到 idx（0=e,1=se…）后整体偏转 90°
-                let mapped = (idx + 6) % 8;
-                self.dir.insert(id, mapped);
+                self.dir.insert(id, protocol::facing8(dx, dy));
             }
         }
         *self.dir.get(&id).unwrap_or(&0)
@@ -151,6 +150,30 @@ impl Facings {
     /// 每帧喂一遍位置（实体可能静止 → 保持上次朝向）。
     pub fn observe(&mut self, id: EntityId, x: i64, y: i64) -> u8 {
         self.update(id, x, y)
+    }
+}
+
+/// 炮塔朝向缓存（渲染用）：观察面**只在有目标时**下发 `turret`，没目标就沿用上次。
+///
+/// 与 [`Facings`] 分开：车体朝向来自位移（引擎不管），炮塔朝向来自瞄准
+/// （引擎按攻击目标算）。两个缓存互不影响，所以「车体赶路、炮塔索敌」成立。
+#[derive(Debug, Default, Clone)]
+pub struct Turrets {
+    dir: std::collections::BTreeMap<EntityId, u8>,
+}
+
+impl Turrets {
+    /// 喂一遍观察面（`aim = None` 表示这一帧没瞄准谁 → 保持上次）。
+    pub fn observe(&mut self, id: EntityId, aim: Option<u8>) -> u8 {
+        if let Some(a) = aim {
+            self.dir.insert(id, a % 8);
+        }
+        *self.dir.get(&id).unwrap_or(&0)
+    }
+
+    /// 只读当前炮塔朝向。
+    pub fn peek(&self, id: EntityId) -> u8 {
+        *self.dir.get(&id).unwrap_or(&0)
     }
 }
 
@@ -1082,6 +1105,7 @@ mod tests {
             repairing: false,
             primary: false,
             constructing: None,
+            turret: None,
         }
     }
 

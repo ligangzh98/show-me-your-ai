@@ -126,7 +126,7 @@ pub fn build_observation(
             you: viewer,
             entities: visible(world, viewer, vision)
                 .into_iter()
-                .map(|e| entity_view(e, rules, primaries.contains(&e.id)))
+                .map(|e| entity_view(e, world, rules, primaries.contains(&e.id)))
                 .collect(),
             economy: economy_of(viewer),
             production: own_production(world, viewer),
@@ -145,7 +145,7 @@ pub fn build_observation(
             entities: world
                 .entities
                 .values()
-                .map(|e| entity_view(e, rules, primaries.contains(&e.id)))
+                .map(|e| entity_view(e, world, rules, primaries.contains(&e.id)))
                 .collect(),
             economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
             production: Vec::new(),
@@ -274,7 +274,7 @@ fn ore_view(world: &WorldState) -> Vec<OreCellView> {
 
 /// 单实体观察（**战况字段**：id/归属/条目/位置/血量/在建进度；经济类字段不在此、
 /// 绝不外泄）。
-fn entity_view(e: &Entity, rules: &Ruleset, primary: bool) -> EntityView {
+fn entity_view(e: &Entity, world: &WorldState, rules: &Ruleset, primary: bool) -> EntityView {
     // 在建进度（MCV → 建造厂过渡态）：`progress / build_time`，让客户端能禁产/画进度。
     let constructing = match e.deploy {
         Some(crate::state::DeployState::BuildingUnderConstruction { progress, .. }) => {
@@ -287,6 +287,13 @@ fn entity_view(e: &Entity, rules: &Ruleset, primary: bool) -> EntityView {
         }
         _ => None,
     };
+    // 炮塔朝向：有攻击目标就指向它（观察期派生，**不入状态哈希**）。
+    // 引擎没有独立炮塔状态——车体朝向由客户端按位移推导，炮塔只跟目标，
+    // 于是「车体赶路、炮塔索敌」不需要多存一个字段、也不影响确定性。
+    let turret = e
+        .attack_target
+        .and_then(|tid| world.entities.get(&tid))
+        .map(|t| protocol::facing8(t.pos_x.0 - e.pos_x.0, t.pos_y.0 - e.pos_y.0));
     EntityView {
         id: e.id,
         owner: e.owner,
@@ -297,5 +304,6 @@ fn entity_view(e: &Entity, rules: &Ruleset, primary: bool) -> EntityView {
         repairing: e.repairing,
         primary,
         constructing,
+        turret,
     }
 }

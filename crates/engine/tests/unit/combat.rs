@@ -573,3 +573,36 @@ fn map() -> MapData {
 fn engine(seed: u64) -> Engine {
     Engine::new(EngineConfig::default(), seed, map(), rules()).expect("构造引擎不应失败")
 }
+
+/// 观察面下发炮塔朝向：**有攻击目标就有 `turret`**，方向按目标相对位移取 8 档；
+/// 没有目标 → `None`（客户端沿用上次朝向）。炮塔角度是观察期派生，不入状态哈希。
+#[test]
+fn test_observation_reports_turret_facing() {
+    use protocol::facing8;
+    use engine::{build_observation, Role, VisionState};
+
+    let r = rules();
+    // gunner 在 (0,0)，目标分别在东 / 南 / 西北三个方向（射程内）。
+    for (tx, ty, expect) in [(3, 0, 0u8), (0, 3, 2), (-3, -3, 5)] {
+        let mut w = world(vec![ent(1, 0, GUNNER, 0, 0, 100), ent(2, 1, DUCK, tx, ty, 1_000)]);
+        w.entities.get_mut(&1).unwrap().attack_target = Some(2);
+        let obs = build_observation(&w, &r, 0, Role::Player, &VisionState::all_visible());
+        let gunner = obs.entities.iter().find(|e| e.id == 1).expect("gunner 在观察面里");
+        assert_eq!(
+            gunner.turret,
+            Some(expect),
+            "目标在 ({tx},{ty}) 时炮塔应朝第 {expect} 档"
+        );
+        assert_eq!(
+            gunner.turret,
+            Some(facing8(i64::from(tx) * COORD_SCALE, i64::from(ty) * COORD_SCALE)),
+            "口径必须与 facing8 一致"
+        );
+
+        // 目标丢失（无 attack_target）→ 不下发
+        w.entities.get_mut(&1).unwrap().attack_target = None;
+        let obs = build_observation(&w, &r, 0, Role::Player, &VisionState::all_visible());
+        let gunner = obs.entities.iter().find(|e| e.id == 1).expect("gunner 在观察面里");
+        assert_eq!(gunner.turret, None, "没有目标时不下发炮塔朝向");
+    }
+}

@@ -720,6 +720,7 @@ mod tests {
             repairing: false,
             primary: false,
             constructing: None,
+            turret: None,
         };
         let obs = Observation {
             tick: 1000,
@@ -755,6 +756,7 @@ mod tests {
             repairing: false,
             primary: false,
             constructing: None,
+            turret: None,
         };
         let obs2 = Observation {
             tick: 1020,
@@ -796,6 +798,7 @@ mod tests {
             repairing: false,
             primary: false,
             constructing: None,
+            turret: None,
         };
         let obs = |funds: i64| Observation {
             tick: 1000,
@@ -853,6 +856,7 @@ mod tests {
             repairing: false,
             primary: false,
             constructing: None,
+            turret: None,
         };
         let obs = |supply: i64, demand: i64| Observation {
             tick: 6000,
@@ -910,6 +914,7 @@ mod tests {
             repairing: false,
             primary: false,
             constructing: None,
+            turret: None,
         };
         let observation = |army_size: usize| {
             let mut entities = vec![

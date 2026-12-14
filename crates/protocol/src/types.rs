@@ -180,6 +180,72 @@ pub struct EntityView {
     /// （施工中的建造厂**不能**作为生产前置——引擎侧同口径拒绝）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constructing: Option<ConstructionView>,
+    /// 炮塔朝向（[`facing8`] 口径：0=e, 1=se, …, 7=ne）。
+    ///
+    /// **只在有攻击目标时下发**（`None` = 没有瞄准谁，客户端沿用上一次朝向）。
+    /// 渲染层用它单独转炮塔层：车体朝向仍由位置差推导（[`crate::facing8`]），
+    /// 于是「车体赶路、炮塔索敌」这个 RA2 手感不需要引擎存状态——
+    /// 炮塔角度是**观察期派生**、不入状态哈希（不破坏确定性契约）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turret: Option<u8>,
+}
+
+/// 位移向量 → 8 方向下标（0=+x 东、1=+x+y 东南、2=+y 南、…、7=+x-y 东北）。
+///
+/// 与精灵图集的列号**一一对应**（`assets/sprites/<item>/f*.png` 的第 d 列画的就是
+/// 朝这个方向的车头），也与客户端 `Facings` 同口径 —— 三个地方必须用同一个函数，
+/// 否则车体会横着走、炮塔会指错人。
+///
+/// 纯整数：把 `atan2` 的 8 个 45° 扇区换算成 `|短轴| / |长轴|` 与 22.5° 的比较
+/// （`tan 22.5° = √2 - 1 ≈ 0.41421356`，取 `4142/10000`）。
+pub fn facing8(dx: i64, dy: i64) -> u8 {
+    if dx == 0 && dy == 0 {
+        return 0;
+    }
+    let (ax, ay) = (dx.abs(), dy.abs());
+    // near_x：与 x 轴夹角 < 22.5°；near_y：与 y 轴夹角 < 22.5°；两者都否 = 对角。
+    // 阈值 tan 22.5° = √2 − 1 ≈ 0.41421，取 4142/10000（误差 < 1e-5）。
+    let near_x = ay * 10_000 < ax * 4_142;
+    let near_y = ax * 10_000 < ay * 4_142;
+    let k: i64 = match (dx >= 0, dy >= 0) {
+        (true, true) => {
+            if near_x {
+                0
+            } else if near_y {
+                2
+            } else {
+                1
+            }
+        }
+        (false, true) => {
+            if near_x {
+                4
+            } else if near_y {
+                2
+            } else {
+                3
+            }
+        }
+        (false, false) => {
+            if near_x {
+                4
+            } else if near_y {
+                6
+            } else {
+                5
+            }
+        }
+        (true, false) => {
+            if near_x {
+                0
+            } else if near_y {
+                6
+            } else {
+                7
+            }
+        }
+    };
+    k as u8
 }
 
 /// 一格矿脉的剩余储量（**地形数据**，不是单位/经济聚合）。
@@ -338,3 +404,4 @@ pub struct Observation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta: Option<ObservationDelta>,
 }
+

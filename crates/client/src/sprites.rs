@@ -53,9 +53,21 @@ impl Sprites {
 
     /// 贴图：`ax/ay` = 脚底中心的地面投影点，`k` = zoom/64。
     ///
-    /// 返回 `false` 表示该 key 没有精灵（调用方退回程序化几何）。
-    /// 建筑走 `dir=0, frame=0`；带炮塔层的坦克按 `meta.turret` 叠第二层。
-    pub fn draw(&self, key: &str, seat: u8, dir: u8, frame: u8, ax: f32, ay: f32, k: f32) -> bool {
+    /// `dir` = 车体/整体朝向，`turret_dir` = 炮塔朝向（只有 `meta.turret` 的条目
+    /// 用得上；没有炮塔层的条目忽略它）。返回 `false` 表示该 key 没有精灵
+    /// （调用方退回程序化几何）。建筑走 `dir=0, frame=0`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &self,
+        key: &str,
+        seat: u8,
+        dir: u8,
+        turret_dir: u8,
+        frame: u8,
+        ax: f32,
+        ay: f32,
+        k: f32,
+    ) -> bool {
         let (Some(tex), Some(m)) = (self.sets.get(key), sprites_meta::meta(key)) else {
             return false;
         };
@@ -66,11 +78,11 @@ impl Sprites {
         let dest = Some(vec2(cw * k, ch * k));
         let col = if m.dirs > 1 { dir % m.dirs } else { 0 };
         let row_main = if m.frames > 1 { frame % m.frames } else { 0 };
-        let mut rows = vec![row_main];
+        let mut rows = vec![(row_main, col)];
         if m.turret {
-            rows.push(m.frames);
+            rows.push((m.frames, turret_dir % m.dirs));
         }
-        for row in rows {
+        for (row, c) in rows {
             draw_texture_ex(
                 tex,
                 x,
@@ -78,7 +90,7 @@ impl Sprites {
                 WHITE,
                 DrawTextureParams {
                     dest_size: dest,
-                    source: Some(Rect::new(col as f32 * cw, row as f32 * ch, cw, ch)),
+                    source: Some(Rect::new(c as f32 * cw, row as f32 * ch, cw, ch)),
                     ..Default::default()
                 },
             );

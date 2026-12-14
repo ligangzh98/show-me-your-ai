@@ -739,6 +739,8 @@ async fn run(
         Camera { x: map.w as f32 / 2.0, y: map.h as f32 / 2.0, zoom: 48.0 },
     );
     let mut facings = Facings::default();
+    // 炮塔朝向缓存（观察面只在「有目标」时下发，没目标沿用上次）
+    let mut turrets = crate::input::Turrets::default();
     // 离线烘焙精灵（缺失则整局退回程序化几何，不阻塞开局）。
     let sprites = sprites::Sprites::load();
     trace(&format!(
@@ -1277,6 +1279,7 @@ async fn run(
         if let Some(obs) = last_obs.as_ref() {
             for e in &obs.entities {
                 facings.observe(e.id, e.pos_x, e.pos_y);
+                turrets.observe(e.id, e.turret);
             }
         }
 
@@ -1332,6 +1335,7 @@ async fn run(
             rules: &rules,
             ui: &ui,
             facings: &facings,
+            turrets: &turrets,
             sprites: sprites.as_ref(),
             lang,
             font: cjk_font.as_ref(),
@@ -1470,7 +1474,7 @@ fn save_sprite_sheet(dir: &std::path::Path, sprites: Option<&sprites::Sprites>) 
         for m in sprites::Sprites::all_meta().iter().filter(|m| m.dirs == 1) {
             let mut x = 24.0;
             for seat in 0..8u8 {
-                sp.draw(m.key, seat, 0, 0, x, y, kb);
+                sp.draw(m.key, seat, 0, 0, 0, x, y, kb);
                 x += m.cell.0 * kb + 6.0;
             }
             y += m.cell.1 * kb + 8.0;
@@ -1480,7 +1484,7 @@ fn save_sprite_sheet(dir: &std::path::Path, sprites: Option<&sprites::Sprites>) 
         for m in sprites::Sprites::all_meta().iter().filter(|m| m.dirs > 1) {
             let mut x = 24.0;
             for d in 0..8u8 {
-                sp.draw(m.key, 0, d, 0, x, y, 1.0);
+                sp.draw(m.key, 0, d, 0, 0, x, y, 1.0);
                 x += m.cell.0 + 6.0;
             }
             y += m.cell.1 + 10.0;

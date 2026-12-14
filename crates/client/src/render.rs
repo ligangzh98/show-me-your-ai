@@ -46,6 +46,8 @@ pub struct Scene<'a> {
     pub closed: bool,
     /// 单位朝向（渲染用，从位移推导；不进权威状态）。
     pub facings: &'a crate::input::Facings,
+    /// 炮塔朝向（渲染用，来自观察面的「有目标时」字段；不进权威状态）。
+    pub turrets: &'a crate::input::Turrets,
     /// 离线烘焙精灵（`None` = 资产缺失，全部退回程序化几何）。
     pub sprites: Option<&'a crate::sprites::Sprites>,
     /// 语言（中文/英文；由 CJK 字体是否加载决定）。
@@ -519,7 +521,7 @@ fn sprite_key(def: Option<&engine::ruleset::ItemDef>, is_unit: bool) -> Option<&
 /// 实体：等轴网格渲染（建筑/单位同一套几何）+ 血条 + 选中框 + 悬停提示。
 /// 深度按 `gx + gy + 占地` 升序（远 → 近），这是等轴「近压远」的唯一依据。
 fn draw_entities(scene: &Scene) {
-    let Scene { obs, rules, ui, facings, disp, .. } = scene;
+    let Scene { obs, rules, ui, facings, turrets, disp, .. } = scene;
     let (sw, sh) = (screen_width(), screen_height());
     let Some(obs) = obs else { return };
     let iso = ui.camera.iso();
@@ -607,7 +609,9 @@ fn draw_entities(scene: &Scene) {
         let drawn = match (scene.sprites, it.sprite) {
             (Some(sp), Some(key)) => {
                 let dir = if it.is_unit { facings.peek(it.id) } else { 0 };
-                sp.draw(key, it.owner, dir, frame, cx, cy, k)
+                // 炮塔独立朝向：车体按位移转、炮塔按瞄准转（RA2 手感）
+                let turret = if it.is_unit { turrets.peek(it.id) } else { 0 };
+                sp.draw(key, it.owner, dir, turret, frame, cx, cy, k)
             }
             _ => false,
         };

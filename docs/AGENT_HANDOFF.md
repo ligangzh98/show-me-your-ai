@@ -237,6 +237,28 @@ python3 -c "from PIL import Image;im=Image.open('a.png');im.resize((im.width//2,
 耗时参考：全量重渲 `8 阵营 × 100 张 ≈ 3 分钟`（EEVEE 0.25s/张），改参数时先
 `--faction 0 --res 400` 出试片，别直接全量。
 
+### 0.5.1c 2026-12-14 步兵放大 + 炮塔独立瞄准（顺手修掉 8 方向镜像）
+
+用户试玩反馈：① 步兵太小认不出来 ② 坦克炮塔要能独立转向。
+
+**步兵**：总高 0.41 → 0.62 格、头盔直径 0.17 格（≈8px）、上身加宽，纵轴拉伸 1.3 → 1.42、
+平面 1.06；精灵格 22×28 → **28×44**。原则是**刻意夸张**（大头/大盔/粗腿），
+靠剪影读「这是个人」——1 格只有 64×32 px，真比例必然糊成一坨。
+
+**炮塔独立瞄准**（不改引擎状态、不动确定性）：
+- `EntityView.turret: Option<u8>`（protocol **0.10.0**）：**只在有攻击目标时下发**，
+  引擎在 `entity_view` 里按 `attack_target` 相对位移算 `facing8`——观察期派生、
+  **不入状态哈希**（world hash domain 仍 v14，引擎 **0.23.0** 只是线格式变了）。
+- 客户端 `input::Turrets`：`Some` 就更新、`None` 沿用上次（目标死了炮塔不乱转）；
+  渲染时车体列 = `Facings`，炮塔行 = `Turrets`，坦克图集第 5 行（`meta.turret`）。
+- 8 方向口径统一到 `protocol::facing8(dx, dy)`（纯整数，22.5° 扇区，`tan22.5 ≈ 0.4142`），
+  **顺手修了一个老 bug**：客户端 `Facings` 早先是手写的 `atan2` + 偏转，实际是
+  `d = (6 − k) mod 8` 的**镜像映射**（+x 被映射到第 6 列），车体会横着开。
+  现在车体/炮塔/精灵列号三处同一个函数，单测 `protocol/tests/facing.rs` 逐点对齐
+  `atan2` 取整口径。
+- 引擎侧测试 `test_observation_reports_turret_facing`：东/南/西北三个目标方向 +
+  「无目标不下发」；炮塔角度用 `facing8` 断言，防再次漂移。
+
 ### 0.5.2 2026-12-14 修复「敌军来袭」误报
 
 现象：对局里一直频繁播「敌军来袭」，但根本没交战。
@@ -252,7 +274,7 @@ python3 -c "from PIL import Image;im=Image.open('a.png');im.resize((im.width//2,
 ### 0.5 状态
 
 - `cargo test --workspace` 全绿；`cargo build --release --workspace` 通过。
-- engine **0.22.0**、protocol **0.9.0**、world hash domain **v14**、LOG_FORMAT **2**。
+- engine **0.23.0**、protocol **0.10.0**、world hash domain **v14**、LOG_FORMAT **2**。
 - 以上代码改动已提交；并发对局脚本在 `scripts/`（`run_multi_matches.py` /
   `spectate.py` / 说明 `scripts/README.md`）。
 
