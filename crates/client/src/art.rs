@@ -51,6 +51,17 @@ pub const WATER: [u32; 3] = [0x1d3a4a, 0x2a5a70, 0x3d7d96];
 pub const SAND: [u32; 4] = [0x6d5b3c, 0x7f6b46, 0x917c53, 0xa18d63];
 /// 丘陵（更深、偏橄榄）：起伏地带。
 pub const HILL: [u32; 4] = [0x1d2319, 0x262f20, 0x313c28, 0x3d4a31];
+/// 地形渲染调色板（量化目标）：`terrain_color`/地物实际采样的地形色全集。
+/// 顺序即 shader `palette[26]` 的顺序，**一次定死**（改动 = 换视觉口径）。
+pub const TERRAIN_PALETTE: [u32; 26] = [
+    GRASS[0], GRASS[1], GRASS[2], GRASS[3], GRASS[4], GRASS[5],
+    SAND[0], SAND[1], SAND[2], SAND[3],
+    HILL[0], HILL[1], HILL[2], HILL[3],
+    DIRT[0], DIRT[1], DIRT[2], DIRT[3],
+    ROCK[0], ROCK[1],
+    WATER[0], WATER[1], WATER[2],
+    ORE[0], ORE[1], ORE[2],
+];
 /// 墙体：暖砂 / 橄榄混凝土（RA1/2 的土黄厂房，不是冷灰）。
 pub const WALL: [u32; 4] = [0x6a6350, 0x877e66, 0xa49a7d, 0xc1b596];
 /// 屋顶：偏绿的深灰，压住墙体亮度、读出顶面。
@@ -811,4 +822,17 @@ pub fn draw_mesh(
 /// 格坐标（Q10 定点）→ 浮点格。
 pub fn fixed_to_grid(v: i64) -> f32 {
     v as f32 / COORD_SCALE as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn terrain_palette_is_complete_and_unique() {
+        assert_eq!(TERRAIN_PALETTE.len(), 26);
+        let uniq: BTreeSet<u32> = TERRAIN_PALETTE.iter().copied().collect();
+        assert_eq!(uniq.len(), 26, "调色板有重复色");
+    }
 }

@@ -13,6 +13,7 @@
 //!   数据——客户端自己画）：实体点 + 当前视口框 + 点击跳转（输入层处理）。
 //! - 窗内文字一律 ASCII（macroquad 内置字体无 CJK 字形；中文文档见 README）。
 
+use macroquad::material::{gl_use_default_material, gl_use_material};
 use macroquad::models::{draw_mesh, Mesh, Vertex};
 use macroquad::prelude::*;
 
@@ -22,6 +23,7 @@ use protocol::{EntityView, Observation, PlayerId};
 
 use crate::art;
 use crate::l10n;
+use crate::terrain;
 use crate::input::{menu_rows, placement_ok, screen_to_grid, UiState};
 
 /// 一帧画面所需的全部只读数据。
@@ -285,9 +287,9 @@ fn draw_feature_contours(
     ny: i32,
 ) {
     let styles = [
-        (0usize, 0.5, Color::new(0.47, 0.32, 0.10, 0.62)), // ore: 深赭色细边
-        (1usize, 0.5, Color::new(0.10, 0.31, 0.39, 0.58)), // water: 深蓝细边
-        (2usize, 0.5, Color::new(0.20, 0.23, 0.21, 0.52)), // rock: 深灰细边
+        (0usize, 0.5, art::c(art::ORE[0])), // ore: 深赭色细边
+        (1usize, 0.5, art::c(art::WATER[0])), // water: 深蓝细边
+        (2usize, 0.5, art::c(art::ROCK[0])), // rock: 深灰细边
     ];
     for (layer, threshold, color) in styles {
         for y in 0..ny - 1 {
@@ -343,7 +345,14 @@ fn draw_ground(scene: &Scene) {
     let mh = map.h as i32;
 
     // 地图外 = 近黑虚空（不是水）：视口贴边时不会和水域混淆成"湖"。
+    // 虚空用默认材质画，避免被地形量化拉成某个地形色。
     draw_rectangle(0.0, 0.0, sw, sh, art::c(0x0a0d10));
+
+    // 地面阶段整体走像素化材质：网格/颗粒/草丛/海岸线/等值线统一量化 + 抖动。
+    let terrain_mat = terrain::terrain_material();
+    if let Some(m) = &terrain_mat {
+        gl_use_material(m);
+    }
 
     // ---- 连续地形网格（半格步长；顶点共享 → 无接缝） ----
     {
@@ -476,6 +485,10 @@ fn draw_ground(scene: &Scene) {
             let b = corners[(i + 1) % 4];
             draw_line(a.0, a.1, b.0, b.1, 2.0, edge);
         }
+    }
+
+    if terrain_mat.is_some() {
+        gl_use_default_material();
     }
 }
 

@@ -23,6 +23,7 @@ mod menu;
 mod render;
 mod sprites;
 mod sprites_meta;
+mod terrain;
 mod ui;
 
 use std::path::PathBuf;
