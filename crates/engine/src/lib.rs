@@ -21,6 +21,7 @@ pub mod host;
 pub mod intake;
 pub mod log;
 pub mod map;
+pub mod mapgen;
 pub mod move_;
 pub mod observe;
 pub mod rng;
@@ -53,6 +54,7 @@ pub use host::{
 pub use intake::{DropReason, NoOpRecord, SubmitError};
 pub use log::{replay, CommandLog, LogError, LogMeta, Replay, LOG_FORMAT};
 pub use map::{can_place, validate_map, InitialEntity, MapData, MapError, PlaceError};
+pub use mapgen::{generate, MapGenParams, MAPGEN_VERSION};
 pub use move_::{cell_at, find_path, step_movement};
 pub use observe::{build_observation, visible, VisionState};
 pub use protocol::*;
