@@ -205,7 +205,7 @@ fn make_random_map(seed: u64) -> Result<PathBuf, String> {
         &engine::mapgen::MapGenParams { seed, ..Default::default() },
         &rules,
     )
-    .map_err(|e| format!("生成地图失败: {e}"))?;
+    .map_err(|e| format!("生成地图失败（请换一个种子重试）: {e}"))?;
     let path = PathBuf::from("data/maps").join(gen_map_filename(now_secs(), seed));
     std::fs::write(&path, map.to_toml(&format!("gen-seed{seed}")))
         .map_err(|e| format!("写地图失败: {e}"))?;
