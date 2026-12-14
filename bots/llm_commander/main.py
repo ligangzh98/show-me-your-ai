@@ -170,6 +170,78 @@ def selftest():
 
     assert commander.safe_print("x", _Boom()) is False
 
+    # ---- 建筑计划队列（方案 A）----
+    pq = commander.PlanQueue()
+    added, errs = pq.add(["refinery"] * 12)
+    assert added == 10 and errs and "已满" in errs[0], (added, errs)
+    assert len(pq.snapshot()) == 10
+
+    pq2 = commander.PlanQueue()
+    assert pq2.add(["refinery", "barracks"])[0] == 2
+    assert pq2.add(["power_plant"], front=True)[0] == 1
+    assert pq2.snapshot() == ["power_plant", "refinery", "barracks"], pq2.snapshot()
+
+    pq3 = commander.PlanQueue()
+    pq3.add(["refinery", "barracks", "refinery"])
+    assert pq3.remove("refinery", 1) is True
+    assert pq3.snapshot() == ["refinery", "barracks"]
+    assert pq3.remove("refinery", 1) is False
+
+    # 槽空 + 钱够 → 自动派发队头（不用等模型）
+    free = dict(obs)
+    free["production"] = []
+    free["pending_placement"] = []
+    k, note = pq2.dispatch(free, rules)
+    assert k == {"Build": {"item": 3}} and "自动派发" in note, (k, note)
+    assert pq2.snapshot() == ["refinery", "barracks"], pq2.snapshot()
+    # 槽忙（正在造）→ 不派发
+    pq_busy = commander.PlanQueue()
+    pq_busy.add(["barracks"])
+    assert pq_busy.dispatch(obs, rules)[0] is None
+    assert pq_busy.snapshot() == ["barracks"]
+    # 被引擎拒绝（15 tick 后仍不在队列/待放置）→ 重新排队、本帧不重发
+    pq_rej = commander.PlanQueue()
+    pq_rej.add(["barracks"])
+    k, note = pq_rej.dispatch(free, rules)
+    assert k == {"Build": {"item": 6}}, k
+    late = dict(free)
+    late["tick"] = free["tick"] + 20
+    k, note = pq_rej.dispatch(late, rules)
+    assert k is None and "重新排队" in note, (k, note)
+    assert pq_rej.snapshot() == ["barracks"], pq_rej.snapshot()
+
+    # 三个新 op 的校验与效果
+    pq4 = commander.PlanQueue()
+    kinds, errs = commander.validate_commands(
+        [
+            {"op": "plan_build", "items": ["refinery", "barracks"]},
+            {"op": "plan_build", "items": ["infantry"]},
+            {"op": "plan_build", "items": ["power_plant"], "front": True},
+        ],
+        obs,
+        rules,
+        (96, 96),
+        pq4,
+    )
+    assert kinds == [] and len(errs) == 1, (kinds, errs)
+    assert pq4.snapshot() == ["power_plant", "refinery", "barracks"], pq4.snapshot()
+    kinds, errs = commander.validate_commands(
+        [
+            {"op": "unplan_build", "item": "refinery", "index": 0},
+            {"op": "unplan_build", "item": "refinery", "index": 0},
+            {"op": "cancel_build"},
+        ],
+        obs,
+        rules,
+        (96, 96),
+        pq4,
+    )
+    assert len(errs) == 1 and kinds == [{"CancelProduction": {"category": "building"}}], (kinds, errs)
+    assert pq4.snapshot() == ["power_plant", "barracks"], pq4.snapshot()
+
+    d_plan = commander.build_digest(obs, rules, walk, [], (96, 96), pq4)
+    assert "建筑计划队列" in d_plan and "power_plant" in d_plan, d_plan[:300]
+
     # ---- 失败策略与摘要行（Task 10）----
     # 校验错误不算掉线（模型答了、只是指令不合法：回喂即可）。
     assert commander.should_count_failure(True, []) is True

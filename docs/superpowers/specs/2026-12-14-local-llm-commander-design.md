@@ -341,6 +341,24 @@ decider 线程：每 cadence 秒取最新帧 → 组 prompt → HTTP 调模型 �
 [T=1300] 拒绝：funds 420 < 2000（refinery）｜本轮不发指令
 ```
 
+### 5.5b 建筑计划队列（Bot 侧，不改引擎/协议）
+
+引擎的建筑生产是**单槽**（`QueueBusy`），模型一轮只够下一栋；而模型一轮要 5–30 秒，
+上一栋造完到下一栋开造之间会空转。方案：**在 Bot 内维护建筑计划队列**。
+
+- 指令（`CommandKind` 之外，Bot 侧语义）：
+  - `{"op":"plan_build","items":["refinery","barracks"],"front":false}` —— 入队，**上限 10**，`front` 插队
+  - `{"op":"unplan_build","item":"refinery","index":0}` —— 按「名字 + 同名序号」撤一项（同一栋可排多次）
+  - `{"op":"unplan_build","all":true}` —— 清空
+  - `{"op":"cancel_build"}` —— 取消**正在造**的那栋（发 `CancelProduction{category:"building"}`）
+- 派发：读线程**每收到一帧观察**就检查一次（不等模型）——建筑槽空闲（`production` 无 building）
+  且资金够 → 立刻把队头发成 `Build`；派发后在 15 tick 内确认（观察到队列里出现该栋或
+  `pending_placement` 含它）；连续 3 次没出现 → 放弃并提示。
+- 回显：每轮 prompt 里带「建筑计划队列」；`[Q]` 状态行带 `计划：a → b`；
+  自动派发/重排打 `[P] …` 行（进决策历史）。
+- 为什么不做引擎队列：单槽是既有规则（人类手点也是单槽）；Bot 侧队列不改确定性/协议/回放，
+  且真正解决的是「模型不在线时空转」——引擎多槽并不能解决这一点。
+
 ### 5.6 客户端显示
 
 - Bot 进程以 `Stdio::piped()` 起，客户端线程按行读，保留最近 512 行。

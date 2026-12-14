@@ -527,6 +527,9 @@ data/maps/*
 - 档案可存多份（最多 20），配置模态有 `新建 / < > / 保存 / 删除`；配置文件路径直接印在模态底部，
   也可以手改 `~/Library/Application Support/show-me-your-ai/llm_profiles.json`。
 - 若端点只支持 `/v1/models` 但 chat 返回 HTML，检测会停在 `chat_json` 并给提示。
+- **建筑计划队列在 Bot 侧**（引擎建筑是单槽）：模型用 `plan_build`（上限 10、`front` 插队）排队，
+  `unplan_build` 按「名字+同名序号」撤、`cancel_build` 取消在造的那栋；读线程每帧检查，
+  槽空+钱够就自动派发队头（`[P] 自动派发：…`），不等模型下一轮。
 - **观战看不到参赛方生产队列是协议设计**（`Observation.production` 只发给参赛席位）：
   Bot 每轮自己发一行 `[Q] 生产：… ｜ 待放置：… ｜ 部队：… ｜ 在建：…`，客户端把 `[Q]`
   行固定在左侧栏顶部显示（不进滚动历史）；已放置建筑的施工进度由实体 `constructing` 画在图上。

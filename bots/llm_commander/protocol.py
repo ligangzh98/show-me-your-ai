@@ -250,6 +250,11 @@ def kind_train(item):
     return {"Train": {"item": item}}
 
 
+def kind_cancel_production(category):
+    """取消该类别生产队列的**最后一条**（建筑单槽 = 取消正在造的那栋）。"""
+    return {"CancelProduction": {"category": category}}
+
+
 def kind_mine(units, target=None):
     """`target=None` = 恢复/继续自动寻矿；(x, y) = 指定矿区。"""
     cell = None if target is None else {"x": target[0], "y": target[1]}

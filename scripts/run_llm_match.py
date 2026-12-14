@@ -170,6 +170,8 @@ def run_one(seed, args, base_url, model, tag):
     ]
     built = any("造" in ln for ln in commands)
     placed = any("放置" in ln for ln in commands)
+    # 计划队列自动派发（`[P]` 行）——证明 Bot 不用等模型下一轮就会发 Build
+    dispatched = any(ln.strip().startswith("[P] ") for ln in bot_lines)
     ticks = 0
     m = re.search(r"ticks: (\d+)", joined_host)
     if m:
@@ -182,6 +184,7 @@ def run_one(seed, args, base_url, model, tag):
         and len(commands) >= args.min_rounds
         and built
         and placed
+        and (dispatched or not args.mock)
         and ticks > 100
         and log_ok
         and host.returncode == 0
@@ -192,8 +195,18 @@ def run_one(seed, args, base_url, model, tag):
         "why": ""
         if ok
         else (
-            "kicked=%s crashed=%s rounds=%d built=%s placed=%s ticks=%d log_ok=%s host_rc=%s"
-            % (kicked, crashed, len(commands), built, placed, ticks, log_ok, host.returncode)
+            "kicked=%s crashed=%s rounds=%d built=%s placed=%s dispatched=%s ticks=%d log_ok=%s host_rc=%s"
+            % (
+                kicked,
+                crashed,
+                len(commands),
+                built,
+                placed,
+                dispatched,
+                ticks,
+                log_ok,
+                host.returncode,
+            )
         ),
         "rounds": len(commands),
         "ticks": ticks,
@@ -259,9 +272,10 @@ def main():
 
     srv = None
     if args.mock:
-        # 固定三段循环：造 → 放置 → 出兵。能覆盖 build/place/train 三条路径。
+        # 固定三段循环：排计划 → 放置 → 出兵。覆盖 plan_build / place / train
+        # 以及「计划队列自动派发」这条新路径。
         script = [
-            '{"commands":[{"op":"build","item":"power_plant"}]}',
+            '{"commands":[{"op":"plan_build","items":["power_plant","refinery"]}]}',
             '{"commands":[{"op":"place","item":"power_plant","x":20,"y":20}]}',
             '{"commands":[{"op":"train","item":"infantry"}]}',
         ]

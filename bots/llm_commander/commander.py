@@ -297,7 +297,7 @@ def _split_walk(walk, map_size):
     return w, h, walk
 
 
-def build_digest(obs, rules, walk, history, map_size):
+def build_digest(obs, rules, walk, history, map_size, plan=None):
     """每轮的状态摘要（目标 ≤ 2k tokens）；超长时先裁地图，再裁敌情。"""
     w, h, walk = _split_walk(walk, map_size)
     eco = obs["economy"]
@@ -316,6 +316,15 @@ def build_digest(obs, rules, walk, history, map_size):
     sec.append("== 敌方（视野内聚合） ==")
     sec.append(_enemy_summary(obs, rules))
     sec.append("")
+    if plan is not None:
+        snap = plan.snapshot()
+        sec.append("== 建筑计划队列（最多 10 项；下次自动派发队头） ==")
+        if snap:
+            for i, name in enumerate(snap):
+                sec.append("%d. %s" % (i + 1, name))
+        else:
+            sec.append("（空）")
+        sec.append("")
     sec.append("== 矿脉 ==")
     sec.append(_ore_summary(obs))
     sec.append("")
@@ -352,6 +361,10 @@ VALID_OPS = {
     "repair",
     "sell",
     "set_primary",
+    # 建筑计划队列（Bot 侧，不改引擎/协议）
+    "plan_build",
+    "unplan_build",
+    "cancel_build",
 }
 
 
@@ -417,7 +430,7 @@ def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
-def validate_commands(cmds, obs, rules, map_size):
+def validate_commands(cmds, obs, rules, map_size, plan=None):
     """把模型指令翻成协议 kind；不合法整条丢弃并给出原因（回喂下一轮）。
 
     这里**不做**资源/放置合法性判断（引擎是权威，失败靠观察回喂）。
@@ -457,6 +470,47 @@ def validate_commands(cmds, obs, rules, map_size):
         op = cmd.get("op")
         if op not in VALID_OPS:
             errors.append("未知 op：%r" % (op,))
+            continue
+        if op == "plan_build":
+            items = cmd.get("items")
+            if (
+                not isinstance(items, list)
+                or not items
+                or not all(isinstance(x, str) for x in items)
+            ):
+                errors.append("plan_build 需要 items 数组（建筑名）")
+                continue
+            bad = [x for x in items if rules.get(x, {}).get("category") != "building"]
+            if bad:
+                errors.append("只能计划建筑：%s" % bad)
+                continue
+            if plan is None:
+                errors.append("计划队列不可用")
+                continue
+            _, errs = plan.add(items, front=bool(cmd.get("front", False)))
+            errors.extend(errs)
+            continue
+        if op == "unplan_build":
+            if plan is None:
+                errors.append("计划队列不可用")
+                continue
+            if cmd.get("all"):
+                plan.clear()
+                continue
+            item = cmd.get("item")
+            idx = cmd.get("index", 0)
+            if not isinstance(item, str) or item not in rules:
+                errors.append("unplan_build 需要已知条目名：%r" % (item,))
+                continue
+            if not _is_int(idx) or idx < 0:
+                errors.append("index 必须是非负整数")
+                continue
+            if not plan.remove(item, idx):
+                errors.append("计划队列里没有 %s（第 %d 个）" % (item, idx))
+                continue
+            continue
+        if op == "cancel_build":
+            kinds.append(protocol.kind_cancel_production("building"))
             continue
         if op in ("build", "train", "place"):
             iid = item_id(cmd.get("item"))
@@ -535,6 +589,11 @@ OP_LIST = (
     '{"op":"repair","building":8,"on":true}',
     '{"op":"sell","building":9}',
     '{"op":"set_primary","building":8}',
+    '{"op":"plan_build","items":["refinery","barracks"]}',
+    '{"op":"plan_build","items":["power_plant"],"front":true}',
+    '{"op":"unplan_build","item":"refinery","index":0}',
+    '{"op":"unplan_build","all":true}',
+    '{"op":"cancel_build"}',
 )
 
 
@@ -580,6 +639,10 @@ def render_system(rules):
     lines.append("- 精炼厂(refinery) 是矿车(miner) 的卸货点：没有它，采矿赚不到钱。")
     lines.append("- 电厂(power_plant) 提供电力；电力不足会拖慢生产。")
     lines.append("- 建筑完成后进入「已完成未放置」，必须再发 place 才会出现在地图上。")
+    lines.append("- 引擎同一时间只造一栋建筑：想连续造，用 plan_build 排队（上限 10，front 可插队）。")
+    lines.append("  Bot 会在上一栋造完后自动接着造，不需要你每轮重发；计划队列会回显在下一轮状态里。")
+    lines.append("- unplan_build 按「名字 + 同名序号」撤掉计划里的一项（同一栋可能排了多次）；")
+    lines.append("  cancel_build 取消正在造的那一栋（已付的钱会按进度退）。")
     lines.append("")
     lines.append("一条参考开局（参考，不强制）：")
     lines.append("deploy 基地车 → 建造厂 → 电厂 → 精炼厂 → 战车工厂/兵营 → 矿车 → 出兵推线。")
@@ -694,7 +757,109 @@ def _describe(kind, names):
     return op
 
 
-def status_line(obs, rules):
+class PlanQueue:
+    """Bot 本地的**建筑**计划队列（引擎建筑生产是单槽，这里替模型排队）。
+
+    - 上限 [`PlanQueue.MAX_PLAN`]（10 项）；`front=True` 可插队。
+    - 取消按「名字 + 同名序号」寻址（同一栋可能出现多次）。
+    - [`PlanQueue.dispatch`] 由读线程**每收到一帧观察**就调用：引擎建筑槽空闲且钱够，
+      立刻把队头发成 `Build`——不用等模型下一轮（模型一轮 5–30 秒，这段空转才是大头）。
+    """
+
+    MAX_PLAN = 10
+    DISPATCH_TIMEOUT_TICKS = 15
+    MAX_ATTEMPTS = 3
+
+    def __init__(self):
+        self.items = []
+        self.awaiting = None  # (name, sent_tick)
+        self.attempts = {}
+        self.lock = threading.Lock()
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.items)
+
+    def add(self, items, front=False):
+        """入队；返回 `(added, errors)`。"""
+        added = 0
+        errors = []
+        with self.lock:
+            room = self.MAX_PLAN - len(self.items)
+            take = []
+            for name in items:
+                if len(take) >= room:
+                    errors.append("计划队列已满（%d 项）" % self.MAX_PLAN)
+                    break
+                take.append(name)
+            if take:
+                if front:
+                    self.items[0:0] = take
+                else:
+                    self.items.extend(take)
+                added = len(take)
+        return added, errors
+
+    def remove(self, item, index=0):
+        """删掉「第 `index` 个 `item`」（同名从 0 数）；找不到返回 False。"""
+        with self.lock:
+            seen = -1
+            for i, name in enumerate(self.items):
+                if name == item:
+                    seen += 1
+                    if seen == index:
+                        del self.items[i]
+                        return True
+            return False
+
+    def clear(self):
+        with self.lock:
+            n = len(self.items)
+            self.items.clear()
+            return n
+
+    def dispatch(self, obs, rules):
+        """每次收到观察时调用；返回 `(kind 或 None, note 或 None)`。
+
+        `note` 是给人看的一行（自动派发 / 被引擎拒绝后重排）。
+        """
+        id_name = {v["id"]: k for k, v in rules.items()}
+        tick = obs["tick"]
+        with self.lock:
+            busy = any(q.get("category") == "building" for q in obs.get("production", []))
+            pending = {id_name.get(i) for i in obs.get("pending_placement", [])}
+            note = None
+            retry_pending = False
+            if self.awaiting:
+                name, sent = self.awaiting
+                if busy or name in pending:
+                    self.awaiting = None
+                    self.attempts.pop(name, None)
+                elif tick - sent > self.DISPATCH_TIMEOUT_TICKS:
+                    tries = self.attempts.get(name, 0) + 1
+                    self.awaiting = None
+                    retry_pending = True
+                    if tries < self.MAX_ATTEMPTS:
+                        self.attempts[name] = tries
+                        if len(self.items) < self.MAX_PLAN:
+                            self.items.insert(0, name)
+                        note = "%s 没造出来，已重新排队（第 %d 次）" % (name, tries)
+                    else:
+                        self.attempts.pop(name, None)
+                        note = "%s 连续 %d 次没造出来，先放弃" % (name, tries)
+            # 刚判定「被拒后重排」的这一帧不再立刻重发，留给下一帧。
+            if not retry_pending and self.awaiting is None and not busy and self.items:
+                name = self.items[0]
+                need = rules.get(name, {}).get("cost", 0)
+                if obs["economy"]["funds"] >= need:
+                    self.items.pop(0)
+                    self.awaiting = (name, tick)
+                    note = "自动派发：%s" % name
+                    return protocol.kind_build(rules[name]["id"]), note
+            return None, note
+
+
+def status_line(obs, rules, plan=None):
     """一行给观战者的「AI 当前在造什么」：生产队列 / 待放置 / 在建 / 部队。
 
     观战席位的观察里**没有**参赛方的生产队列（协议只把己方生产面发给参赛席位），
@@ -733,6 +898,10 @@ def status_line(obs, rules):
     parts = ["生产：" + ("；".join(queues) if queues else "空闲")]
     if pending:
         parts.append("待放置：" + "、".join(pending))
+    if plan is not None:
+        snap = plan.snapshot()
+        if snap:
+            parts.append("计划：" + " → ".join(snap))
     parts.append("部队：步兵%d 载具%d 矿车%d" % (infantry, vehicle, miner))
     if building:
         parts.append("在建：" + "、".join(building))
@@ -814,10 +983,12 @@ def call_model(base_url, model, api_key, messages, timeout=60.0, max_tokens=1536
 class Link:
     """与宿主的连接：读线程独占 socket，决策线程只往队列里放指令。"""
 
-    def __init__(self, sock, hs, slot):
+    def __init__(self, sock, hs, slot, plan=None, rules=None):
         self.sock = sock
         self.hs = hs
         self.slot = slot
+        self.plan = plan
+        self.rules = rules
         self.q = queue.Queue()
         self.lock = threading.Lock()
         self.latest = None
@@ -883,6 +1054,13 @@ class Link:
                 with self.lock:
                     self.latest = obs
                     self.tick = obs["tick"]
+                # 计划队列自动派发：不等模型下一轮（读线程每帧都看一眼）。
+                if self.plan is not None and self.rules is not None:
+                    kind, note = self.plan.dispatch(obs, self.rules)
+                    if note:
+                        safe_print("[P] " + note)
+                    if kind is not None:
+                        self.q.put(kind)
         self.closed = True
 
 
@@ -938,7 +1116,8 @@ def run(args):
     rules = load_rules(args.map)
     w, h, walk = load_walk(args.map)
     names = id_to_name(rules)
-    link = Link(sock, hs, args.slot)
+    plan = PlanQueue()
+    link = Link(sock, hs, args.slot, plan=plan, rules=rules)
     link.start()
 
     policy = FailurePolicy(3)
@@ -951,7 +1130,7 @@ def run(args):
         obs = link.snapshot()
         if obs is not None and obs["tick"] != last_tick:
             last_tick = obs["tick"]
-            digest = build_digest(obs, rules, walk, history, (w, h))
+            digest = build_digest(obs, rules, walk, history, (w, h), plan)
             msgs = render_prompt(digest, rules)
             # 本地大模型一轮可能十几秒：先给一行「在等模型」，别让面板看着像死了。
             safe_print("[T=%d] 请求模型…" % last_tick)
@@ -976,7 +1155,13 @@ def run(args):
                 )
             else:
                 cmds, perrs = parse_model_output(content)
-                kinds, verrs = validate_commands(cmds, obs, rules, (w, h))
+                kinds, verrs = validate_commands(cmds, obs, rules, (w, h), plan)
+                # 刚改过计划（或模型直接发了 build 之后）立刻看一眼能否派发。
+                kind, note = plan.dispatch(obs, rules)
+                if note:
+                    safe_print("[P] " + note)
+                if kind is not None:
+                    kinds.append(kind)
                 errors = perrs + verrs
                 _log(
                     args.log,
@@ -1000,7 +1185,7 @@ def run(args):
                 seconds=last_tick / float(hs["tick_hz"]),
             )
             safe_print(line)
-            safe_print(status_line(obs, rules))
+            safe_print(status_line(obs, rules, plan))
             if not stdout_ok():
                 # 父进程（客户端）没了：静默退出，让宿主按掉线收尾。
                 link.closed = True
