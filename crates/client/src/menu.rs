@@ -591,11 +591,10 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
         };
         let dim = l10n::measure(font, &text, 14.0);
         // 超宽时显示尾部（像终端一样看重最近输入）
-        let mut start = 0usize;
         let mut shown = text.clone();
         if dim.width > r.2 - 20.0 {
             let keep = ((r.2 - 20.0) / (dim.width / text.chars().count().max(1) as f32)) as usize;
-            start = text.chars().count().saturating_sub(keep);
+            let start = text.chars().count().saturating_sub(keep);
             shown = text.chars().skip(start).collect();
         }
         l10n::text(font, &shown, r.0 + 8.0, r.1 + 20.0, 14.0, art::c(TEXT));
@@ -691,7 +690,7 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
         CheckState::Failed { error, hint } => (
             0xe06a6a,
             if hint.is_empty() {
-                format!("{error}")
+                error.clone()
             } else {
                 format!("{error} · {hint}")
             },

@@ -451,3 +451,34 @@ data/maps/*
 - `data/maps/gen_*.toml` 目前只增不减，需要后续按对局日志存活期清理（未实现）。
 - 地形材质双后端（MSL/GLSL）；本机实测走 OpenGL 分支，Metal 分支未在真机验证。
 - 随机图第一版无内部水体（`MapData` 无水域层），内部障碍一律按岩地渲染。
+
+---
+
+## 12. 2026-12-14 本地 LLM 全权代打（Local LLM Commander）
+
+**设计/计划**：`docs/superpowers/specs/2026-12-14-local-llm-commander-design.md`（已批准）、
+`docs/superpowers/plans/2026-12-14-local-llm-commander-implementation.md`。
+
+**是什么**：菜单「我的席位」可切成 **本地 AI**——开局前配置/检测一个 OpenAI 兼容端点
+（Ollama / LM Studio / vLLM 都行），开局后由该模型**全权**发指令（建造/放置/出兵/采矿/移动/攻击），
+玩家以旁观身份看它打。引擎、协议、哈希、日志、回放**零改动**。
+
+**文件**：
+- 客户端：`crates/client/src/llm.rs`（档案 + 检测状态机 + 开局参数）、`menu.rs`（我的席位行 + 配置模态 + 闸门）、
+  `main.rs`（旁观闸门 + 看门狗 + Bot stdout 泵）、`ui.rs`（`draw_ai_panel`）、`l10n.rs`（文案键）。
+  客户端新增依赖 `serde`/`serde_json`（依赖图里已有，只读写档案）。
+- Bot：`bots/llm_commander/{protocol,rules,commander,main}.py`（仅标准库；`--check` / `--selftest`）。
+- 脚本：`scripts/run_llm_match.py`（`--mock` 冒烟 / `--report` 里程碑报告）。
+
+**关键机制**：
+- 就绪闸门 = 客户端**先以旁观席位 8 连上**，再拉 official(slot 0) 与 LLM Bot(slot 1)；20 秒看门狗。
+- 检测 = Bot 自己的 `--check`（`GET /models` + 一次 JSON 合规补全），25 秒看门狗，菜单不阻塞。
+- 档案在用户配置目录（0600、原子写、不进仓库）；密钥走环境变量 `LLM_API_KEY`。
+- 失败策略：单轮 15 秒超时，连续 3 轮失败 → Bot 退出 → 宿主按 `disconnect` 判负。
+
+**已知限制 / 债务**：
+- 模型水平决定观感（7B 级大概率打不好）；`--report` 是可打性的客观标尺。
+- 菜单输入不支持 IME（中文名只能粘贴）。
+- 文本输入没有选区模型：粘贴是**追加**（要替换就清空字段）。
+- 若端点只支持 `/v1/models` 但 chat 返回 HTML，检测会停在 `chat_json` 并给提示。
+- 本功能与多席位设计的交集是 `menu.rs`/`main.rs`/`ui.rs` 的**追加型**改动，合并时按语义各留一份。

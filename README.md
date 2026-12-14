@@ -81,6 +81,32 @@ python3 scripts/run_multi_matches.py --seeds 1 2 3 4 --jobs 4 --level medium
 python3 scripts/run_multi_matches.py --seeds 11 12 --level0 weak --level1 master
 ```
 
+### 1.3b 本地 AI 代打（本地部署的 OpenAI 兼容模型全权指挥）
+
+菜单里把「我的席位」切到 **本地 AI** → `配置…` 填地址/模型/密钥 → `检测` 通过 → `开始游戏`。
+开局后客户端以**旁观**身份进局，所有建造/出兵/采矿/移动/攻击指令都由本地模型发出，
+底部面板显示它每一轮在做什么。完整 prompt/响应落 `out/llm/<时间>-seed<种子>.log`。
+
+```bash
+# 1) 起本地模型（以 Ollama 为例；任意 OpenAI 兼容端点都行）
+ollama serve
+ollama pull qwen2.5:14b
+
+# 2) 开游戏 → 我的席位「本地 AI」→ 地址 http://127.0.0.1:11434/v1 → 模型 qwen2.5:14b → 检测 → 开始
+scripts/play.sh
+
+# 无头冒烟（假端点，验证链路 / 不花钱）
+python3 scripts/run_llm_match.py --mock --seeds 1
+
+# 用真模型跑一局并打印「首个电厂/精炼/兵营/车厂/首次攻击」的 tick（判断它会不会玩）
+python3 scripts/run_llm_match.py --report --model qwen2.5:14b
+```
+
+- 档案存在用户配置目录（macOS `~/Library/Application Support/show-me-your-ai/llm_profiles.json`），
+  勾「记住密钥」才落盘；文件权限 0600、密钥不进命令行参数。
+- 模型连续 3 轮调不通（≈45 秒）→ Bot 退出，按掉线判负；不会静默空转。
+- **名字输入不支持输入法**：用英文名，或把中文粘贴进去。
+
 ### 1.4 键位
 
 | 操作 | 作用 |

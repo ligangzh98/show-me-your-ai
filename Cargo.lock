@@ -110,6 +110,8 @@ dependencies = [
  "macroquad",
  "objc-rs",
  "protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

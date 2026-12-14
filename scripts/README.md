@@ -6,6 +6,7 @@
 | `run_bot_match.sh` | 无头双 Bot 对局（宿主 + 官方 AI + Python 示例），失败非零退出 | **单局串行** |
 | `run_multi_matches.py` | 并发跑多局「宿主 + 双官方 AI + 旁观记录器」，输出汇总表 | **多局并行** |
 | `spectate.py` | 以旁观席位连入一局，按间隔采样全场摘要（由 `run_multi_matches.py` 自动拉起） | — |
+| `run_llm_match.py` | 本地 AI 代打：`--mock` 假端点冒烟 / `--report` 真模型里程碑报告 | 多 seed 串行 |
 
 > 本目录的 Python 脚本只依赖标准库；对局本身仍走 `tcp_host` + 公开 NDJSON 协议。
 
@@ -34,6 +35,18 @@ wait
 > 并发前先手动 `cargo build --release --workspace` 一次，避免多个脚本争 Cargo 锁。
 
 ---
+
+## 1b. 本地 AI 代打（LLM）冒烟
+
+```bash
+# 假 OpenAI 端点 + host + official + llm_commander：验证协议/线程/拆链，不花钱
+python3 scripts/run_llm_match.py --mock --seeds 1 2
+
+# 真模型：跑一局并打印里程碑（首个电厂/精炼/兵营/车厂/首次攻击的 tick）
+python3 scripts/run_llm_match.py --report --seeds 7 --model qwen2.5:14b
+```
+
+产物：`out/llm_smoke/<tag>-seed<N>.ndjson`（对局日志）、`out/llm/<tag>-seed<N>.log`（Bot 全量日志）。
 
 ## 2. 并发多局（推荐）
 

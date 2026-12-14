@@ -352,7 +352,6 @@ pub fn check_expired(elapsed: Duration) -> bool {
 pub enum CheckOutcome {
     Report(CheckReport),
     Timeout,
-    SpawnFailed(String),
 }
 
 /// 后台检测句柄：每帧 `poll` 一次，超时则杀子进程。
@@ -419,10 +418,6 @@ impl CheckState {
             CheckOutcome::Timeout => CheckState::Failed {
                 error: "检测超时".to_string(),
                 hint: "端点没有在 25 秒内回应".to_string(),
-            },
-            CheckOutcome::SpawnFailed(e) => CheckState::Failed {
-                error: e,
-                hint: "确认 python3 可用".to_string(),
             },
         };
     }
