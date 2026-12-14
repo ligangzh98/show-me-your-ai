@@ -14,7 +14,7 @@ use macroquad::prelude::*;
 
 use crate::art;
 use crate::l10n::{self, Lang};
-use crate::llm::{validate_name, CheckState, LlmProfile};
+use crate::llm::{validate_name, CheckState, LlmProfile, ProfileStore};
 
 const PANEL: u32 = 0x14181c;
 const PANEL_DARK: u32 = 0x0c0e10;
@@ -298,6 +298,426 @@ pub struct Launch {
     pub llm: Option<LlmLaunch>,
 }
 
+
+// ---------------------------------------------------------------------------
+// 本地 AI 配置模态（布局纯函数 + 状态 + 绘制/输入）
+// ---------------------------------------------------------------------------
+
+/// 配置模态尺寸：居中 780×520（1280×720 窗口下留足边距）。
+pub fn modal_rect(sw: f32, sh: f32) -> (f32, f32, f32, f32) {
+    ((sw - 780.0) / 2.0, (sh - 520.0) / 2.0, 780.0, 520.0)
+}
+
+/// 四个输入框的矩形（行高 42，从模态顶部 +100 起）。
+pub fn modal_field_rect(sw: f32, sh: f32, fld: Field) -> (f32, f32, f32, f32) {
+    let (mx, my, ..) = modal_rect(sw, sh);
+    let idx = match fld {
+        Field::Name => 0.0,
+        Field::BaseUrl => 1.0,
+        Field::Model => 2.0,
+        Field::ApiKey => 3.0,
+    };
+    (mx + 118.0, my + 100.0 + idx * 42.0, 620.0, 30.0)
+}
+
+/// 模态里的按钮。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModalButton {
+    Prev,
+    Next,
+    Save,
+    Delete,
+    Check,
+    Close,
+}
+
+/// 模态按钮矩形。
+pub fn modal_button_rect(sw: f32, sh: f32, which: ModalButton) -> (f32, f32, f32, f32) {
+    let (mx, my, ..) = modal_rect(sw, sh);
+    match which {
+        ModalButton::Close => (mx + 740.0, my + 10.0, 30.0, 26.0),
+        ModalButton::Prev => (mx + 118.0, my + 58.0, 32.0, 28.0),
+        ModalButton::Next => (mx + 468.0, my + 58.0, 32.0, 28.0),
+        ModalButton::Save => (mx + 512.0, my + 58.0, 84.0, 28.0),
+        ModalButton::Delete => (mx + 604.0, my + 58.0, 84.0, 28.0),
+        ModalButton::Check => (mx + 118.0, my + 372.0, 110.0, 32.0),
+    }
+}
+
+/// 表单与已保存档案是否有差异（决定 Esc 是否要二次确认）。
+pub fn modal_dirty(form: &AiForm, saved: Option<&LlmProfile>) -> bool {
+    match saved {
+        Some(p) => {
+            form.name != p.name
+                || form.base_url != p.base_url
+                || form.model != p.model
+                || form.api_key != p.api_key
+                || form.cadence_secs != p.cadence_secs
+        }
+        None => {
+            !form.name.is_empty()
+                || !form.base_url.is_empty()
+                || !form.model.is_empty()
+                || !form.api_key.is_empty()
+        }
+    }
+}
+
+/// 配置模态的完整状态（跨帧保留）。
+pub struct AiModalState {
+    pub open: bool,
+    pub store: ProfileStore,
+    pub form: AiForm,
+    /// 当前表单对应的已保存档案（`None` = 临时/新建）。
+    pub saved: Option<LlmProfile>,
+    pub focus: Option<Field>,
+    pub check: CheckState,
+    pub handle: Option<crate::llm::CheckHandle>,
+    /// 检测中点了「开始游戏」：检测结束后自动继续开局。
+    pub pending_start: bool,
+    /// 错误/提示行（保存成功也会写这里）。
+    pub error: Option<String>,
+    /// Esc 二次确认（有未保存改动时）。
+    pub confirm_close: bool,
+}
+
+impl Default for AiModalState {
+    fn default() -> Self {
+        AiModalState {
+            open: false,
+            store: ProfileStore::default(),
+            form: AiForm::default(),
+            saved: None,
+            focus: None,
+            check: CheckState::NotConfigured,
+            handle: None,
+            pending_start: false,
+            error: None,
+            confirm_close: false,
+        }
+    }
+}
+
+impl AiModalState {
+    /// 从磁盘读档案；有选中档案就填进表单，否则用 Ollama 默认值。
+    pub fn load() -> Self {
+        let (store, warn) = ProfileStore::load(&crate::llm::profiles_path());
+        let picked = store.selected_profile().cloned().or_else(|| store.profiles.first().cloned());
+        let mut st = AiModalState { store, error: warn, ..Default::default() };
+        match picked {
+            Some(p) => {
+                st.form = form_from_profile(&p);
+                st.saved = Some(p);
+            }
+            None => st.form = AiForm::new_profile(),
+        }
+        st
+    }
+
+    /// 依据当前表单判断徽标（主菜单行用）。
+    fn badge(&self, lang: Lang) -> String {
+        match (&self.check, self.saved.as_ref()) {
+            (CheckState::Ready { model, latency_ms }, _) => {
+                format!("✓ {} {model} · {latency_ms}ms", l10n::ui(lang, "ready_badge"))
+            }
+            (CheckState::Checking, _) => l10n::ui(lang, "checking").to_string(),
+            (CheckState::Failed { .. }, _) => {
+                format!("✗ {}", l10n::ui(lang, "check_failed"))
+            }
+            (_, Some(p)) => format!("· {} ({})", l10n::ui(lang, "not_checked"), p.name),
+            (_, None) => format!("— {}", l10n::ui(lang, "not_configured")),
+        }
+    }
+
+    /// 切换档案（delta = ±1）。
+    fn cycle_profile(&mut self, delta: isize) {
+        if self.store.profiles.is_empty() {
+            return;
+        }
+        let n = self.store.profiles.len() as isize;
+        let cur = self
+            .saved
+            .as_ref()
+            .and_then(|p| self.store.profiles.iter().position(|x| x.name == p.name))
+            .map(|i| i as isize)
+            .unwrap_or(0);
+        let idx = ((cur + delta) % n + n) % n;
+        let p = self.store.profiles[idx as usize].clone();
+        self.form = form_from_profile(&p);
+        self.store.selected = Some(p.name.clone());
+        self.saved = Some(p);
+        self.check = CheckState::Unchecked;
+        self.error = None;
+    }
+
+    /// 保存当前表单（失败只提示，不影响开局）。
+    fn save_form(&mut self) {
+        let p = match profile_from_form(&self.form) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(e);
+                return;
+            }
+        };
+        if let Err(e) = self.store.upsert(p.clone()) {
+            self.error = Some(e);
+            return;
+        }
+        self.store.selected = Some(p.name.clone());
+        self.saved = Some(p);
+        self.error = match self.store.save(&crate::llm::profiles_path()) {
+            Ok(()) => Some("已保存".to_string()),
+            Err(e) => Some(e),
+        };
+    }
+
+    /// 删除当前档案。
+    fn delete_profile(&mut self) {
+        let Some(p) = self.saved.clone() else {
+            self.error = Some("没有可删除的档案".to_string());
+            return;
+        };
+        self.store.remove(&p.name);
+        self.saved = None;
+        self.store.selected = self.store.profiles.first().map(|x| x.name.clone());
+        self.form = match self.store.selected_profile() {
+            Some(next) => form_from_profile(next),
+            None => AiForm::new_profile(),
+        };
+        self.error = self.store.save(&crate::llm::profiles_path()).err();
+    }
+
+    /// 起一次检测（可在检测中重复点：忽略）。
+    fn start_check(&mut self) {
+        if matches!(self.check, CheckState::Checking) {
+            return;
+        }
+        match crate::llm::start_check(
+            self.form.base_url.trim(),
+            self.form.model.trim(),
+            &self.form.api_key,
+        ) {
+            Ok(h) => {
+                self.handle = Some(h);
+                self.check = CheckState::Checking;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// 字段被编辑 → 检测状态作废。
+    fn mark_edited(&mut self) {
+        if !matches!(self.check, CheckState::Checking) {
+            self.check = CheckState::Unchecked;
+        }
+    }
+}
+
+/// 模态这一帧的动作。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModalAction {
+    None,
+    Close,
+}
+
+/// 画配置模态并处理输入（模态打开时独占输入）。
+pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> ModalAction {
+    let zh = lang.zh();
+    let (sw, sh) = (screen_width(), screen_height());
+    let (mx, my, mw, mh) = modal_rect(sw, sh);
+    let (mxp, myp) = mouse_position();
+    let pressed = is_mouse_button_pressed(MouseButton::Left);
+    let checking = matches!(ai.check, CheckState::Checking);
+
+    // 背景压暗 + 面板
+    draw_rectangle(0.0, 0.0, sw, sh, art::c(0x000000));
+    draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, 0.62));
+    panel(mx, my, mw, mh, PANEL);
+    let title = if zh { "本地 AI 配置" } else { "LOCAL AI SETUP" };
+    l10n::text(font, title, mx + 24.0, my + 30.0, 18.0, art::c(ACCENT));
+
+    if button(font, modal_button_rect(sw, sh, ModalButton::Close), "×", false, 16.0, mxp, myp, pressed) {
+        return ModalAction::Close;
+    }
+
+    // 档案行
+    l10n::text(font, l10n::ui(lang, "ai_profiles"), mx + 24.0, my + 78.0, 15.0, art::c(TEXT));
+    if button(font, modal_button_rect(sw, sh, ModalButton::Prev), "<", false, 14.0, mxp, myp, pressed) {
+        ai.cycle_profile(-1);
+    }
+    let name_box = (mx + 156.0, my + 58.0, 304.0, 28.0);
+    panel(name_box.0, name_box.1, name_box.2, name_box.3, PANEL_DARK);
+    let shown_name = ai
+        .saved
+        .as_ref()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| if zh { "（未保存）" } else { "(unsaved)" }.to_string());
+    l10n::text(font, &shown_name, name_box.0 + 10.0, name_box.1 + 20.0, 14.0, art::c(TEXT));
+    if button(font, modal_button_rect(sw, sh, ModalButton::Next), ">", false, 14.0, mxp, myp, pressed) {
+        ai.cycle_profile(1);
+    }
+    let can_save = ai.form.remember_key;
+    if button(font, modal_button_rect(sw, sh, ModalButton::Save), l10n::ui(lang, "save"), can_save, 14.0, mxp, myp, pressed) && can_save {
+        ai.save_form();
+    }
+    let can_del = ai.saved.is_some();
+    if button(font, modal_button_rect(sw, sh, ModalButton::Delete), l10n::ui(lang, "delete"), can_del, 14.0, mxp, myp, pressed) && can_del {
+        ai.delete_profile();
+    }
+
+    // 四个输入框
+    let labels = [
+        (Field::Name, l10n::ui(lang, "name")),
+        (Field::BaseUrl, l10n::ui(lang, "base_url")),
+        (Field::Model, l10n::ui(lang, "model")),
+        (Field::ApiKey, l10n::ui(lang, "api_key")),
+    ];
+    let mut edited = false;
+    for (fld, label) in labels {
+        let r = modal_field_rect(sw, sh, fld);
+        l10n::text(font, label, mx + 24.0, r.1 + 20.0, 14.0, art::c(DIM));
+        let focused = ai.focus == Some(fld);
+        panel(r.0, r.1, r.2, r.3, if focused { 0x222a31 } else { PANEL_DARK });
+        if hit(r, mxp, myp) && pressed {
+            ai.focus = Some(fld);
+        }
+        // 密钥：非聚焦时掩码
+        let raw = field_text(&ai.form, fld);
+        let text = if fld == Field::ApiKey && !focused && !raw.is_empty() {
+            "•".repeat(raw.chars().count().min(16))
+        } else {
+            raw.to_string()
+        };
+        let dim = l10n::measure(font, &text, 14.0);
+        // 超宽时显示尾部（像终端一样看重最近输入）
+        let mut start = 0usize;
+        let mut shown = text.clone();
+        if dim.width > r.2 - 20.0 {
+            let keep = ((r.2 - 20.0) / (dim.width / text.chars().count().max(1) as f32)) as usize;
+            start = text.chars().count().saturating_sub(keep);
+            shown = text.chars().skip(start).collect();
+        }
+        l10n::text(font, &shown, r.0 + 8.0, r.1 + 20.0, 14.0, art::c(TEXT));
+        if focused {
+            let cw = l10n::measure(font, &shown, 14.0).width;
+            draw_line(r.0 + 8.0 + cw, r.1 + 6.0, r.0 + 8.0 + cw, r.1 + 24.0, 1.5, art::c(ACCENT));
+        }
+    }
+
+    // 键盘输入（聚焦框）
+    if let Some(fld) = ai.focus {
+        if !checking {
+            while let Some(ch) = get_char_pressed() {
+                apply_char(&mut ai.form, fld, ch);
+                edited = true;
+            }
+            if is_key_pressed(KeyCode::Backspace) {
+                backspace(&mut ai.form, fld);
+                edited = true;
+            }
+            let paste_key = is_key_down(KeyCode::LeftControl)
+                || is_key_down(KeyCode::RightControl)
+                || is_key_down(KeyCode::LeftSuper)
+                || is_key_down(KeyCode::RightSuper);
+            if paste_key && is_key_pressed(KeyCode::V) {
+                if let Some(txt) = macroquad::miniquad::window::clipboard_get() {
+                    paste(&mut ai.form, fld, &txt);
+                    edited = true;
+                }
+            }
+        }
+    }
+    if is_key_pressed(KeyCode::Tab) {
+        ai.focus = match ai.focus {
+            None => Some(Field::Name),
+            Some(Field::Name) => Some(Field::BaseUrl),
+            Some(Field::BaseUrl) => Some(Field::Model),
+            Some(Field::Model) => Some(Field::ApiKey),
+            Some(Field::ApiKey) => None,
+        };
+    }
+    if edited {
+        ai.mark_edited();
+    }
+
+    // 记住密钥（= 保存开关）
+    let cb = (mx + 118.0, my + 272.0, 18.0, 18.0);
+    let box_on = ai.form.remember_key;
+    panel(cb.0, cb.1, cb.2, cb.3, if box_on { 0x2f4a35 } else { PANEL_DARK });
+    if box_on {
+        l10n::text(font, "✓", cb.0 + 3.0, cb.1 + 15.0, 14.0, art::c(GREEN));
+    }
+    if hit((cb.0, cb.1, cb.2 + 320.0, cb.3), mxp, myp) && pressed {
+        ai.form.remember_key = !box_on;
+    }
+    l10n::text(font, l10n::ui(lang, "remember_key"), cb.0 + 28.0, cb.1 + 14.0, 13.0, art::c(TEXT));
+
+    // 节奏
+    l10n::text(font, l10n::ui(lang, "cadence"), mx + 24.0, my + 320.0, 14.0, art::c(DIM));
+    let cadence_txt = if zh {
+        format!("{} 秒/次", ai.form.cadence_secs)
+    } else {
+        format!("{}s / turn", ai.form.cadence_secs)
+    };
+    if button(font, (mx + 118.0, my + 302.0, 30.0, 26.0), "<", false, 14.0, mxp, myp, pressed) {
+        ai.form.cadence_secs = [2, 3, 5, 10]
+            .iter()
+            .rev()
+            .copied()
+            .find(|v| *v < ai.form.cadence_secs)
+            .unwrap_or(10);
+    }
+    if button(font, (mx + 240.0, my + 302.0, 30.0, 26.0), ">", false, 14.0, mxp, myp, pressed) {
+        ai.form.cadence_secs = [2, 3, 5, 10]
+            .iter()
+            .copied()
+            .find(|v| *v > ai.form.cadence_secs)
+            .unwrap_or(2);
+    }
+    l10n::text(font, &cadence_txt, mx + 158.0, my + 320.0, 14.0, art::c(TEXT));
+
+    // 检测
+    if button(font, modal_button_rect(sw, sh, ModalButton::Check), l10n::ui(lang, "check"), !checking, 15.0, mxp, myp, pressed) && !checking {
+        ai.start_check();
+    }
+    if is_key_pressed(KeyCode::Enter) && !checking {
+        ai.start_check();
+    }
+    let status = ai.badge(lang);
+    let (scol, stext) = match &ai.check {
+        CheckState::Ready { .. } => (0x8ae09a, status),
+        CheckState::Checking => (ACCENT, status),
+        CheckState::Failed { error, hint } => (
+            0xe06a6a,
+            if hint.is_empty() {
+                format!("{error}")
+            } else {
+                format!("{error} · {hint}")
+            },
+        ),
+        _ => (DIM, status),
+    };
+    l10n::text(font, &stext, mx + 240.0, my + 392.0, 13.0, art::c(scol));
+    if let Some(err) = &ai.error {
+        l10n::text(font, err, mx + 118.0, my + 416.0, 13.0, art::c(0xe06a6a));
+    }
+    l10n::text(font, l10n::ui(lang, "ai_hint"), mx + 24.0, my + 486.0, 12.5, art::c(DIM));
+
+    // Esc：有未保存改动要按两次
+    if is_key_pressed(KeyCode::Escape) {
+        if modal_dirty(&ai.form, ai.saved.as_ref()) && !ai.confirm_close {
+            ai.confirm_close = true;
+        } else {
+            return ModalAction::Close;
+        }
+    }
+    if ai.confirm_close {
+        l10n::text(font, l10n::ui(lang, "unsaved"), mx + 24.0, my + 462.0, 13.0, art::c(0xe06a6a));
+    }
+    ModalAction::None
+}
+
 fn hit(r: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
     x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3
 }
@@ -483,7 +903,8 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
     let mut opponent = Opponent::OfficialAi;
     let mut ai_level = AiLevel::Weak;
     let mut my_seat = MySeat::Human;
-    let mut llm: Option<LlmLaunch> = None;
+    let mut ai = AiModalState::load();
+    let mut start_now = false;
     let mut seed = random_seed();
     let mut speed_idx: usize = 1; // 1×
     let port = pick_port();
@@ -495,6 +916,33 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         let (mx, my) = mouse_position();
         let pressed = is_mouse_button_pressed(MouseButton::Left);
         let (sw, sh) = (screen_width(), screen_height());
+
+        // 检测结果轮询：无论模态开没开都要跑（检测期间点过「开始」则自动续开局）。
+        if let Some(mut h) = ai.handle.take() {
+            match h.poll() {
+                Some(out) => {
+                    ai.check.apply(out);
+                    if ai.pending_start {
+                        ai.pending_start = false;
+                        if matches!(ai.check, CheckState::Ready { .. }) {
+                            start_now = true;
+                        } else {
+                            ai.open = true;
+                        }
+                    }
+                }
+                None => ai.handle = Some(h),
+            }
+        }
+        // 模态打开时独占输入：只画模态，不响应主菜单。
+        if ai.open {
+            if modal_frame(&mut ai, font, lang) == ModalAction::Close {
+                ai.open = false;
+                ai.confirm_close = false;
+            }
+            next_frame().await;
+            continue;
+        }
 
         clear_background(art::c(0x0b0d10));
         // 背景细网格（RA2 菜单的像素底纹感）
@@ -522,7 +970,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         l10n::text(font, sub, (sw - swd.width) / 2.0, 88.0, 15.0, art::c(DIM));
 
         // 面板
-        let (px, py, pw, ph) = (290.0, 116.0, 700.0, 470.0);
+        let (px, py, pw, ph) = (290.0, 96.0, 700.0, 560.0);
         panel(px, py, pw, ph, PANEL);
         let lx = px + 28.0;
         let cx = px + 176.0;
@@ -589,6 +1037,23 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
             "official AI only"
         };
         l10n::text(font, hint, cx + 318.0, ry + 23.0, 12.5, art::c(DIM));
+        ry += rowh;
+
+        // ②b 我的席位：我自己 / 本地 AI（+ 配置入口与状态徽标）
+        l10n::text(font, l10n::ui(lang, "my_seat"), lx, ry + 24.0, 15.0, art::c(TEXT));
+        if button(font, (cx, ry + 2.0, 120.0, 30.0), my_seat.label(zh), my_seat == MySeat::LocalAi, 15.0, mx, my, pressed) {
+            my_seat = my_seat.toggle();
+        }
+        if button(font, (cx + 128.0, ry + 2.0, 90.0, 30.0), l10n::ui(lang, "configure"), true, 14.0, mx, my, pressed) {
+            ai.open = true;
+        }
+        let badge = ai.badge(lang);
+        let bcol = match ai.check {
+            CheckState::Ready { .. } => 0x8ae09a,
+            CheckState::Failed { .. } => 0xe06a6a,
+            _ => DIM,
+        };
+        l10n::text(font, &badge, cx + 232.0, ry + 23.0, 12.5, art::c(bcol));
         ry += rowh;
 
         // ③ 种子
@@ -682,11 +1147,11 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
                 art::c(DIM),
             ),
         };
-        l10n::text(font, &msg, px + 28.0, py + ph - 108.0, 13.0, col);
+        l10n::text(font, &msg, px + 28.0, py + 400.0, 13.0, col);
 
         // 开始 / 退出
-        let start_r = (px + 120.0, py + 388.0, 280.0, 54.0);
-        let quit_r = (px + 420.0, py + 388.0, 160.0, 54.0);
+        let start_r = (px + 120.0, py + 424.0, 280.0, 54.0);
+        let quit_r = (px + 420.0, py + 424.0, 160.0, 54.0);
         let start = button(
             font,
             start_r,
@@ -711,7 +1176,35 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         let hw = l10n::measure(font, hint, 13.0);
         l10n::text(font, hint, (sw - hw.width) / 2.0, sh - 28.0, 13.0, art::c(DIM));
 
-        if start {
+        if start || start_now {
+            // 开局闸门：本地 AI 必须先检测通过；拦下时把原因放回界面。
+            if !start_now {
+                match start_blocked_reason(my_seat, &ai.form, &ai.check) {
+                    None => {}
+                    Some(BlockReason::NeedFields) => {
+                        ai.open = true;
+                        ai.error = Some(l10n::ui(lang, "need_fields").to_string());
+                        next_frame().await;
+                        continue;
+                    }
+                    Some(BlockReason::CheckFailed) => {
+                        ai.open = true;
+                        next_frame().await;
+                        continue;
+                    }
+                    Some(BlockReason::Checking) => {
+                        ai.pending_start = true;
+                        continue;
+                    }
+                    Some(BlockReason::NeedCheck) => {
+                        // 没检测过点开始：自动检测一次，通过后自动续开局。
+                        ai.pending_start = true;
+                        ai.start_check();
+                        continue;
+                    }
+                }
+            }
+            start_now = false;
             // 先把「启动中」画出来，再阻塞去拉子进程（≈1–2s）。
             draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, 0.62));
             let t = if zh { "正在启动宿主与 AI…" } else { "starting host & AI…" };
@@ -731,6 +1224,17 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
                         continue;
                     }
                 }
+            };
+            let llm = if my_seat == MySeat::LocalAi {
+                Some(LlmLaunch {
+                    base_url: ai.form.base_url.trim().to_string(),
+                    model: ai.form.model.trim().to_string(),
+                    api_key: ai.form.api_key.clone(),
+                    cadence_secs: ai.form.cadence_secs.max(1),
+                    profile_name: ai.saved.as_ref().map(|p| p.name.clone()),
+                })
+            } else {
+                None
             };
             return Some(Launch {
                 map,
@@ -878,5 +1382,42 @@ mod tests {
         };
         let f = form_from_profile(&p);
         assert_eq!(profile_from_form(&f).unwrap(), p);
+    }
+
+    // ---- 配置模态布局（Task 4）------------------------------------------
+
+    #[test]
+    fn test_modal_rect_centered() {
+        let (x, y, w, h) = modal_rect(1280.0, 720.0);
+        assert_eq!((x, y, w, h), (250.0, 100.0, 780.0, 520.0));
+    }
+
+    #[test]
+    fn test_modal_fields_do_not_overlap() {
+        let (x, y, w, h) = modal_field_rect(1280.0, 720.0, Field::Name);
+        let (x2, y2, w2, h2) = modal_field_rect(1280.0, 720.0, Field::BaseUrl);
+        assert_eq!((x, w, h), (x2, w2, h2));
+        assert!(y2 >= y + h, "上下两行不得重叠");
+        let (x3, y3, ..) = modal_field_rect(1280.0, 720.0, Field::ApiKey);
+        assert!(y3 >= y2 + h2);
+        assert!(x3 >= x);
+    }
+
+    #[test]
+    fn test_modal_dirty_tracks_form_vs_saved() {
+        let p = LlmProfile {
+            name: "a".into(),
+            base_url: "http://h/v1".into(),
+            model: "m".into(),
+            api_key: String::new(),
+            remember_key: true,
+            cadence_secs: 3,
+        };
+        let mut f = form_from_profile(&p);
+        assert!(!modal_dirty(&f, Some(&p)));
+        f.model = "m2".into();
+        assert!(modal_dirty(&f, Some(&p)));
+        assert!(modal_dirty(&f, None));
+        assert!(!modal_dirty(&AiForm::default(), None));
     }
 }
