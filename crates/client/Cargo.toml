@@ -11,6 +11,9 @@ bot_sdk = { path = "../bot_sdk" }
 engine = { path = "../engine" }
 protocol = { path = "../protocol" }
 macroquad = { version = "0.4", features = ["audio"] }
+# 档案文件读写（依赖图里已有，不引入新 crate）。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # macOS：查询本窗口是否在前台、指针是否还在窗口内。
 # （miniquad 的 show_mouse(false) 是 **全局** 隐藏系统光标，

@@ -44,6 +44,8 @@ use protocol::{
     VerdictView, COORD_SCALE, HP_SCALE, MONEY_SCALE,
 };
 
+mod llm;
+
 use input::{Camera, Ev, Facings, UiState, View};
 use render::Scene;
 
