@@ -180,6 +180,10 @@ pub struct OfficialBot {
     /// 建造阶段游标（`0..BUILD_ORDER.len()`；全部落地后只出兵推进）。
     stage: usize,
     st: BuildStage,
+    /// 低电应急补电厂（独立于正常建造序；只在建筑队列空闲时触发）。
+    power_st: Option<BuildStage>,
+    /// 本次应急的目标累计电厂数（触发时固定，不能每 tick 随计数上移）。
+    power_need: u64,
     /// 放置候选格游标（环绕基地的确定性格点序列）。
     cell_cursor: usize,
     /// Train / 部署 / 推进节流。
@@ -219,6 +223,8 @@ impl OfficialBot {
             seq: 0,
             stage: 0,
             st: BuildStage::fresh(),
+            power_st: None,
+            power_need: 0,
             cell_cursor: 0,
             next_train: 0,
             next_deploy: 0,
@@ -265,18 +271,68 @@ impl OfficialBot {
     }
 
     /// 建造链：探测 `Build`（资金按价扣除确认）→ 到点环绕基地试 `Place`
-    /// （实体出现收敛进下一阶段）。
+    /// （实体出现收敛进下一阶段）；另含**低电应急补电厂**分支。
     fn tick_build(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
         let order = self.level.build_order();
+        let low_power = obs.economy.power_supply < obs.economy.power_demand;
+        let building_busy = obs.production.iter().any(|q| {
+            q.category == ProductionCategory::Building
+        }) || !obs.pending_placement.is_empty();
+        let in_power_stage = order
+            .get(self.stage)
+            .map(|(item, _, _)| *item == POWER_PLANT)
+            .unwrap_or(false);
+
+        // 低电应急：没有建筑在生产/待放置、当前也不是电厂阶段时，独立补一座电厂。
+        // 不推进 `stage`，不吞掉正常建造序；补完仍低电会下一轮继续补。
+        if self.power_st.is_none() && low_power && !building_busy && !in_power_stage {
+            // 目标在触发时固定：若每 tick 都按「当前计数 +1」，放下一座后
+            // 目标会跟着上移，永远修不完（会无限补电厂）。
+            self.power_need = counts.get(POWER_PLANT).saturating_add(1);
+            self.power_st = Some(BuildStage::fresh());
+        }
+        if let Some(mut st) = self.power_st.take() {
+            let need = self.power_need;
+            let done = self.advance_stage(
+                &mut st, POWER_PLANT, 600, need, obs, counts, out,
+            );
+            if done {
+                self.power_st = None;
+                self.power_need = 0;
+            } else {
+                self.power_st = Some(st);
+                return; // 应急期间暂停正常建造序（建筑队列单槽）
+            }
+        }
+
         if self.stage >= order.len() {
             return;
         }
         let (item, cost, need) = order[self.stage];
-        // 已放置到**需求栋数** → 进下一阶段（阶段状态清零）。
-        if counts.get(item) >= need {
+        let mut st = std::mem::replace(&mut self.st, BuildStage::fresh());
+        let done = self.advance_stage(&mut st, item, cost, need, obs, counts, out);
+        if done {
             self.stage += 1;
             self.st = BuildStage::fresh();
-            return;
+        } else {
+            self.st = st;
+        }
+    }
+
+    /// 推进单个建造阶段（正常建造序 / 低电应急共用）。
+    /// 返回 `true` = 已达到累计 `need` 栋（调用方推进/清空阶段）。
+    fn advance_stage(
+        &mut self,
+        st: &mut BuildStage,
+        item: ItemId,
+        cost: i64,
+        need: u64,
+        obs: &Observation,
+        counts: &Counts,
+        out: &mut Vec<PlayerCommand>,
+    ) -> bool {
+        if counts.get(item) >= need {
+            return true;
         }
         // 生产前置：该席位须有**已完成**建造厂。观察面现在带 `constructing`
         // （MCV 刚部署的施工过渡态），必须排除——否则 Build 会被引擎静默拒、
@@ -287,12 +343,12 @@ impl OfficialBot {
                 .iter()
                 .any(|e| e.owner == obs.you && e.kind == CONYARD && e.constructing.is_none());
         let funds = obs.economy.funds;
-        match (self.st.sent_at, self.st.confirmed) {
+        match (st.sent_at, st.confirmed) {
             (None, _) => {
-                if obs.tick >= self.st.next_action && has_conyard && funds >= cost {
+                if obs.tick >= st.next_action && has_conyard && funds >= cost {
                     out.push(self.cmd(obs.tick, CommandKind::Build { item }));
-                    self.st.sent_at = Some(obs.tick);
-                    self.st.next_action = obs.tick + PROBE_EVERY;
+                    st.sent_at = Some(obs.tick);
+                    st.next_action = obs.tick + PROBE_EVERY;
                 }
             }
             (Some(sent), false) => {
@@ -303,38 +359,39 @@ impl OfficialBot {
                     || pending_now
                     || counts.get(item) >= need;
                 if seen {
-                    self.st.confirmed = true;
+                    st.confirmed = true;
                     if pending_now {
                         // 已完成待放置：下一 tick 就能放，不再等生产完成估算
                         //（估算按 1× 写死，全局 2× 下会白等一整段）。
-                        self.st.ready_est = obs.tick;
+                        st.ready_est = obs.tick;
                     } else {
                         let powered = obs.economy.power_supply >= obs.economy.power_demand;
                         let speed_ticks = (if powered { cost } else { cost * 4 }) as u64;
-                        self.st.ready_est = sent + speed_ticks + EST_MARGIN;
+                        st.ready_est = sent + speed_ticks + EST_MARGIN;
                     }
-                } else if obs.tick >= self.st.next_action {
+                } else if obs.tick >= st.next_action {
                     // 视为被拒（建造厂在建/资金不足）→ 重新探测。
-                    self.st.sent_at = None;
-                    self.st.next_action = obs.tick + PROBE_EVERY;
+                    st.sent_at = None;
+                    st.next_action = obs.tick + PROBE_EVERY;
                 }
             }
             (Some(_), true) => {
-                if self.st.place_attempts >= PLACE_MAX {
+                if st.place_attempts >= PLACE_MAX {
                     // 兜底重来（弱 AI：可能重复入队，可接受）。
-                    self.st = BuildStage::fresh();
-                    self.st.next_action = obs.tick + PROBE_EVERY;
+                    *st = BuildStage::fresh();
+                    st.next_action = obs.tick + PROBE_EVERY;
                 } else if (obs.pending_placement.iter().any(|i| *i == item)
-                    || obs.tick >= self.st.ready_est)
-                    && obs.tick >= self.st.next_action
+                    || obs.tick >= st.ready_est)
+                    && obs.tick >= st.next_action
                 {
                     let at = self.next_cell(self.base_anchor(obs));
                     out.push(self.cmd(obs.tick, CommandKind::Place { item, at }));
-                    self.st.place_attempts += 1;
-                    self.st.next_action = obs.tick + PLACE_EVERY;
+                    st.place_attempts += 1;
+                    st.next_action = obs.tick + PLACE_EVERY;
                 }
             }
         }
+        false
     }
 
     /// 训练：矿车优先（经济底线），其后步兵/载具交替攒队。
@@ -525,6 +582,7 @@ fn grid_of(e: &EntityView) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocol::EconomySummary;
 
     /// 三档都必须在本方建筑需求超过供电前补到足够电厂（弱版也不得长期低电）。
     #[test]
@@ -547,6 +605,84 @@ mod tests {
                 level.id()
             );
         }
+    }
+
+    /// 低电应急：正常建造序已走完、建筑队列空闲时，应独立发 Build 电厂。
+    #[test]
+    fn low_power_rebuilds_power_plant() {
+        let mut bot = OfficialBot::with_level(0, AiLevel::Weak);
+        bot.stage = bot.level.build_order().len();
+        let conyard = EntityView {
+            id: 0,
+            owner: 0,
+            kind: CONYARD,
+            pos_x: 12 * COORD_SCALE,
+            pos_y: 12 * COORD_SCALE,
+            hp: 1000,
+            repairing: false,
+            primary: false,
+            constructing: None,
+        };
+        let obs = Observation {
+            tick: 1000,
+            you: 0,
+            entities: vec![conyard],
+            economy: EconomySummary {
+                funds: 10_000,
+                power_supply: 100,
+                power_demand: 150,
+            },
+            production: Vec::new(),
+            pending_placement: Vec::new(),
+            ore: Vec::new(),
+            spectator_economy: None,
+            end_state: None,
+            delta: None,
+        };
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == POWER_PLANT)),
+            "低电且队列空闲时必须补电厂：{cmds:?}"
+        );
+        assert_eq!(bot.power_need, 1, "应急目标应固定为触发时计数 +1");
+
+        // 补上的电厂落地后供电恢复：应急阶段必须结束，不能把目标跟着上移。
+        let power = EntityView {
+            id: 1,
+            owner: 0,
+            kind: POWER_PLANT,
+            pos_x: 18 * COORD_SCALE,
+            pos_y: 15 * COORD_SCALE,
+            hp: 750,
+            repairing: false,
+            primary: false,
+            constructing: None,
+        };
+        let obs2 = Observation {
+            tick: 1020,
+            you: 0,
+            entities: vec![
+                EntityView { hp: 1000, ..obs.entities[0].clone() },
+                power,
+            ],
+            economy: EconomySummary {
+                funds: 9_000,
+                power_supply: 200,
+                power_demand: 150,
+            },
+            production: Vec::new(),
+            pending_placement: Vec::new(),
+            ore: Vec::new(),
+            spectator_economy: None,
+            end_state: None,
+            delta: None,
+        };
+        let cmds = bot.on_observation(&obs2);
+        assert!(bot.power_st.is_none(), "低电恢复后应急阶段必须结束");
+        assert!(
+            !cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == POWER_PLANT)),
+            "低电恢复后不得继续补电厂：{cmds:?}"
+        );
     }
 
     #[test]
