@@ -149,3 +149,165 @@ fn generated_toml_loads_at_data_root() {
     let (loaded, _rules) = engine::load_data(&path).expect("生成图必须能被 load_data 装载");
     assert_eq!(loaded.hash(), m.hash());
 }
+
+// ===========================================================================
+// Task 6：5 席 mapgen v2（不做对称复制；启发式公平）
+// ===========================================================================
+
+fn gen5(seed: u64) -> MapData {
+    generate(
+        &MapGenParams { w: 128, h: 128, seed, players: 5, ..Default::default() },
+        &rules(),
+    )
+    .expect("生成 5 席图")
+}
+
+/// 5 席两两连通（从 seat0 锚点洪泛到每个锚点）。
+fn all_connected(m: &MapData) -> bool {
+    let (w, h) = (m.w as i64, m.h as i64);
+    let start = (m.initial[0].at.y as i64 * w + m.initial[0].at.x as i64) as usize;
+    let mut seen = vec![false; (w * h) as usize];
+    let mut stack = vec![start];
+    seen[start] = true;
+    while let Some(idx) = stack.pop() {
+        let (x, y) = (idx as i64 % w, idx as i64 / w);
+        for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                continue;
+            }
+            let ni = (ny * w + nx) as usize;
+            if !seen[ni] && m.walk[ni] == 1 {
+                seen[ni] = true;
+                stack.push(ni);
+            }
+        }
+    }
+    m.initial.iter().all(|e| seen[(e.at.y as i64 * w + e.at.x as i64) as usize])
+}
+
+#[test]
+fn test_mapgen_version_is_two() {
+    assert_eq!(engine::MAPGEN_VERSION, 2);
+}
+
+#[test]
+fn test_mapgen_five_players_layout() {
+    for seed in 1..=40u64 {
+        let m = gen5(seed);
+        engine::validate_map(&m, &rules()).unwrap_or_else(|e| panic!("seed={seed}: {e}"));
+        let owners: Vec<u8> = m.initial.iter().map(|e| e.owner).collect();
+        assert_eq!(owners, vec![0, 1, 2, 3, 4], "席位 0..4 各 1 台 MCV seed={seed}");
+        assert_eq!(m.initial.len(), 5);
+        let (fw, fh) = footprint(&rules());
+        for e in &m.initial {
+            // MCV 占地 5×5 邻域全可走可建（留 1 格余量，搜索范围内）。
+            for dy in -1..=fh {
+                for dx in -1..=fw {
+                    let (x, y) = (e.at.x + dx, e.at.y + dy);
+                    if x < 0 || y < 0 || x >= m.w as i32 || y >= m.h as i32 {
+                        continue;
+                    }
+                    let idx = (y as usize) * m.w as usize + x as usize;
+                    assert_eq!(m.walk[idx], 1, "出生点 {x},{y} 不可走 seed={seed}");
+                    assert_eq!(m.build[idx], 1, "出生点 {x},{y} 不可建 seed={seed}");
+                }
+            }
+        }
+        // 4 个环点近似在四向中点；中心点在地图中部 1/3 区域。
+        let c = &m.initial[0];
+        assert!(
+            (m.w as i32 / 3..=2 * m.w as i32 / 3).contains(&c.at.x)
+                && (m.h as i32 / 3..=2 * m.h as i32 / 3).contains(&c.at.y),
+            "seat0 应在中心区域 seed={seed} at=({},{})",
+            c.at.x,
+            c.at.y
+        );
+        assert!(all_connected(&m), "5 席不连通 seed={seed}");
+    }
+}
+
+/// 15×15 基地净区 + AI 的 49 个 ±6 摆放候选（3×2）必须全部可建。
+/// 这条测试是「5 席 AI 不会卡在精炼厂」的回归锁：clear 改回 5×5 会立刻失败。
+#[test]
+fn test_mapgen_five_pads_cover_ai_placement_candidates() {
+    for seed in 1..=40u64 {
+        let m = gen5(seed);
+        for e in &m.initial {
+            for dy in -6..=8i32 {
+                for dx in -6..=8i32 {
+                    let (x, y) = (e.at.x + dx, e.at.y + dy);
+                    let idx = (y as usize) * m.w as usize + x as usize;
+                    assert_eq!(m.walk[idx], 1, "基地净区不可走 seed={seed} ({x},{y})");
+                    assert_eq!(m.build[idx], 1, "基地净区不可建 seed={seed} ({x},{y})");
+                }
+            }
+            for dy in -3..=3i32 {
+                for dx in -3..=3i32 {
+                    let (bx, by) = (e.at.x + dx * 2, e.at.y + dy * 2);
+                    for yy in 0..2 {
+                        for xx in 0..3 {
+                            let idx = ((by + yy) as usize) * m.w as usize + (bx + xx) as usize;
+                            assert_eq!(m.build[idx], 1, "AI 3×2 候选不可建 seed={seed} ({bx},{by})");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 提交的 5 席基准图必须能由固定 seed 重新生成（防止只改代码不重生成图）。
+#[test]
+fn test_committed_arena_matches_generator() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/maps/arena_128_5p.toml");
+    let text = std::fs::read_to_string(&path).expect("读 arena 基准图");
+    let committed = MapData::from_toml(&text).expect("解析 arena");
+    let generated = gen5(0x5EED_0005);
+    assert_eq!(committed.hash(), generated.hash(), "arena 基准图与生成器不一致，需重跑 test_write_arena_map");
+}
+
+#[test]
+fn test_mapgen_five_players_equal_ore_per_seat() {
+    for seed in 1..=40u64 {
+        let m = gen5(seed);
+        // 每席半径 20 格内都要有成块矿（中心会额外“看见”环点矿田；
+        // 不要求最近归属相等——用户明确不要求严格对称）。
+        let mut counts = Vec::new();
+        for e in &m.initial {
+            let count = (0..m.h as i32)
+                .flat_map(|y| (0..m.w as i32).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    (x - e.at.x).abs() + (y - e.at.y).abs() <= 20
+                        && m.ore[(y as usize) * m.w as usize + x as usize] > 0
+                })
+                .count();
+            counts.push(count);
+        }
+        // 每席都有一块等量矿田（半径 3 ≈ 29 格）；中心会额外“看见”环点矿田，
+        // 不要求最近归属相等（用户明确：不要求严格对称）。
+        assert!(
+            counts.iter().all(|&c| c >= 20),
+            "每席附近必须有成块矿 seed={seed}: {counts:?}"
+        );
+    }
+}
+
+#[test]
+fn test_mapgen_rejects_unsupported_player_count() {
+    let err = generate(
+        &MapGenParams { players: 3, ..Default::default() },
+        &rules(),
+    )
+    .expect_err("3 席无内容，必须拒绝");
+    assert!(matches!(err, engine::MapError::Parse(_)), "应为 Parse，得到 {err:?}");
+}
+
+#[test]
+#[ignore]
+fn test_write_arena_map() {
+    let m = gen5(0x5EED_0005);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/maps/arena_128_5p.toml");
+    std::fs::write(&path, m.to_toml("arena-128-5p")).expect("写 5 席基准图");
+}

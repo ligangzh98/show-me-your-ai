@@ -28,6 +28,7 @@ fn meta() -> LogMeta {
         tick_hz: 20,
         coord_scale: 1024,
         unit_table_version: 1,
+        teams: Vec::new(),
         log_format: LOG_FORMAT,
     }
 }
@@ -169,8 +170,8 @@ fn test_log_format_version_gate() {
     let path = log_path("format_gate_tamper");
     run_and_log(&path, 2);
     let content = fs::read_to_string(&path).unwrap();
-    let tampered = content.replacen("\"log_format\":2", "\"log_format\":1", 1);
-    assert_ne!(tampered, content, "前提：头部必须含 \"log_format\":2");
+    let tampered = content.replacen("\"log_format\":3", "\"log_format\":1", 1);
+    assert_ne!(tampered, content, "前提：头部必须含 \"log_format\":3");
     fs::write(&path, &tampered).unwrap();
     match CommandLog::open(&path, &meta()) {
         Err(LogError::VersionMismatch) => {}
@@ -178,7 +179,7 @@ fn test_log_format_version_gate() {
     }
 
     // ② 删键 → MissingField("log_format")（既有缺键语义，不得误报）。
-    let deleted = content.replacen(",\"log_format\":2", "", 1);
+    let deleted = content.replacen(",\"log_format\":3", "", 1);
     assert_ne!(deleted, content, "前提：log_format 应为头部末字段（按 ,\"log_format\":N 定位）");
     fs::write(&path, &deleted).unwrap();
     match CommandLog::open(&path, &meta()) {

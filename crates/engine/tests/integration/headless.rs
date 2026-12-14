@@ -53,10 +53,10 @@ fn test_m0_headless_engine_echo() {
 
     // 三件套 ①：同 seed 两跑逐 tick 哈希一致（两跑日志分别落盘）。
     let path_a = log_path("m0_echo_a");
-    let sum_a = run_headless(cfg, SEED, ticks, &path_a, echo_seats(), m0_map(), m0_rules())
+    let sum_a = run_headless(cfg, SEED, ticks, &path_a, echo_seats(), m0_map(), m0_rules(), engine::TeamAssignment::default())
         .expect("第一跑不应失败");
     let path_b = log_path("m0_echo_b");
-    let sum_b = run_headless(cfg, SEED, ticks, &path_b, echo_seats(), m0_map(), m0_rules())
+    let sum_b = run_headless(cfg, SEED, ticks, &path_b, echo_seats(), m0_map(), m0_rules(), engine::TeamAssignment::default())
         .expect("第二跑不应失败");
     assert_eq!(sum_a.hashes.len(), ticks as usize, "逐 tick 哈希齐套");
     assert_eq!(sum_a.hashes, sum_b.hashes, "同 seed 两跑必须逐 tick 哈希一致");
@@ -163,6 +163,9 @@ fn test_echo_bot_seq_strictly_increasing() {
         spectator_economy: None,
         end_state: None,
         delta: None,
+        allies: vec![],
+        alive_players: vec![],
+        eliminated: vec![],
     };
     let seqs: Vec<u64> = (0..3)
         .map(|_| {
@@ -173,4 +176,33 @@ fn test_echo_bot_seq_strictly_increasing() {
         })
         .collect();
     assert_eq!(seqs, vec![1, 2, 3], "seq 严格递增");
+}
+
+/// 5 席图 + 5 个 echo 会话：宿主能开局、日志头带队伍、逐 tick 哈希齐套。
+#[test]
+fn test_headless_five_seats_runs_and_meta_has_teams() {
+    use engine::{load_data, TeamAssignment};
+    use std::path::Path;
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/maps/arena_128_5p.toml");
+    let (map, rules) = load_data(&path).expect("加载 5 席基准图");
+    let seats: Vec<(Session, Box<dyn HeadlessBot>)> = (0..5u8)
+        .map(|s| (Session::bot_player(s), Box::new(EchoBot::new(s)) as Box<dyn HeadlessBot>))
+        .collect();
+    let teams = TeamAssignment::ffa(5);
+    let out = log_path("five_seats");
+    let summary = run_headless(
+        EngineConfig::default(),
+        SEED,
+        20,
+        &out,
+        seats,
+        map,
+        rules,
+        teams,
+    )
+    .expect("5 席无头对局不应失败");
+    assert_eq!(summary.meta.teams, vec![0, 1, 2, 3, 4], "日志头必须带队伍配置");
+    assert_eq!(summary.hashes.len(), 20, "逐 tick 哈希齐套");
+    let _ = std::fs::remove_file(&out);
 }

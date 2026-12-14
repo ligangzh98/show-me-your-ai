@@ -51,6 +51,23 @@ pub fn cell_at(pos_x: Fixed, pos_y: Fixed) -> GridPos {
     }
 }
 
+/// 5 席性能缓存（**派生状态**，不入世界哈希）：每条 leg 的 A* 只算一次。
+/// 回放从 tick 0 重建，缓存序列与原局一致；1v1 仍走无缓存路径。
+#[derive(Default, Debug)]
+pub struct MoveCache {
+    legs: std::collections::BTreeMap<u64, CachedLeg>,
+}
+
+#[derive(Debug)]
+struct CachedLeg {
+    target: GridPos,
+    /// 路点锚点（`find_path` 第 2 格起；`path.len()==1` 时 = 目标锚点）。
+    waypoints: Vec<(i64, i64)>,
+    next: usize,
+    /// 不可达负缓存：`world.tick < retry_at` 前不再尝试 A*（防止失败重算吃预算）。
+    retry_at: u64,
+}
+
 /// 逐 tick 移动步进（模拟步进阶段调用；语义契约见模块文档）。
 pub fn step_movement(world: &mut WorldState, rules: &Ruleset) {
     // 按 EntityId 升序（BTreeMap 键序）逐实体独立积分——顺序写死。
@@ -67,49 +84,179 @@ pub fn step_movement(world: &mut WorldState, rules: &Ruleset) {
     }
 }
 
-/// 单实体推进（不可达/0 速/无规则条目 = 零效果）。
+/// 带路径缓存的移动步进（多席位性能路径；1v1 仍用 [`step_movement`]）。
+///
+/// 复用条件：目标格不变、路点未走完、下一路点未被新建建筑挡住；否则从当前格
+/// 重算一次 A*。缓存是派生状态（不入世界哈希），确定性由「同世界/同目标 →
+/// 同路径」保证；回放从 tick 0 重建，行为一致。
+pub fn step_movement_with_cache(
+    world: &mut WorldState,
+    rules: &Ruleset,
+    cache: &mut MoveCache,
+) {
+    // 每 tick 最多重算多少条 A*（把换目标时的 250 条重算摊到多 tick，
+    // 避免 0.5s 级卡顿；固定预算 + 升序处理 = 确定性）。
+    const MAX_REPATHS_PER_TICK: usize = 8;
+    let mut repaths_left = MAX_REPATHS_PER_TICK;
+    let ids: Vec<u64> = world
+        .entities
+        .values()
+        .filter(|e| e.move_target.is_some())
+        .map(|e| e.id)
+        .collect();
+    let blocked = crate::move_::path::building_cells(world, rules);
+    for id in ids {
+        let Some((speed, target)) = speed_target(world, rules, id) else {
+            cache.legs.remove(&id);
+            continue;
+        };
+        if speed <= 0 {
+            cache.legs.remove(&id);
+            continue;
+        }
+        let (tx, ty) = (i64::from(target.x) * COORD_SCALE, i64::from(target.y) * COORD_SCALE);
+        let (px, py) = {
+            let e = &world.entities[&id];
+            (e.pos_x.0, e.pos_y.0)
+        };
+        if px == tx && py == ty {
+            arrive(world, id);
+            cache.legs.remove(&id);
+            continue;
+        }
+        let cur = cell_at(Fixed(px), Fixed(py));
+        let needs_recompute = match cache.legs.get(&id) {
+            Some(leg) => {
+                leg.target != target
+                    || leg.next >= leg.waypoints.len()
+                    || leg
+                        .waypoints
+                        .get(leg.next)
+                        .map(|&(wx, wy)| {
+                            blocked.contains(&(
+                                (wx / COORD_SCALE) as i32,
+                                (wy / COORD_SCALE) as i32,
+                            ))
+                        })
+                        .unwrap_or(true)
+            }
+            None => true,
+        };
+        // 不可达负缓存未到期：本 tick 不再重试（不吃预算）。
+        if let Some(leg) = cache.legs.get(&id) {
+            if leg.target == target && leg.waypoints.is_empty() && world.tick < leg.retry_at {
+                continue;
+            }
+        }
+        if needs_recompute {
+            if repaths_left == 0 {
+                continue; // 本 tick 预算用完：保留目标，下一 tick 再算/再走
+            }
+            let waypoints = match crate::move_::path::find_path_blocked(
+                &world.map, cur, target, &blocked,
+            ) {
+                None => {
+                    // 失败不占预算；负缓存 20 tick 后重试（单位原地等待）。
+                    cache.legs.insert(
+                        id,
+                        CachedLeg {
+                            target,
+                            waypoints: Vec::new(),
+                            next: 0,
+                            retry_at: world.tick.saturating_add(20),
+                        },
+                    );
+                    continue;
+                }
+                Some(p) if p.len() >= 2 => p[1..]
+                    .iter()
+                    .map(|g| (i64::from(g.x) * COORD_SCALE, i64::from(g.y) * COORD_SCALE))
+                    .collect(),
+                Some(_) => vec![(tx, ty)],
+            };
+            repaths_left -= 1;
+            cache.legs.insert(
+                id,
+                CachedLeg { target, waypoints, next: 0, retry_at: 0 },
+            );
+        }
+        let mut leg = cache.legs.remove(&id).expect("刚插入/已有缓存");
+        leg.next = advance_along(world, id, speed, target, &leg.waypoints, leg.next);
+        let arrived = world.entities.get(&id).map_or(true, |e| e.move_target.is_none());
+        if !arrived {
+            cache.legs.insert(id, leg);
+        }
+    }
+    cache.legs.retain(|id, _| world.entities.contains_key(id));
+}
+
+/// 单实体推进（不可达/0 速/无规则条目 = 零效果；无缓存版本）。
 fn step_entity(
     world: &mut WorldState,
     rules: &Ruleset,
     id: u64,
     blocked: &std::collections::BTreeSet<(i32, i32)>,
 ) {
-    let (speed, target, mut px, mut py, mut remainder, mut path_param) = {
-        let e = &world.entities[&id];
-        let Some(target) = e.move_target.clone() else { return };
-        let Some(def) = rules.items.get(&e.kind) else { return };
-        if def.speed <= 0 {
-            return; // 0 速 = 不可动（建筑/静止）：目标保留、零效果
-        }
-        (def.speed, target, e.pos_x.0, e.pos_y.0, e.move_int.remainder.0, e.move_int.path_param)
-    };
-
-    // 目标格锚点（格坐标 × COORD_SCALE，同 map.rs 锚点口径）。
+    let Some((speed, target)) = speed_target(world, rules, id) else { return };
+    if speed <= 0 {
+        return; // 0 速 = 不可动（建筑/静止）：目标保留、零效果
+    }
     let (tx, ty) = (i64::from(target.x) * COORD_SCALE, i64::from(target.y) * COORD_SCALE);
+    let (px, py) = {
+        let e = &world.entities[&id];
+        (e.pos_x.0, e.pos_y.0)
+    };
     if px == tx && py == ty {
         arrive(world, id);
         return;
     }
-
-    // 路点序列 = find_path 结果第 2 格起的锚点（已在目标格内时 = 目标锚点）。
     let cur = cell_at(Fixed(px), Fixed(py));
-    let wlist: Vec<(i64, i64)> = match crate::move_::path::find_path_blocked(&world.map, cur, target, blocked) {
-        None => return, // 不可达：原地不动、目标保留（每 tick 重算）
-        Some(p) if p.len() >= 2 => p[1..]
-            .iter()
-            .map(|g| (i64::from(g.x) * COORD_SCALE, i64::from(g.y) * COORD_SCALE))
-            .collect(),
-        Some(_) => vec![(tx, ty)],
+    let wlist: Vec<(i64, i64)> =
+        match crate::move_::path::find_path_blocked(&world.map, cur, target, blocked) {
+            None => return, // 不可达：原地不动、目标保留（每 tick 重算）
+            Some(p) if p.len() >= 2 => p[1..]
+                .iter()
+                .map(|g| (i64::from(g.x) * COORD_SCALE, i64::from(g.y) * COORD_SCALE))
+                .collect(),
+            Some(_) => vec![(tx, ty)],
+        };
+    advance_along(world, id, speed, target, &wlist, 0);
+}
+
+/// 读取（速度, 目标）；无 move_target/条目缺失/0 速 → `None` 或 speed=0。
+fn speed_target(world: &WorldState, rules: &Ruleset, id: u64) -> Option<(i64, GridPos)> {
+    let e = world.entities.get(&id)?;
+    let target = e.move_target.clone()?;
+    let def = rules.items.get(&e.kind)?;
+    Some((def.speed, target))
+}
+
+/// 沿路点推进；返回下一个待走路点下标（到达/耗尽时返回 `>= wlist.len()`）。
+fn advance_along(
+    world: &mut WorldState,
+    id: u64,
+    speed: i64,
+    target: GridPos,
+    wlist: &[(i64, i64)],
+    mut widx: usize,
+) -> usize {
+    let (mut px, mut py, mut remainder, mut path_param) = {
+        let e = &world.entities[&id];
+        (e.pos_x.0, e.pos_y.0, e.move_int.remainder.0, e.move_int.path_param)
     };
+    let (tx, ty) = (i64::from(target.x) * COORD_SCALE, i64::from(target.y) * COORD_SCALE);
+    if px == tx && py == ty {
+        arrive(world, id);
+        return wlist.len();
+    }
 
     // 已在首路点（pos == 路点锚点）：跳过（消费 0）。
-    let mut widx = 0;
     while widx < wlist.len() && (px, py) == wlist[widx] {
         widx += 1;
     }
     if widx >= wlist.len() {
         // 路点耗尽仍非目标（防御分支）：不动。
-        return;
+        return widx;
     }
 
     // 每 tick 位移：acc = speed·unit + remainder（亚单位）；delta = trunc(acc/COORD_SCALE)；
@@ -156,9 +303,10 @@ fn step_entity(
         remainder = remainder.saturating_add((left * COORD_SCALE) as i64);
         write_integrator(world, id, px, py, 0, remainder);
         set_move_target_none(world, id);
-        return;
+        return wlist.len();
     }
     write_integrator(world, id, px, py, path_param, remainder);
+    widx
 }
 
 /// 到达：清移动目标、清 leg 进度；积余在 [`step_entity`] 写回后保留。

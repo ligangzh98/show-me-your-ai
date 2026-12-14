@@ -212,6 +212,9 @@ mod tests {
             spectator_economy: None,
             end_state: None,
             delta: None,
+            allies: Vec::new(),
+            alive_players: Vec::new(),
+            eliminated: Vec::new(),
         }
     }
 

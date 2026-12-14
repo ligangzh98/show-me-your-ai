@@ -45,8 +45,10 @@
 
 pub mod decision_table;
 pub mod rout;
+pub mod update;
 
 pub use decision_table::{evaluate, timeout_score};
+pub use update::{destroy_seat, update};
 pub use rout::has_build_means;
 
 use std::collections::BTreeMap;

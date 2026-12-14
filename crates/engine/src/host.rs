@@ -37,6 +37,7 @@ use crate::log::{CommandLog, LogError, LogMeta};
 use crate::map::{MapData, MapError};
 use crate::ruleset::{Ruleset, RulesetError};
 use crate::session::Session;
+use crate::teams::TeamAssignment;
 
 /// 引擎版本（握手与日志头 `engine_version` 同一口径）。
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -82,13 +83,20 @@ pub fn m0_meta(seed: u64, cfg: &EngineConfig) -> LogMeta {
         tick_hz: cfg.tick_hz,
         coord_scale: protocol::COORD_SCALE as u32,
         unit_table_version: crate::log::UNIT_TABLE_VERSION,
+        teams: Vec::new(),
         log_format: crate::log::LOG_FORMAT,
     }
 }
 
 /// 对局日志头元数据（**真哈希**口径）：`ruleset_hash` = [`Ruleset::hash`]、
 /// `map_hash` = [`MapData::hash`]；`log_format` = [`crate::log::LOG_FORMAT`]。
-pub fn game_meta(seed: u64, cfg: &EngineConfig, map: &MapData, rules: &Ruleset) -> LogMeta {
+pub fn game_meta(
+    seed: u64,
+    cfg: &EngineConfig,
+    map: &MapData,
+    rules: &Ruleset,
+    teams: &TeamAssignment,
+) -> LogMeta {
     LogMeta {
         seed,
         engine_version: ENGINE_VERSION.to_string(),
@@ -97,6 +105,7 @@ pub fn game_meta(seed: u64, cfg: &EngineConfig, map: &MapData, rules: &Ruleset) 
         tick_hz: cfg.tick_hz,
         coord_scale: protocol::COORD_SCALE as u32,
         unit_table_version: crate::log::UNIT_TABLE_VERSION,
+        teams: teams.as_slice().to_vec(),
         log_format: crate::log::LOG_FORMAT,
     }
 }
@@ -193,6 +202,16 @@ pub struct RunSummary {
     /// 终局裁决（③ 唯一评估点产物；[`crate::verdict`]——席位败因齐套裁决 /
     /// 软超时计分，`None` = 未终局）。
     pub end_state: Option<crate::EndState>,
+    /// 每 tick 主体耗时统计（TCP 宿主；`None` = 无头宿主未采样）。
+    pub step: Option<StepStats>,
+}
+
+/// 每 tick 主体耗时（step + 推帧 + 日志 + 哈希），毫秒；性能闸门用。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepStats {
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
 }
 
 /// 观察生产帧（观察管线唯一交付路径）：[`Engine::observation`]（Task 18 过滤
@@ -226,9 +245,11 @@ pub fn run_headless(
     bots: Vec<(Session, Box<dyn HeadlessBot>)>,
     map: MapData,
     rules: Ruleset,
+    teams: TeamAssignment,
 ) -> Result<RunSummary, HostError> {
-    let mut engine = Engine::new(cfg, seed, map.clone(), rules.clone()).map_err(HostError::Init)?;
-    let meta = game_meta(seed, &cfg, &map, &rules);
+    let mut engine = Engine::new_with_teams(cfg, seed, map.clone(), rules.clone(), teams.clone())
+        .map_err(HostError::Init)?;
+    let meta = game_meta(seed, &cfg, &map, &rules, &teams);
     let mut log =
         CommandLog::create(log_path, &meta).map_err(|e| HostError::Log(LogError::Io(e)))?;
 
@@ -287,5 +308,6 @@ pub fn run_headless(
         hashes,
         meta,
         end_state: engine.end_state().cloned(),
+        step: None,
     })
 }

@@ -54,6 +54,7 @@ use protocol::{EntityId, Fixed, PlayerId};
 use crate::move_::cell_at;
 use crate::ruleset::{Ruleset, DEFAULT_ARMOR_PERMILLE};
 use crate::state::WorldState;
+use crate::teams::TeamAssignment;
 
 /// 伤害定点结算（**统一定点乘除**单点）：`damage × armor_permille / 1000`，
 /// trunc 向零（[`Fixed::mul_pct_trunc`] 同规：i128 中间值、溢出饱和 + 溢出事件）。
@@ -101,8 +102,18 @@ pub fn apply_damage(world: &mut WorldState, rules: &Ruleset, id: EntityId, dmg: 
 /// 逐 tick 战斗结算（模拟步进阶段调用、**先于** [`crate::move_::step_movement`]；
 /// 语义契约见模块文档）。
 pub fn tick_combat(world: &mut WorldState, rules: &Ruleset) {
+    tick_combat_with_teams(world, rules, &TeamAssignment::ffa(world.players.len()));
+}
+
+/// 队伍感知的战斗结算：同队实体既不被自动索敌，也不吃队友的「顺手还击」。
+/// 规则与 [`tick_combat`] 完全一致，只是敌我判定从 `owner` 换成 `teams.same_team`。
+pub fn tick_combat_with_teams(
+    world: &mut WorldState,
+    rules: &Ruleset,
+    teams: &TeamAssignment,
+) {
     // ① 守备自动索敌（只给「空闲且有武器」的实体挂目标；显式目标不覆盖）。
-    acquire_targets(world, rules);
+    acquire_targets(world, rules, teams);
     // ② 按 EntityId 升序（BTreeMap 键序）逐实体结算——顺序写死。
     let ids: Vec<EntityId> = world
         .entities
@@ -114,7 +125,7 @@ pub fn tick_combat(world: &mut WorldState, rules: &Ruleset) {
     // 先被击毁的单位本 tick 的还击仍然生效（不产生席位/ id 先手优势）。
     let mut shots: Vec<(EntityId, i64)> = Vec::new();
     for id in ids {
-        if let Some((target, dmg)) = engage(world, rules, id) {
+        if let Some((target, dmg)) = engage(world, rules, id, teams) {
             shots.push((target, dmg));
         }
     }
@@ -135,11 +146,12 @@ fn nearest_target_in_range(
     from: protocol::GridPos,
     range: i64,
     ordered: EntityId,
+    teams: &TeamAssignment,
 ) -> Option<(EntityId, i64)> {
     let owner = world.entities.get(&shooter)?.owner;
     let mut best: Option<(i64, u8, EntityId, i64)> = None;
     for e in world.entities.values() {
-        if e.id == shooter || (e.owner == owner && e.id != ordered) {
+        if e.id == shooter || (teams.same_team(e.owner, owner) && e.id != ordered) {
             continue;
         }
         let c = cell_at(e.pos_x, e.pos_y);
@@ -171,7 +183,7 @@ fn nearest_target_in_range(
 /// 守备自动索敌（每 tick 在 [`tick_combat`] 开头、按 `EntityId` 升序）：
 /// 只处理「有武器 + 无攻击目标 + 无移动指令」的实体；锁定射程内最近敌方实体。
 /// 射程外不锁定（守备单位不追击，见 [`engage`] 的 out-of-range 分支）。
-fn acquire_targets(world: &mut WorldState, rules: &Ruleset) {
+fn acquire_targets(world: &mut WorldState, rules: &Ruleset, teams: &TeamAssignment) {
     // 目标快照（id, owner, 格）：BTreeMap 自然序，tie-break 用最小 id。
     let targets: Vec<(EntityId, PlayerId, protocol::GridPos)> = world
         .entities
@@ -193,7 +205,7 @@ fn acquire_targets(world: &mut WorldState, rules: &Ruleset) {
         let radius = weapon.range;
         let mut best: Option<(i64, EntityId)> = None;
         for (tid, owner, tc) in &targets {
-            if *owner == e.owner {
+            if teams.same_team(*owner, e.owner) {
                 continue;
             }
             let tid = *tid;
@@ -222,7 +234,12 @@ fn acquire_targets(world: &mut WorldState, rules: &Ruleset) {
 }
 
 /// 单实体交战步进（模块契约的单实体展开；实体/目标已亡 → 零效果）。
-fn engage(world: &mut WorldState, rules: &Ruleset, id: EntityId) -> Option<(EntityId, i64)> {
+fn engage(
+    world: &mut WorldState,
+    rules: &Ruleset,
+    id: EntityId,
+    teams: &TeamAssignment,
+) -> Option<(EntityId, i64)> {
     // 取交战快照（目标/冷却/武器/位置）。无武器/条目缺失 = 不能交战（v1：清目标）。
     let (target_id, mut cooldown, weapon, ax, ay) = {
         let Some(e) = world.entities.get(&id) else { return None };
@@ -251,7 +268,7 @@ fn engage(world: &mut WorldState, rules: &Ruleset, id: EntityId) -> Option<(Enti
     // 先站桩打眼前的，原攻击目标保持不变；打不着了再继续追击原目标。
     let ac = cell_at(ax, ay);
     if let Some((opp, opp_armor)) =
-        nearest_target_in_range(world, rules, id, ac, weapon.range, target_id)
+        nearest_target_in_range(world, rules, id, ac, weapon.range, target_id, teams)
     {
         hold(world, id);
         let mut shot = None;

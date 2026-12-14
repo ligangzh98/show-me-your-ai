@@ -126,6 +126,12 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
     log = d / "match.ndjson"
     meta = d / "match.handshake.json"
     port = free_port()
+    if args.players == 2:
+        teams_csv = "0,1"
+    elif args.mode == "1v4":
+        teams_csv = "0,1,1,1,1"
+    else:
+        teams_csv = "0,1,2,3,4"
     host = spec = None
     bots: list[subprocess.Popen] = []
     handles = []
@@ -142,10 +148,12 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
         host = spawn_tracked(
             [
                 str(BIN / "tcp_host"), "--listen", "127.0.0.1:%d" % port,
-                "--seats", "2", "--seed", str(seed), "--ticks", str(args.ticks),
+                "--seats", str(args.players), "--teams", teams_csv,
+                "--seed", str(seed), "--ticks", str(args.ticks),
                 "--log", str(log), "--map", str(map_path),
             ]
-            + (["--speed", str(args.speed)] if args.speed > 0 else ["--fast"]),
+            + (["--speed", str(args.speed)] if args.speed > 0 else ["--fast"])
+            + (["--stats"] if args.stats else []),
             "host.log",
         )
 
@@ -177,8 +185,8 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
             "spectate.log",
         )
 
-        for slot in (0, 1):
-            if slot == 1 and args.opponent == "python":
+        for slot in range(args.players):
+            if args.players == 2 and slot == 1 and args.opponent == "python":
                 cmd = [
                     sys.executable,
                     str(ROOT / "bots/examples/python_miner/main.py"),
@@ -199,6 +207,7 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
                     "--slot", str(slot),
                     "--map", str(map_path),
                     "--level", level,
+                    "--teams", teams_csv,
                 ]
                 name = "official%d.log" % slot
             bots.append(spawn_tracked(cmd, name))
@@ -249,7 +258,11 @@ def main() -> int:
     )
     ap.add_argument("--seeds", nargs="+", type=int, required=True, help="对局种子（每局一个）")
     ap.add_argument("--ticks", type=int, default=24000, help="宿主 tick 上限（默认 24000）")
-    ap.add_argument("--map", default="field_96", help="data/maps/<name>.toml 的 name")
+    ap.add_argument("--players", type=int, choices=(2, 5), default=2,
+                    help="席位数（2 或 5；5 默认用 arena_128_5p）")
+    ap.add_argument("--mode", choices=["ffa", "1v4"], default="ffa",
+                    help="5 席模式：自由混战 / 1v4（4 个 AI 同队）")
+    ap.add_argument("--map", default="", help="data/maps/<name>.toml 的 name（缺省按席位数选）")
     ap.add_argument("--tag", default="batch", help="输出目录前缀")
     ap.add_argument("--jobs", type=int, default=4, help="并发局数（默认 4）")
     ap.add_argument("--timeout", type=float, default=240.0, help="单局宿主超时秒数")
@@ -266,9 +279,12 @@ def main() -> int:
                     help="只覆盖席位 1 等级（跨档对比用）")
     ap.add_argument("--out-dir", type=pathlib.Path, default=DEFAULT_OUT,
                     help="输出根目录（默认 out/analysis）")
+    ap.add_argument("--stats", action="store_true", help="宿主打印每 tick p50/p95/max 耗时")
     ap.add_argument("--no-build", action="store_true", help="跳过 cargo build（假定已构建）")
     args = ap.parse_args()
 
+    if not args.map:
+        args.map = "arena_128_5p" if args.players == 5 else "field_96"
     map_path = ROOT / "data" / "maps" / (args.map + ".toml")
     if not map_path.exists():
         print("地图不存在: %s" % map_path, file=sys.stderr)
@@ -298,8 +314,8 @@ def main() -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     map_size = read_map_size(map_path)
     jobs = max(1, min(args.jobs, len(args.seeds)))
-    print("[batch] seeds=%s jobs=%d map=%s speed=%s level=%s%s" % (
-        args.seeds, jobs, args.map,
+    print("[batch] seeds=%s jobs=%d players=%d mode=%s map=%s speed=%s level=%s%s" % (
+        args.seeds, jobs, args.players, args.mode, args.map,
         "fast" if args.speed <= 0 else ("%gx" % args.speed),
         args.level, (" (l0=%s l1=%s)" % (args.level0, args.level1)
                      if args.level0 or args.level1 else ""),

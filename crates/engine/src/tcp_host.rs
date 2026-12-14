@@ -73,6 +73,7 @@ use crate::intake::SubmitError;
 use crate::log::CommandLog;
 use crate::ruleset::Ruleset;
 use crate::session::Session;
+use crate::teams::TeamAssignment;
 
 /// 握手行读超时（未认证对端不可信；超时即拒连，不拖住 accept 循环）。
 pub const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -236,9 +237,11 @@ pub fn run_tcp_host(
     speed: f32,
     map: crate::map::MapData,
     rules: Ruleset,
+    teams: TeamAssignment,
 ) -> Result<RunSummary, HostError> {
-    let mut engine = Engine::new(cfg, seed, map.clone(), rules.clone()).map_err(HostError::Init)?;
-    let meta = game_meta(seed, &cfg, &map, &rules);
+    let mut engine = Engine::new_with_teams(cfg, seed, map.clone(), rules.clone(), teams.clone())
+        .map_err(HostError::Init)?;
+    let meta = game_meta(seed, &cfg, &map, &rules, &teams);
     let mut log = CommandLog::create(log_path, &meta).map_err(HostError::Io)?;
     let initial_ore: u64 = map.ore.iter().map(|&v| u64::from(v)).sum();
 
@@ -278,7 +281,7 @@ pub fn run_tcp_host(
                     let _ = stream.shutdown(Shutdown::Both);
                     continue;
                 }
-                match prepare_connection(stream, seats, &map, &rules, true) {
+                match prepare_connection(stream, seats, &map, &rules, &teams, true) {
                     Ok(prepared) => {
                         let slot = prepared.session.slot;
                         if seat_v.iter().any(|s| s.session.slot == slot) {
@@ -327,12 +330,14 @@ pub fn run_tcp_host(
         seats,
         map.clone(),
         rules.clone(),
+        teams.clone(),
         spec_tx,
         shutdown.clone(),
     );
 
     let tick_len_ms = 1000 / u64::from(cfg.tick_hz);
     let mut hashes = Vec::with_capacity(ticks as usize);
+    let mut step_ms: Vec<f64> = Vec::with_capacity(ticks as usize);
     let mut kicked: BTreeSet<PlayerId> = BTreeSet::new();
     let start = Instant::now();
     // **动态倍速**（游戏速度）：初值 = `--speed`，运行期由 `SetSpeed` 指令改写。
@@ -434,12 +439,14 @@ pub fn run_tcp_host(
                 }
             }
         }
+        let tick_start = Instant::now();
         engine.step();
         // 推帧（宿主生产者口径；踢掉的席位不再收帧）。
         push_frames(&engine, seat_v.iter().map(|s| &s.session), &kicked);
         let rec = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
         log.append_tick(rec).map_err(HostError::Io)?;
         hashes.push(engine.state_hash());
+        step_ms.push(tick_start.elapsed().as_secs_f64() * 1000.0);
         ran = t + 1;
 
         if engine.end_state().is_some() {
@@ -503,11 +510,13 @@ pub fn run_tcp_host(
     println!(
         "[host] 矿量: 初始 {initial_ore} 剩余 {remaining_ore}（默认不再生，成功标准 7）"
     );
+    let step = step_stats(&mut step_ms);
     Ok(RunSummary {
         ticks: ran,
         hashes,
         meta,
         end_state: engine.end_state().cloned(),
+        step,
     })
 }
 
@@ -520,6 +529,7 @@ fn prepare_connection(
     seats: u8,
     map: &crate::map::MapData,
     rules: &Ruleset,
+    teams: &TeamAssignment,
     allow_players: bool,
 ) -> Result<Prepared, (String, TcpStream)> {
     // 写超时覆盖握手回执与后续全部观察帧（对端不读 → 2s 内报错返回）。
@@ -533,7 +543,7 @@ fn prepare_connection(
         Ok(s) => BufReader::new(s),
         Err(e) => return Err((format!("复制读句柄失败: {e}"), stream)),
     };
-    let session = match read_client_handshake(&mut reader, seats, map, rules) {
+    let session = match read_client_handshake(&mut reader, seats, map, rules, teams) {
         Ok(s) => s,
         Err(e) => return Err((e.to_string(), stream)),
     };
@@ -549,6 +559,7 @@ fn prepare_connection(
         hp_scale: HP_SCALE as u32,
         money_scale: MONEY_SCALE as u32,
         tick_hz: rules.tick_hz,
+        teams: teams.as_slice().to_vec(),
         slot: session.slot,
         role: session.role.clone(),
     };
@@ -600,6 +611,7 @@ fn spawn_spectator_acceptor(
     seats: u8,
     map: crate::map::MapData,
     rules: Ruleset,
+    teams: TeamAssignment,
     tx: Sender<Prepared>,
     shutdown: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
@@ -612,7 +624,7 @@ fn spawn_spectator_acceptor(
                         let _ = stream.shutdown(Shutdown::Both);
                         continue;
                     }
-                    match prepare_connection(stream, seats, &map, &rules, false) {
+                    match prepare_connection(stream, seats, &map, &rules, &teams, false) {
                         Ok(prepared) => {
                             if tx.send(prepared).is_err() {
                                 return;
@@ -647,13 +659,14 @@ fn read_client_handshake(
     seats: u8,
     map: &crate::map::MapData,
     rules: &Ruleset,
+    teams: &TeamAssignment,
 ) -> Result<Session, HostError> {
     let line = read_line_limited(reader, MAX_LINE_BYTES)
         .map_err(|e| HostError::Wire(format!("握手读失败（超时/超长/IO）: {e}")))?
         .ok_or_else(|| HostError::Wire("对端未发握手即关闭".to_string()))?;
     let remote: Handshake = serde_json::from_str(line.trim_end_matches(['\n', '\r']))
         .map_err(|e| HostError::Wire(format!("握手解析失败: {e}")))?;
-    validate_client_handshake(&remote, seats, map, rules)
+    validate_client_handshake(&remote, seats, map, rules, teams)
 }
 
 /// 有界读一行（不含无界 `read_line` 的内存风险）：最多 [`MAX_LINE_BYTES`]，
@@ -719,6 +732,7 @@ fn validate_client_handshake(
     seats: u8,
     map: &crate::map::MapData,
     rules: &Ruleset,
+    teams: &TeamAssignment,
 ) -> Result<Session, HostError> {
     let session = match remote.role {
         Role::Player => {
@@ -751,6 +765,7 @@ fn validate_client_handshake(
         hp_scale: HP_SCALE as u32,
         money_scale: MONEY_SCALE as u32,
         tick_hz: rules.tick_hz,
+        teams: teams.as_slice().to_vec(),
         slot: remote.slot,
         role: remote.role.clone(),
     };
@@ -844,6 +859,23 @@ fn spawn_reader(
     })
 }
 
+/// 排序取 p50/p95/max（毫秒）。
+fn step_stats(samples: &mut [f64]) -> Option<crate::host::StepStats> {
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let at = |q: f64| {
+        let idx = ((samples.len() as f64 - 1.0) * q).round() as usize;
+        samples[idx]
+    };
+    Some(crate::host::StepStats {
+        p50_ms: at(0.50),
+        p95_ms: at(0.95),
+        max_ms: *samples.last().unwrap_or(&0.0),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,6 +894,7 @@ mod tests {
             hp_scale: HP_SCALE as u32,
             money_scale: MONEY_SCALE as u32,
             tick_hz: rules.tick_hz,
+            teams: Vec::new(),
             slot,
             role: Role::Player,
         }
@@ -881,7 +914,7 @@ mod tests {
         let map = m0_map();
         let rules = m0_rules();
         for slot in [2u8, 3, 255] {
-            let err = validate_client_handshake(&valid_handshake(slot), 2, &map, &rules)
+            let err = validate_client_handshake(&valid_handshake(slot), 2, &map, &rules, &TeamAssignment::default())
                 .expect_err("越界席位必须拒连");
             match err {
                 HostError::Wire(msg) => {
@@ -892,7 +925,7 @@ mod tests {
             }
         }
         // seats = 1 → 唯一合法席位是 0；slot 1 即越界。
-        assert!(validate_client_handshake(&valid_handshake(1), 1, &map, &rules).is_err());
+        assert!(validate_client_handshake(&valid_handshake(1), 1, &map, &rules, &TeamAssignment::default()).is_err());
     }
 
     /// 合法区间（0..seats）放行，返回同席位 Player 会话（边界 seats-1 不误拒）。
@@ -901,7 +934,7 @@ mod tests {
         let map = m0_map();
         let rules = m0_rules();
         for slot in [0u8, 1] {
-            let session = validate_client_handshake(&valid_handshake(slot), 2, &map, &rules)
+            let session = validate_client_handshake(&valid_handshake(slot), 2, &map, &rules, &TeamAssignment::default())
                 .expect("区间内席位应通过");
             assert_eq!(session.slot, slot);
             assert_eq!(session.role, Role::Player);
@@ -915,19 +948,33 @@ mod tests {
         let map = m0_map();
         let rules = m0_rules();
         for slot in [2u8, 8, 255] {
-            let session = validate_client_handshake(&spectator_handshake(slot), 2, &map, &rules)
+            let session = validate_client_handshake(&spectator_handshake(slot), 2, &map, &rules, &TeamAssignment::default())
                 .expect("旁观独立编号应通过");
             assert_eq!(session.slot, slot);
             assert_eq!(session.role, Role::Spectator);
         }
         for slot in [0u8, 1] {
-            let err = validate_client_handshake(&spectator_handshake(slot), 2, &map, &rules)
+            let err = validate_client_handshake(&spectator_handshake(slot), 2, &map, &rules, &TeamAssignment::default())
                 .expect_err("旁观不得占用参赛席位号");
             match err {
                 HostError::Wire(msg) => assert!(msg.contains("旁观"), "须点明旁观编号约束: {msg}"),
                 other => panic!("应为 Wire，实际: {other:?}"),
             }
         }
+    }
+
+    /// 队伍配置不符：拒连（防止旧 Bot 误入 1v4）。
+    #[test]
+    fn test_handshake_teams_mismatch_rejected() {
+        let map = m0_map();
+        let rules = m0_rules();
+        let teams = TeamAssignment::new(vec![0, 1]).expect("队伍映射");
+        let err = validate_client_handshake(&valid_handshake(0), 2, &map, &rules, &teams)
+            .expect_err("teams 不一致必须拒连");
+        assert!(
+            matches!(err, HostError::Handshake(HandshakeError::TeamsMismatch)),
+            "应为 TeamsMismatch，得到 {err:?}"
+        );
     }
 
     /// 元数据仍按 `verify_handshake` 同口径拒连（抽取纯函数后不放宽）。
@@ -938,7 +985,7 @@ mod tests {
         let mut hs = valid_handshake(0);
         hs.map_hash = "map-OLD".to_string();
         assert!(matches!(
-            validate_client_handshake(&hs, 2, &map, &rules),
+            validate_client_handshake(&hs, 2, &map, &rules, &TeamAssignment::default()),
             Err(HostError::Handshake(HandshakeError::MapMismatch))
         ));
     }

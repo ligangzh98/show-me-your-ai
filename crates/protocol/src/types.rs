@@ -7,6 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 pub type PlayerId = u8;
+
+/// 单局最多参赛席位数（1 真人 + 4 AI）。席位号连续 `0..MAX_SEATS-1`。
+pub const MAX_SEATS: u8 = 5;
 pub type EntityId = u64;
 pub type ItemId = u32;
 
@@ -23,7 +26,7 @@ pub const HP_SCALE: i64 = 256;
 pub const MONEY_SCALE: i64 = 1;
 
 /// 逻辑格坐标。
-#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Copy)]
 pub struct GridPos {
     pub x: i32,
     pub y: i32,
@@ -140,6 +143,10 @@ pub struct Handshake {
     pub hp_scale: u32,
     pub money_scale: u32,
     pub tick_hz: u32,
+    /// 席位 → 队伍映射（长度 = 席位数；规范化 `0..K-1`）。空 = 旧式「每席一队」。
+    /// 宿主总是显式下发（M0 空图可为空）；不符即拒连。
+    #[serde(default)]
+    pub teams: Vec<PlayerId>,
     pub slot: PlayerId,
     pub role: Role,
 }
@@ -403,5 +410,15 @@ pub struct Observation {
     /// 只占字段位，不实现增量逻辑（debt/M4）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta: Option<ObservationDelta>,
+    /// 同队其他席位（升序，不含自己）；参赛 FFA/1v1 为空，旁观恒空。
+    /// **宿主总是序列化该键**（空数组也发）。
+    #[serde(default)]
+    pub allies: Vec<PlayerId>,
+    /// 尚未出局的席位（升序）。**宿主总是序列化该键**。
+    #[serde(default)]
+    pub alive_players: Vec<PlayerId>,
+    /// 已出局席位及各自结果（按出局 tick、席位升序）。**宿主总是序列化该键**。
+    #[serde(default)]
+    pub eliminated: Vec<(PlayerId, PlayerResultView)>,
 }
 

@@ -206,6 +206,7 @@ fn test_message_roundtrip_all_core_types() {
         hp_scale: 256,
         money_scale: 1,
         tick_hz: 20,
+        teams: vec![],
         slot: 1,
         role: Role::Player,
     };
@@ -240,6 +241,9 @@ fn test_message_roundtrip_all_core_types() {
         ]),
         end_state: None,
         delta: None,
+        allies: vec![],
+        alive_players: vec![],
+        eliminated: vec![],
     };
     roundtrip(&obs);
 }
@@ -361,6 +365,9 @@ fn test_observation_production_and_end_frame_contract() {
             ],
         }),
         delta: None,
+        allies: vec![],
+        alive_players: vec![],
+        eliminated: vec![],
     };
 
     let line = serde_json::to_string(&obs).expect("序列化不应失败");
@@ -407,4 +414,35 @@ fn test_observation_production_and_end_frame_contract() {
     assert!(draw_line.contains("\"outcome\":\"draw\""), "平局线格式: {draw_line}");
     let draw_back: EndStateView = serde_json::from_str(&draw_line).expect("反序列化不应失败");
     assert_eq!(draw_back, draw);
+}
+
+/// 多席位上限。
+#[test]
+fn test_max_seats_is_five() {
+    assert_eq!(protocol::MAX_SEATS, 5);
+}
+
+/// 观察面三个新字段：宿主总是序列化（空数组也出现），避免「缺字段=已出局」歧义。
+#[test]
+fn test_observation_new_fields_always_serialized() {
+    let obs = Observation {
+        tick: 1,
+        you: 0,
+        entities: vec![],
+        economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+        production: vec![],
+        pending_placement: vec![],
+        ore: vec![],
+        spectator_economy: None,
+        end_state: None,
+        delta: None,
+        allies: vec![],
+        alive_players: vec![],
+        eliminated: vec![],
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&obs).expect("序列化")).expect("解析");
+    for key in ["allies", "alive_players", "eliminated"] {
+        assert!(v.get(key).is_some(), "{key} 必须恒序列化");
+    }
 }

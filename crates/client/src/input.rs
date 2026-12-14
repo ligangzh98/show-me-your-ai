@@ -18,7 +18,8 @@
 use engine::ruleset::{ItemCategory, Ruleset};
 use engine::MapData;
 use protocol::{
-    CommandKind, EntityId, EntityView, GridPos, ItemId, PlayerCommand, PlayerId, COORD_SCALE,
+    CommandKind, EntityId, EntityView, GridPos, ItemId, PlayerCommand, PlayerId, PlayerResultView,
+    COORD_SCALE,
 };
 
 // ---- 布局常量（`render.rs` 共用）----
@@ -442,6 +443,8 @@ pub struct UiState {
     pub slot: PlayerId,
     /// 旁观（只读，永不发指令）。
     pub spectator: bool,
+    /// 自己已出局（多席位模式）：显示失败/平局并停止发指令。
+    pub defeated: Option<PlayerResultView>,
     /// 相机。
     pub camera: Camera,
     /// 指针位置（屏幕像素）。
@@ -493,6 +496,7 @@ impl UiState {
             active_tab: 0,
             slot,
             spectator,
+            defeated: None,
             camera,
             cursor: (0.0, 0.0),
             drag_from: None,

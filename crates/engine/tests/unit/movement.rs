@@ -234,3 +234,104 @@ fn test_entity_move_fields_compile_pin() {
     let _m = MapState { w: 1, h: 1, cells: vec![1], ore_amounts: Default::default() };
     let _ = Fixed(0);
 }
+
+/// 5 席路径缓存：开阔图上与逐 tick A* 的轨迹逐 tick 一致；换目标会重算。
+#[test]
+fn test_cached_movement_matches_uncached_on_open_map() {
+    use engine::{step_movement, step_movement_with_cache, MoveCache, PlayerState, RngState, WorldState};
+    use std::collections::BTreeMap;
+
+    fn world(target: GridPos) -> WorldState {
+        let mut players = BTreeMap::new();
+        players.insert(0, PlayerState { funds: 0 });
+        let mut e = entity(1, 0, 1, 0, 0);
+        e.move_target = Some(target);
+        let mut entities = BTreeMap::new();
+        entities.insert(1, e);
+        WorldState {
+            tick: 0,
+            rng: RngState(0),
+            players,
+            queues: BTreeMap::new(),
+            entities,
+            map: MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() },
+            pending_placement: Vec::new(),
+            primary_producer: BTreeMap::new(),
+            next_entity_id: 2,
+        }
+    }
+
+    let r = rules();
+    let target = GridPos { x: 7, y: 0 };
+    let mut base = world(target);
+    let mut cached = base.clone();
+    let mut cache = MoveCache::default();
+    for t in 0..20 {
+        step_movement(&mut base, &r);
+        step_movement_with_cache(&mut cached, &r, &mut cache);
+        let a = &base.entities[&1];
+        let b = &cached.entities[&1];
+        assert_eq!(
+            (a.pos_x.0, a.pos_y.0, a.move_target.clone()),
+            (b.pos_x.0, b.pos_y.0, b.move_target.clone()),
+            "tick {t}: 缓存轨迹必须与无缓存一致"
+        );
+    }
+    assert_eq!(cached.entities[&1].move_target, None, "到达后清目标");
+
+    // 换目标：缓存必须重算并最终到达新目标。
+    let mut w = world(GridPos { x: 7, y: 0 });
+    let mut cache = MoveCache::default();
+    for _ in 0..5 {
+        step_movement_with_cache(&mut w, &r, &mut cache);
+    }
+    w.entities.get_mut(&1).unwrap().move_target = Some(GridPos { x: 7, y: 7 });
+    for _ in 0..30 {
+        step_movement_with_cache(&mut w, &r, &mut cache);
+    }
+    assert_eq!(w.entities[&1].move_target, None, "新目标到达");
+    assert_eq!(
+        (w.entities[&1].pos_x.0, w.entities[&1].pos_y.0),
+        (7 * COORD_SCALE, 7 * COORD_SCALE)
+    );
+}
+
+/// 每 tick 8 条 repath 预算不能被「永远不可达」的单位一直吃掉：
+/// 9 个不可达 movers 在前、1 个可达在最后，后者仍必须在本 tick 起步。
+#[test]
+fn test_unreachable_movers_do_not_starve_repath_budget() {
+    use engine::{step_movement_with_cache, MoveCache, PlayerState, RngState, WorldState};
+    use std::collections::BTreeMap;
+
+    let r = rules();
+    let mut players = BTreeMap::new();
+    players.insert(0, PlayerState { funds: 0 });
+    let mut entities = BTreeMap::new();
+    for id in 1..=9u64 {
+        let mut e = entity(id, 0, 1, 0, 0);
+        e.move_target = Some(GridPos { x: 99, y: 99 }); // 越界 → 不可达
+        entities.insert(id, e);
+    }
+    let mut reachable = entity(10, 0, 1, 0, 1);
+    reachable.move_target = Some(GridPos { x: 7, y: 1 });
+    entities.insert(10, reachable);
+    let mut w = WorldState {
+        tick: 0,
+        rng: RngState(0),
+        players,
+        queues: BTreeMap::new(),
+        entities,
+        map: MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() },
+        pending_placement: Vec::new(),
+        primary_producer: BTreeMap::new(),
+        next_entity_id: 11,
+    };
+    let start = (w.entities[&10].pos_x.0, w.entities[&10].pos_y.0);
+    let mut cache = MoveCache::default();
+    step_movement_with_cache(&mut w, &r, &mut cache);
+    assert_ne!(
+        (w.entities[&10].pos_x.0, w.entities[&10].pos_y.0),
+        start,
+        "可达单位必须在第一 tick 起步（预算不能被不可达目标吃光）"
+    );
+}

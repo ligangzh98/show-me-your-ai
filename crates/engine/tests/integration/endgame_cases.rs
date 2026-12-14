@@ -211,6 +211,7 @@ mod observe {
             key_set(&serde_json::to_value(&player).expect("序列化不应失败")),
             keys([
                 "tick", "you", "entities", "economy", "production", "pending_placement", "ore",
+                "allies", "alive_players", "eliminated",
                 "id", "owner", "kind", "pos_x", "pos_y", "hp", "repairing", "primary", "funds",
                 "power_supply", "power_demand",
             ]),
@@ -221,7 +222,8 @@ mod observe {
             key_set(&serde_json::to_value(&god).expect("序列化不应失败")),
             keys([
                 "tick", "you", "entities", "economy", "spectator_economy", "production",
-                "pending_placement", "ore", "id", "owner", "kind", "pos_x", "pos_y", "hp",
+                "pending_placement", "ore", "allies", "alive_players", "eliminated",
+                "id", "owner", "kind", "pos_x", "pos_y", "hp",
                 "repairing", "primary", "funds", "power_supply", "power_demand",
             ]),
             "旁观观察只多一个全场经济，无任何聚合面"
@@ -868,6 +870,7 @@ mod m3_match {
             ],
             map,
             rules,
+            engine::TeamAssignment::ffa(2),
         )
         .expect("无头对局不应失败");
         assert!(summary.end_state.is_some(), "投降必须形成终局");

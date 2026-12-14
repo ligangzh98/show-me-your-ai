@@ -18,8 +18,8 @@ use macroquad::models::{draw_mesh, Mesh, Vertex};
 use macroquad::prelude::*;
 
 use engine::ruleset::{ItemCategory, Ruleset};
-use engine::{EndState, MapData, Outcome, Verdict};
-use protocol::{EntityView, Observation, PlayerId};
+use engine::{EndState, MapData, Outcome, TeamAssignment, Verdict};
+use protocol::{EntityView, Observation, PlayerId, PlayerResultView, ReasonView, VerdictView};
 
 use crate::art;
 use crate::l10n;
@@ -44,6 +44,8 @@ pub struct Scene<'a> {
     pub ui: &'a UiState,
     /// 终局裁决（引擎回包；`None` = 未终局）。
     pub end: Option<&'a EndState>,
+    /// 队伍映射（比赛配置；用于把胜队显示成 TEAM n）。
+    pub teams: &'a TeamAssignment,
     /// 连接已关闭（TCP 对端收尾）。
     pub closed: bool,
     /// 单位朝向（渲染用，从位移推导；不进权威状态）。
@@ -916,19 +918,13 @@ fn draw_banner(scene: &Scene) {
     draw_rectangle(sw / 2.0 - 360.0, sh / 2.0 - 160.0, 720.0, 320.0, Color::new(0.0, 0.0, 0.0, 0.88));
 
     let title = if scene.ui.spectator {
-        match end.outcome {
-            Outcome::Winner(p) => format!("WINNER: SEAT {p}"),
-            Outcome::Draw => "DRAW".to_string(),
-        }
+        winner_title(end, scene.teams)
     } else {
         match end.detail.get(&scene.ui.slot).map(|r| r.verdict) {
             Some(Verdict::Win) => "VICTORY".to_string(),
             Some(Verdict::Lose) => "DEFEAT".to_string(),
             Some(Verdict::Draw) => "DRAW".to_string(),
-            None => match end.outcome {
-                Outcome::Winner(p) => format!("WINNER: SEAT {p}"),
-                Outcome::Draw => "DRAW".to_string(),
-            },
+            None => winner_title(end, scene.teams),
         }
     };
     draw_text(&title, sw / 2.0 - 190.0, sh / 2.0 - 90.0, 64.0, Color::new(0.95, 0.85, 0.25, 1.0));
@@ -952,6 +948,48 @@ fn draw_banner(scene: &Scene) {
         sw / 2.0 - 260.0,
         sh / 2.0 + 120.0,
         20.0,
+        GRAY,
+    );
+}
+
+/// 胜方标题：队伍数 < 席位数时显示 `TEAM n WINS`（1v4），否则 `WINNER: SEAT n`。
+fn winner_title(end: &EndState, teams: &TeamAssignment) -> String {
+    match end.outcome {
+        Outcome::Draw => "DRAW".to_string(),
+        Outcome::Winner(p) => {
+            let distinct: std::collections::BTreeSet<u8> = teams.as_slice().iter().copied().collect();
+            if distinct.len() < end.detail.len() {
+                format!("TEAM {} WINS", teams.team_of(p))
+            } else {
+                format!("WINNER: SEAT {p}")
+            }
+        }
+    }
+}
+
+/// 自己出局（多席位模式）：全屏失败/平局提示（不进入死后观战）。
+pub fn draw_defeat_overlay(result: PlayerResultView) {
+    let (sw, sh) = (screen_width(), screen_height());
+    draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, 0.62));
+    draw_rectangle(sw / 2.0 - 320.0, sh / 2.0 - 110.0, 640.0, 220.0, Color::new(0.0, 0.0, 0.0, 0.9));
+    let title = match result.verdict {
+        VerdictView::Win => "VICTORY",
+        VerdictView::Draw => "DRAW",
+        VerdictView::Lose => "DEFEAT",
+    };
+    let reason = match result.reason {
+        ReasonView::Rout => "rout",
+        ReasonView::Timeout => "timeout",
+        ReasonView::Resign => "resign",
+        ReasonView::Disconnect => "disconnect",
+    };
+    draw_text(title, sw / 2.0 - 110.0, sh / 2.0 - 20.0, 60.0, Color::new(0.95, 0.85, 0.25, 1.0));
+    draw_text(&format!("({reason})"), sw / 2.0 - 60.0, sh / 2.0 + 30.0, 24.0, GRAY);
+    draw_text(
+        "game over - press the window close button to exit",
+        sw / 2.0 - 280.0,
+        sh / 2.0 + 80.0,
+        18.0,
         GRAY,
     );
 }
