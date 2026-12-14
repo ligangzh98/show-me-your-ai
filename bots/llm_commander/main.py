@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""llm_commander —— 用本地 OpenAI 兼容模型**全权**代打玩家席位的 Bot。
+
+设计文档：`docs/superpowers/specs/2026-12-14-local-llm-commander-design.md`
+
+- 只用标准库：`socket` / `json` / `urllib.request` / `threading` / `tomllib`。
+- 走公开 NDJSON 协议（与官方 AI、`python_miner` 同一条），无引擎后门。
+- 所有游戏指令都由模型发出；本进程只做「观察 → prompt → 校验 → 指令」与失败回喂。
+
+用法：
+    python3 main.py --addr 127.0.0.1:9000 --slot 1 --meta out/x.handshake.json \
+        --map data/maps/field_96.toml --cadence 3 --log out/llm/x.log \
+        --base-url http://127.0.0.1:11434/v1 --model qwen2.5:14b
+    python3 main.py --check --base-url http://127.0.0.1:11434/v1 --model qwen2.5:14b
+    python3 main.py --selftest
+"""
+
+import argparse
+import sys
+
+import protocol
+
+
+def sample_handshake():
+    return {
+        "engine_version": "0.23.0",
+        "ruleset_hash": "deadbeef",
+        "map_hash": "cafebabe",
+        "coord_scale": 1024,
+        "hp_scale": 256,
+        "money_scale": 1,
+        "tick_hz": 20,
+        "slot": 1,
+        "role": "Player",
+    }
+
+
+def sample_obs():
+    return {
+        "tick": 120,
+        "you": 1,
+        "entities": [
+            {"id": 5, "owner": 1, "kind": 2, "pos_x": 5 * 1024, "pos_y": 6 * 1024, "hp": 1500 * 256},
+            {"id": 77, "owner": 0, "kind": 8, "pos_x": 40 * 1024, "pos_y": 42 * 1024, "hp": 200 * 256},
+        ],
+        "economy": {"funds": 10000, "power_supply": 200, "power_demand": 120},
+        "production": [
+            {"item": 3, "category": "building", "progress": 500, "total": 600000}
+        ],
+        "pending_placement": [7],
+        "ore": [{"x": 12, "y": 44, "amount": 5000}],
+    }
+
+
+def selftest():
+    hs = sample_handshake()
+    assert protocol.decode_line('{"a":1}')["a"] == 1
+    obs = protocol.decode_observation(sample_obs(), hs)
+    assert obs["entities"][0]["gx"] == 5, obs["entities"][0]
+    assert obs["entities"][0]["gy"] == 6
+    assert obs["pending_placement"] == [7]
+    assert obs["ore"][0]["amount"] == 5000
+    assert protocol.kind_place(2, 30, 40) == {"Place": {"item": 2, "at": {"x": 30, "y": 40}}}
+    assert protocol.kind_repair(8, True) == {"Repair": {"building": 8, "on": True}}
+    print("selftest OK")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="llm_commander：本地模型全权代打")
+    ap.add_argument("--addr", default="127.0.0.1:9000", help="宿主地址 host:port")
+    ap.add_argument("--slot", type=int, default=1, help="席位号（默认 1 = 玩家位）")
+    ap.add_argument("--meta", default="", help="宿主落盘的握手元数据 *.handshake.json")
+    ap.add_argument("--map", default="data/maps/field_96.toml", help="地图 TOML（读规则/地形）")
+    ap.add_argument("--cadence", type=int, default=3, help="决策节奏（秒/轮）")
+    ap.add_argument("--log", default="", help="完整日志路径（prompt 摘要/响应/指令）")
+    ap.add_argument("--base-url", default="http://127.0.0.1:11434/v1", help="OpenAI 兼容端点")
+    ap.add_argument("--model", default="", help="模型名")
+    ap.add_argument("--check", action="store_true", help="只做端点检测并输出一行 JSON")
+    ap.add_argument("--selftest", action="store_true", help="离线自检（不连网）")
+    args = ap.parse_args()
+    if args.selftest:
+        return selftest()
+    if args.check:
+        import importlib
+
+        commander = importlib.import_module("commander")
+        result = commander.check_endpoint(args.base_url, args.model, protocol.api_key_from_env())
+        protocol.print_one_line(result)
+        return 0 if result.get("ok") else 1
+    import importlib
+
+    return importlib.import_module("commander").run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
