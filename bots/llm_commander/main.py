@@ -106,6 +106,32 @@ def selftest():
     sysmsg = msgs[0]["content"]
     assert "plan_build" in sysmsg and "建造规则" in sysmsg and "一律" in sysmsg, sysmsg[:400]
 
+    # ---- 多轮续聊：后续请求带上历史，让推理端复用前缀缓存 ----
+    conv = commander.Conversation(sysmsg)
+    m1 = conv.messages("第一轮局面")
+    assert m1 == [{"role": "system", "content": sysmsg}, {"role": "user", "content": "第一轮局面"}], m1
+    conv.commit(
+        "第一轮局面",
+        {"role": "assistant", "content": '{"commands":[]}', "reasoning_content": "先想想"},
+    )
+    m2 = conv.messages("第二轮局面")
+    assert [m["role"] for m in m2] == ["system", "user", "assistant", "user"], m2
+    assert m2[0]["content"] == sysmsg and m2[1]["content"] == "第一轮局面"
+    assert m2[2]["content"] == '{"commands":[]}' and m2[2]["reasoning_content"] == "先想想", m2[2]
+    assert m2[3]["content"] == "第二轮局面"
+    # 请求失败（没有 assistant 消息）不写入历史，避免出现连续两条 user 消息
+    conv.commit("第二轮局面", None)
+    assert [m["role"] for m in conv.messages("第三轮局面")] == ["system", "user", "assistant", "user"]
+    # 超预算清空整段历史（而不是剪掉最旧的轮次，否则前缀全部对不上）
+    conv_small = commander.Conversation("sys", max_turns=1)
+    conv_small.commit("u1", {"role": "assistant", "content": "a1"})
+    conv_small.commit("u2", {"role": "assistant", "content": "a2"})
+    m_small = conv_small.messages("u3")
+    assert [m["role"] for m in m_small] == ["system", "user"], m_small
+    conv_chars = commander.Conversation("sys", max_chars=8)
+    conv_chars.commit("12345", {"role": "assistant", "content": "67890"})
+    assert [m["role"] for m in conv_chars.messages("u")] == ["system", "user"]
+
     # ---- 模型输出解析与校验（Task 9）----
     cmds, errs = commander.parse_model_output(
         '```json\n{"commands":[{"op":"build","item":"barracks"}]}\n```'
@@ -367,6 +393,19 @@ def selftest():
     try:
         r = commander.check_endpoint(srv.base_url, "m", "")
         assert r["ok"] is False and "bad gateway" in r["error"], r
+    finally:
+        srv.shutdown()
+
+    # call_model_reply 保留原始 assistant message（含 reasoning_content）供续聊回传
+    srv = commander.start_fake_openai(
+        models=["m"], chat_body={"content": '{"ok":true}', "reasoning_content": "思考"}
+    )
+    try:
+        content, err, raw = commander.call_model_reply(
+            srv.base_url, "m", "", [{"role": "user", "content": "hi"}]
+        )
+        assert err == "" and '"ok"' in content, (content, err)
+        assert raw and raw.get("reasoning_content") == "思考", raw
     finally:
         srv.shutdown()
 

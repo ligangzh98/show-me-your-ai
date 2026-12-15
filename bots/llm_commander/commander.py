@@ -676,14 +676,80 @@ def render_system(rules):
     return "\n".join(lines)
 
 
+def render_user(digest):
+    return "当前战场如下。请给出本轮指令（JSON）：\n\n" + digest
+
+
 def render_prompt(digest, rules):
     return [
         {"role": "system", "content": render_system(rules)},
-        {
-            "role": "user",
-            "content": "当前战场如下。请给出本轮指令（JSON）：\n\n" + digest,
-        },
+        {"role": "user", "content": render_user(digest)},
     ]
+
+
+DEFAULT_HISTORY_TURNS = 16
+DEFAULT_HISTORY_CHARS = 40000
+
+
+def _history_assistant_message(message):
+    out = {"role": "assistant", "content": ""}
+    content = message.get("content")
+    if isinstance(content, str):
+        out["content"] = content
+    elif content is not None:
+        out["content"] = str(content)
+    for key in ("reasoning_content", "reasoning"):
+        val = message.get(key)
+        if isinstance(val, str) and val:
+            out[key] = val
+    return out
+
+
+class Conversation:
+    """同一局游戏内跨轮次保留 user/assistant 历史，让推理端复用前缀缓存。
+
+    每轮消息 = system + 之前所有成功的 (user, assistant) + 本轮 user。
+    超过轮数/字符预算时整段清空：只删最旧的轮次会让前缀从头就对不上缓存，
+    等于每轮都要重读保留的全部历史，不如重开一段对话。
+    """
+
+    def __init__(
+        self,
+        system_content,
+        max_turns=DEFAULT_HISTORY_TURNS,
+        max_chars=DEFAULT_HISTORY_CHARS,
+    ):
+        self.system = {"role": "system", "content": system_content}
+        self.turns = []
+        self.max_turns = max(1, int(max_turns))
+        self.max_chars = max(1, int(max_chars))
+        self._chars = 0
+
+    def reset(self):
+        self.turns = []
+        self._chars = 0
+
+    def messages(self, user_content):
+        out = [self.system]
+        for user, assistant in self.turns:
+            out.append(user)
+            out.append(assistant)
+        out.append({"role": "user", "content": user_content})
+        return out
+
+    def commit(self, user_content, assistant_message):
+        """记录一轮成功交换；返回 False 表示没有可记录的回复（如请求失败）。"""
+        if not isinstance(assistant_message, dict):
+            return False
+        user = {"role": "user", "content": user_content}
+        assistant = _history_assistant_message(assistant_message)
+        self.turns.append((user, assistant))
+        self._chars += len(user_content) + sum(
+            len(v) for k, v in assistant.items() if k != "role" and isinstance(v, str)
+        )
+        if len(self.turns) > self.max_turns or self._chars > self.max_chars:
+            self.reset()
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -970,24 +1036,33 @@ def state_line(tick, kinds, errors, names=None, elapsed=None, seconds=None):
 # ---------------------------------------------------------------------------
 
 
-def extract_content(obj):
-    """从 `/chat/completions` 响应里取助手文本。
+def extract_reply(obj):
+    """从 `/chat/completions` 响应里取 `(content, error, assistant_message)`。
 
     thinking 模型（Qwen3 等）可能把内容全写进 `reasoning_content`、`content` 为空，
     这里回退到 reasoning 字段，保证「模型其实答了」的轮次不被当成空回复。
+    `assistant_message` 保留原始字段，供下一轮续聊回传（命中前缀缓存）。
     """
     try:
         message = obj["choices"][0]["message"]
     except (KeyError, IndexError, TypeError):
-        return "", "响应缺少 choices[0].message"
+        return "", "响应缺少 choices[0].message", None
+    if not isinstance(message, dict):
+        return "", "响应缺少 choices[0].message", None
     content = message.get("content") or ""
     if not content.strip():
         content = message.get("reasoning_content") or message.get("reasoning") or ""
-    return content, ""
+    return content, "", message
 
 
-def call_model(base_url, model, api_key, messages, timeout=60.0, max_tokens=1536):
-    """调 `/chat/completions`；返回 `(content, error)`（error 非空即失败）。
+def extract_content(obj):
+    """从 `/chat/completions` 响应里取助手文本。"""
+    content, err, _ = extract_reply(obj)
+    return content, err
+
+
+def call_model_reply(base_url, model, api_key, messages, timeout=60.0, max_tokens=1536):
+    """调 `/chat/completions`；返回 `(content, error, assistant_message)`。
 
     `max_tokens` 默认 1536：deepseek-flash / qwen3 这类会先写思考过程的模型，
     512 会在思考中途被截断、永远等不到 JSON。
@@ -1005,12 +1080,20 @@ def call_model(base_url, model, api_key, messages, timeout=60.0, max_tokens=1536
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
     except Exception as exc:  # noqa: BLE001 - 端点不可信，一切异常都是「失败」
-        return "", "请求失败：%s" % exc
+        return "", "请求失败：%s" % exc, None
     try:
         obj = json.loads(raw)
     except Exception:  # noqa: BLE001
-        return "", "端点返回的不是 JSON（可能不是 OpenAI 兼容端点）"
-    return extract_content(obj)
+        return "", "端点返回的不是 JSON（可能不是 OpenAI 兼容端点）", None
+    return extract_reply(obj)
+
+
+def call_model(base_url, model, api_key, messages, timeout=60.0, max_tokens=1536):
+    """调 `/chat/completions`；返回 `(content, error)`（error 非空即失败）。"""
+    content, err, _ = call_model_reply(
+        base_url, model, api_key, messages, timeout=timeout, max_tokens=max_tokens
+    )
+    return content, err
 
 
 # ---------------------------------------------------------------------------
@@ -1172,6 +1255,7 @@ def run(args):
 
     policy = FailurePolicy(3)
     history = []
+    conv = Conversation(render_system(rules))
     last_tick = -1
     key = protocol.api_key_from_env()
 
@@ -1181,11 +1265,12 @@ def run(args):
         if obs is not None and obs["tick"] != last_tick:
             last_tick = obs["tick"]
             digest = build_digest(obs, rules, walk, history, (w, h), plan)
-            msgs = render_prompt(digest, rules)
+            user_content = render_user(digest)
+            msgs = conv.messages(user_content)
             # 本地大模型一轮可能十几秒：先给一行「在等模型」，别让面板看着像死了。
             safe_print("%.1f秒｜请求模型…" % (last_tick / float(hs["tick_hz"])))
             started_call = time.time()
-            content, err = call_model(
+            content, err, reply = call_model_reply(
                 args.base_url,
                 args.model,
                 key,
@@ -1204,6 +1289,7 @@ def run(args):
                     % (last_tick, err, digest[:4000]),
                 )
             else:
+                conv.commit(user_content, reply)
                 cmds, perrs = parse_model_output(content)
                 kinds, verrs = validate_commands(cmds, obs, rules, (w, h), plan)
                 # 刚改过计划（或模型直接发了 build 之后）立刻看一眼能否派发。
@@ -1406,8 +1492,11 @@ class _FakeHandler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         srv = self.server
         length = int(self.headers.get("Content-Length", "0") or 0)
-        if length:
-            self.rfile.read(length)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            srv.payloads.append(json.loads(raw.decode("utf-8")))
+        except Exception:  # noqa: BLE001 - 记录测试请求，坏 JSON 也留 None
+            srv.payloads.append(None)
         if srv.status != 200:
             self._send(srv.status, "")
             return
@@ -1429,6 +1518,7 @@ def start_fake_openai(models, chat_body='{"ok":true}', status=200):
     srv.models = list(models)
     srv.chat_body = chat_body
     srv.calls = 0
+    srv.payloads = []
     srv.status = status
     host, port = srv.server_address
     srv.base_url = "http://%s:%d/v1" % (host, port)

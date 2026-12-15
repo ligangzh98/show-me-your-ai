@@ -837,6 +837,7 @@ def run_hybrid(args):
     fail = 0
     last_tick = -1
     history = []
+    conv = commander.Conversation(render_system_hybrid(rules))
     key = protocol.api_key_from_env()
     cadence = float(args.cadence)
     timeout = float(getattr(args, "timeout", 60.0))
@@ -852,15 +853,13 @@ def run_hybrid(args):
             cur = "\n\n== 当前生效的意图 ==\n" + (
                 _intent_to_json(ex.intent) if ex.intent is not None else "（无）"
             )
-            msgs = [
-                {"role": "system", "content": render_system_hybrid(rules)},
-                {"role": "user", "content": digest + cur},
-            ]
+            user_content = digest + cur
+            msgs = conv.messages(user_content)
             commander.safe_print(
                 "%.1f秒｜请求模型…" % (last_tick / float(hs["tick_hz"] or 20))
             )
             started_call = time.time()
-            content, err = commander.call_model(
+            content, err, reply = commander.call_model_reply(
                 args.base_url,
                 args.model,
                 key,
@@ -883,6 +882,7 @@ def run_hybrid(args):
                     % (last_tick, err, digest[:4000]),
                 )
             else:
+                conv.commit(user_content, reply)
                 intent, errs, kind = classify_content(content, rules, (w, h))
                 if kind == "parse":
                     # 不是 JSON：同样算失败、进入退避

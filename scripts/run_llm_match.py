@@ -358,14 +358,31 @@ def main():
     try:
         for seed in args.seeds:
             tag = ("mock" if args.mock else "live") + "-" + args.mode
+            if srv is not None:
+                srv.payloads.clear()
             res = run_one(seed, args, base_url, model, tag)
+            with_history = None
+            if srv is not None:
+                # 多轮续聊：第 2 轮起请求里应带上之前的 assistant 消息（命中前缀缓存的前提）
+                with_history = sum(
+                    1
+                    for p in srv.payloads
+                    if isinstance(p, dict)
+                    and any(m.get("role") == "assistant" for m in p.get("messages", []))
+                )
+                if res["ok"] and res.get("rounds", 0) > 1 and with_history == 0:
+                    res["ok"] = False
+                    res["why"] = "多轮请求没有回传 assistant 历史"
             status = "OK" if res["ok"] else "FAIL"
             print("[%s] seed=%d %s" % (tag, seed, status))
             if not res["ok"]:
                 fail += 1
                 print("  " + res["why"])
             if args.mock:
-                print("  rounds=%d ticks=%d" % (res.get("rounds", 0), res.get("ticks", 0)))
+                print(
+                    "  rounds=%d ticks=%d history_reqs=%s"
+                    % (res.get("rounds", 0), res.get("ticks", 0), with_history)
+                )
             first, first_attack, idle, rounds = report(res.get("bot_lines", []))
             if rounds:
                 cells = " ".join(
