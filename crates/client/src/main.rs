@@ -769,6 +769,7 @@ fn spawn_ai_bot(
         &llm.model,
         llm.cadence_secs,
         log_arg,
+        llm.style.cli(),
     );
     let mut cmd = Command::new("python3");
     cmd.args(args)

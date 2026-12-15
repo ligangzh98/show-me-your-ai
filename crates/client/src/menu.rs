@@ -186,6 +186,48 @@ impl MySeat {
     }
 }
 
+/// 本地 AI 代打风格：全权（模型逐条指令，默认）/ 指挥（模型定战略 + 本地执行器）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Style {
+    Full,
+    Hybrid,
+}
+
+impl Style {
+    pub fn cycle(self) -> Self {
+        match self {
+            Style::Full => Style::Hybrid,
+            Style::Hybrid => Style::Full,
+        }
+    }
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Style::Full, true) => "全权",
+            (Style::Full, false) => "FULL",
+            (Style::Hybrid, true) => "指挥",
+            (Style::Hybrid, false) => "COMMANDER",
+        }
+    }
+    pub fn cli(self) -> &'static str {
+        match self {
+            Style::Full => "full",
+            Style::Hybrid => "hybrid",
+        }
+    }
+}
+
+/// 节奏默认值跟随风格：用户没手动改过时，指挥 5 秒、全权 3 秒。
+pub fn cadence_for_style(style: Style, touched: bool, current: u64) -> u64 {
+    if touched {
+        current
+    } else {
+        match style {
+            Style::Hybrid => 5,
+            Style::Full => 3,
+        }
+    }
+}
+
 /// 本地 AI 本局参数（档案是持久化的，这里是本次开局用到的快照）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmLaunch {
@@ -194,6 +236,8 @@ pub struct LlmLaunch {
     pub api_key: String,
     pub cadence_secs: u64,
     pub profile_name: Option<String>,
+    /// 代打风格：全权 / 指挥
+    pub style: Style,
 }
 
 /// 配置表单字段（焦点 / 编辑寻址）。
@@ -505,6 +549,8 @@ pub struct AiModalState {
     pub error: Option<String>,
     /// Esc 二次确认（有未保存改动时）。
     pub confirm_close: bool,
+    /// 用户在模态里手动调过节奏（切风格时就不覆盖默认值）。
+    pub cadence_touched: bool,
 }
 
 impl Default for AiModalState {
@@ -520,6 +566,7 @@ impl Default for AiModalState {
             pending_start: false,
             error: None,
             confirm_close: false,
+            cadence_touched: false,
         }
     }
 }
@@ -814,6 +861,7 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
             .copied()
             .find(|v| *v < ai.form.cadence_secs)
             .unwrap_or(10);
+        ai.cadence_touched = true;
     }
     if button(font, (mx + 240.0, my + 302.0, 30.0, 26.0), ">", false, 14.0, mxp, myp, pressed) {
         ai.form.cadence_secs = [2, 3, 5, 10]
@@ -821,6 +869,7 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
             .copied()
             .find(|v| *v > ai.form.cadence_secs)
             .unwrap_or(2);
+        ai.cadence_touched = true;
     }
     l10n::text(font, &cadence_txt, mx + 158.0, my + 320.0, 14.0, art::c(TEXT));
 
@@ -1080,8 +1129,8 @@ pub fn default_launch() -> Launch {
     }
 }
 
-/// 表单行数：地图 / 模式 / 对手 / 我的席位 / 初始速度（种子不展示，自动随机）。
-const FORM_ROWS: usize = 5;
+/// 表单行数：地图 / 模式 / 对手 / 我的席位 / 代打风格 / 初始速度（种子不展示，自动随机）。
+const FORM_ROWS: usize = 6;
 
 /// 开局菜单布局（纯计算，便于单测防重叠）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1141,6 +1190,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
     let mut opponent = Opponent::OfficialAi;
     let mut ai_level = DEFAULT_AI_LEVEL;
     let mut my_seat = MySeat::Human;
+    let mut style = Style::Full;
     let mut speed_touched = false;
     let mut ai = AiModalState::load();
     let mut start_now = false;
@@ -1333,6 +1383,29 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         l10n::text(font, &badge, cx + 232.0, ry + 23.0, 12.5, art::c(bcol));
         ry += rowh;
 
+        // ②c 代打风格：全权 / 指挥（仅「我的席位 = 本地 AI」时可选）
+        l10n::text(font, l10n::ui(lang, "style"), lx, ry + 24.0, 15.0, art::c(TEXT));
+        let style_on = my_seat == MySeat::LocalAi;
+        if button(font, (cx, ry + 2.0, 120.0, 30.0), style.label(zh), style_on && style == Style::Hybrid, 15.0, mx, my, pressed) && style_on {
+            style = style.cycle();
+            ai.form.cadence_secs = cadence_for_style(style, ai.cadence_touched, ai.form.cadence_secs);
+        }
+        l10n::text(
+            font,
+            if !zh {
+                "full = commands / commander = intents + executor"
+            } else if style_on {
+                "全权=模型逐条指令；指挥=模型定战略+执行器"
+            } else {
+                "仅本地 AI 可选"
+            },
+            cx + 128.0,
+            ry + 23.0,
+            12.5,
+            art::c(DIM),
+        );
+        ry += rowh;
+
         // ④ 初始速度
         l10n::text(font, if zh { "初始速度" } else { "SPEED" }, lx, ry + 24.0, 15.0, art::c(TEXT));
         for (i, permille) in crate::ui::SPEED_STEPS.iter().enumerate() {
@@ -1489,6 +1562,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
                     api_key: ai.form.api_key.clone(),
                     cadence_secs: ai.form.cadence_secs.max(1),
                     profile_name: ai.saved.as_ref().map(|p| p.name.clone()),
+                    style,
                 })
             } else {
                 None
@@ -1551,7 +1625,7 @@ mod tests {
     #[test]
     fn test_menu_layout_has_no_log_status_overlap() {
         let l = menu_layout();
-        assert_eq!(FORM_ROWS, 5, "地图/模式/对手/我的席位/初始速度，种子不展示");
+        assert_eq!(FORM_ROWS, 6, "地图/模式/对手/我的席位/代打风格/初始速度，种子不展示");
         assert!(l.port_y >= l.first_row_y + FORM_ROWS as f32 * l.row_h);
         assert!(l.log_y > l.port_y, "日志在端口下方");
         let log_bottom = l.log_y + 24.0 + 4.0;
@@ -1727,6 +1801,24 @@ mod tests {
         assert!(seat_mode_blocked(MySeat::LocalAi, GameMode::Ffa5));
         assert!(seat_mode_blocked(MySeat::LocalAi, GameMode::OneVFour));
         assert!(!seat_mode_blocked(MySeat::Human, GameMode::Ffa5));
+    }
+
+    #[test]
+    fn test_style_cycle_and_cli() {
+        assert_eq!(Style::Full.cycle(), Style::Hybrid);
+        assert_eq!(Style::Hybrid.cycle(), Style::Full);
+        assert_eq!(Style::Full.cli(), "full");
+        assert_eq!(Style::Hybrid.cli(), "hybrid");
+        assert_eq!(Style::Full.label(true), "全权");
+        assert_eq!(Style::Hybrid.label(true), "指挥");
+    }
+
+    #[test]
+    fn test_cadence_follows_style_until_touched() {
+        assert_eq!(cadence_for_style(Style::Hybrid, false, 3), 5);
+        assert_eq!(cadence_for_style(Style::Full, false, 5), 3);
+        assert_eq!(cadence_for_style(Style::Hybrid, true, 3), 3);
+        assert_eq!(cadence_for_style(Style::Full, true, 8), 8);
     }
 
     #[test]

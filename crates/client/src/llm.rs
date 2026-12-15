@@ -235,6 +235,7 @@ pub fn llm_bot_argv(
     model: &str,
     cadence: u64,
     log: &str,
+    mode: &str,
 ) -> Vec<String> {
     vec![
         "bots/llm_commander/main.py".to_string(),
@@ -254,6 +255,8 @@ pub fn llm_bot_argv(
         cadence.to_string(),
         "--log".to_string(),
         log.to_string(),
+        "--mode".to_string(),
+        mode.to_string(),
     ]
 }
 
@@ -705,14 +708,32 @@ mod tests {
             "qwen2.5:14b",
             3,
             "out/llm/x.log",
+            "full",
         );
         assert_eq!(a[0], "bots/llm_commander/main.py");
-        assert_eq!(a[a.len() - 1], "out/llm/x.log");
+        assert!(a.windows(2).any(|w| w == ["--log", "out/llm/x.log"]));
         assert!(a.windows(2).any(|w| w == ["--slot", "1"]));
         assert!(a.windows(2).any(|w| w == ["--addr", "127.0.0.1:9"]));
         // 契约：Bot 必需的旗标一个都不能少（曾漏过 --base-url/--model）。
         assert!(a.windows(2).any(|w| w == ["--base-url", "http://127.0.0.1:11434/v1"]));
         assert!(a.windows(2).any(|w| w == ["--model", "qwen2.5:14b"]));
+        assert!(a.windows(2).any(|w| w == ["--mode", "full"]));
+    }
+
+    #[test]
+    fn test_llm_bot_argv_carries_hybrid_mode() {
+        let a = llm_bot_argv(
+            "127.0.0.1:9",
+            "m.json",
+            "map.toml",
+            "http://h/v1",
+            "m",
+            5,
+            "l.log",
+            "hybrid",
+        );
+        assert!(a.windows(2).any(|w| w == ["--mode", "hybrid"]));
+        assert!(a.windows(2).any(|w| w == ["--cadence", "5"]));
     }
 
     #[test]
@@ -725,9 +746,11 @@ mod tests {
             "m",
             3,
             "l.log",
+            "full",
         );
         for flag in [
             "--addr", "--slot", "--meta", "--map", "--base-url", "--model", "--cadence", "--log",
+            "--mode",
         ] {
             let at = a.iter().position(|x| x == flag).unwrap_or_else(|| panic!("缺 {flag}"));
             assert!(!a[at + 1].is_empty(), "{flag} 的值不能为空");
