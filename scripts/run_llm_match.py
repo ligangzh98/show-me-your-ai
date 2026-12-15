@@ -131,6 +131,7 @@ def run_one(seed, args, base_url, model, tag):
                 "--log", str(bot_log),
                 "--base-url", base_url,
                 "--model", model,
+                "--mode", args.mode,
             ],
             cwd=ROOT,
             stdout=subprocess.PIPE,
@@ -168,34 +169,51 @@ def run_one(seed, args, base_url, model, tag):
         for ln in bot_lines
         if re.match(r"\[T=\d+", ln.strip()) and "请求模型" not in ln
     ]
+    if args.mode == "hybrid":
+        # 指挥模式每轮输出一行 `[I] 造 …`（意图摘要）
+        commands = [ln for ln in bot_lines if ln.strip().startswith("[I] 造 ")]
     built = any("造" in ln for ln in commands)
     placed = any("放置" in ln for ln in commands)
     # 计划队列自动派发（`[P]` 行）——证明 Bot 不用等模型下一轮就会发 Build
     dispatched = any(ln.strip().startswith("[P] ") for ln in bot_lines)
+    has_intent = any(ln.strip().startswith("[I] 造 ") for ln in bot_lines)
+    has_exec = any(ln.strip().startswith("[E] ") for ln in bot_lines)
     ticks = 0
     m = re.search(r"ticks: (\d+)", joined_host)
     if m:
         ticks = int(m.group(1))
     log_ok = bot_log.exists() and bot_log.stat().st_size > 0
     crashed = any("Traceback" in ln for ln in bot_lines + host_lines)
-    ok = (
-        not kicked
-        and not crashed
-        and len(commands) >= args.min_rounds
-        and built
-        and placed
-        and (dispatched or not args.mock)
-        and ticks > 100
-        and log_ok
-        and host.returncode == 0
-    )
+    if args.mode == "hybrid":
+        ok = (
+            not kicked
+            and not crashed
+            and has_intent
+            and has_exec
+            and (dispatched or not args.mock)
+            and ticks > 200
+            and log_ok
+            and host.returncode == 0
+        )
+    else:
+        ok = (
+            not kicked
+            and not crashed
+            and len(commands) >= args.min_rounds
+            and built
+            and placed
+            and (dispatched or not args.mock)
+            and ticks > 100
+            and log_ok
+            and host.returncode == 0
+        )
     return {
         "seed": seed,
         "ok": ok,
         "why": ""
         if ok
         else (
-            "kicked=%s crashed=%s rounds=%d built=%s placed=%s dispatched=%s ticks=%d log_ok=%s host_rc=%s"
+            "kicked=%s crashed=%s rounds=%d built=%s placed=%s dispatched=%s intent=%s exec=%s ticks=%d log_ok=%s host_rc=%s"
             % (
                 kicked,
                 crashed,
@@ -203,6 +221,8 @@ def run_one(seed, args, base_url, model, tag):
                 built,
                 placed,
                 dispatched,
+                has_intent,
+                has_exec,
                 ticks,
                 log_ok,
                 host.returncode,
@@ -260,6 +280,12 @@ def main():
     ap.add_argument("--base-url", default="http://127.0.0.1:11434/v1")
     ap.add_argument("--model", default="")
     ap.add_argument("--map", default="field_96")
+    ap.add_argument(
+        "--mode",
+        choices=("full", "hybrid"),
+        default="full",
+        help="Bot 代打风格：full=全权（默认）/ hybrid=指挥（意图+执行器）",
+    )
     ap.add_argument("--level", default="weak")
     ap.add_argument("--speed", type=float, default=8.0, help="宿主实时倍速（默认 8×）")
     ap.add_argument("--ticks", type=int, default=2400)
@@ -272,16 +298,26 @@ def main():
 
     srv = None
     if args.mock:
-        # 固定三段循环：排计划 → 放置 → 出兵。覆盖 plan_build / place / train
-        # 以及「计划队列自动派发」这条新路径。
-        script = [
-            '{"commands":[{"op":"plan_build","items":["power_plant","refinery"]}]}',
-            '{"commands":[{"op":"place","item":"power_plant","x":20,"y":20}]}',
-            '{"commands":[{"op":"train","item":"infantry"}]}',
-        ]
+        if args.mode == "hybrid":
+            # 指挥模式：固定一份意图 JSON（电厂+精炼排队、步兵配比、守家）
+            hybrid_intent = (
+                '{"reasoning":"mock","build_order":["power_plant","refinery"],'
+                '"miner_target":2,"train":{"infantry":1},"army_target":2,"stance":"defend"}'
+            )
 
-        def mock_body(n):
-            return script[(n - 1) % len(script)]
+            def mock_body(n):
+                return hybrid_intent
+        else:
+            # 固定三段循环：排计划 → 放置 → 出兵。覆盖 plan_build / place / train
+            # 以及「计划队列自动派发」这条新路径。
+            script = [
+                '{"commands":[{"op":"plan_build","items":["power_plant","refinery"]}]}',
+                '{"commands":[{"op":"place","item":"power_plant","x":20,"y":20}]}',
+                '{"commands":[{"op":"train","item":"infantry"}]}',
+            ]
+
+            def mock_body(n):
+                return script[(n - 1) % len(script)]
 
         srv = commander.start_fake_openai(models=["mock"], chat_body=mock_body)
         base_url, model = srv.base_url, "mock"

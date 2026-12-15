@@ -533,6 +533,14 @@ data/maps/*
 - **观战看不到参赛方生产队列是协议设计**（`Observation.production` 只发给参赛席位）：
   Bot 每轮自己发一行 `[Q] 生产：… ｜ 待放置：… ｜ 部队：… ｜ 在建：…`，客户端把 `[Q]`
   行固定在左侧栏顶部显示（不进滚动历史）；已放置建筑的施工进度由实体 `constructing` 画在图上。
+- **「指挥」模式（混合，2026-12-15）**：启动器「代打风格 [全权/指挥]」→ `--mode hybrid`。
+  `bots/llm_commander/hybrid.py`：意图 JSON（`build_order`≤10 / `miner_target` / `train` 配比 /
+  `army_target` / `stance` / `attack_target`）→ `Executor.tick` 每帧产指令：
+  开局 deploy、待放置螺旋找合法格（`BUILD_RADIUS=8` 与引擎 `map.rs` 同步债务）、
+  `build_order`（替换语义、同列表幂等、开头 awaiting 同名被吞）、采矿/补矿车/配比出兵、
+  逐单位 10 格索敌（威胁分 `damage*1000//cooldown` 优先，再比距离、再比 id）。
+  **执行器不造 `build_order` 之外的建筑**。默认 cadence 5s、超时 60s 不变、传输失败退避
+  2/4/8/15s 且不判负；schema 错误按正常 cadence 回喂。全权模式不受影响（`Link` 改为 on_obs 回调）。
 - **本地 AI 只支持 1v1**：切到自由混战/1v4 会自动退回「我自己」；强行开局会被闸门拦下。
   替身 Bot 目前固定坐 1v1 的真人席位（1），客户端旁观席位 8。
 - 与多席位已合并：启动器同时有「模式」与「我的席位」两行；`prepare_game` 用
