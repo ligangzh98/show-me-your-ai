@@ -27,7 +27,7 @@
 //! 7. `test_enqueue_deducts_cost_per_category_queue_and_validation`（决议 ②
 //!    改写钉死队列结构）：入队一次性扣全款；队列按**「席位 × 类别」键控**
 //!    （步兵/建筑各一条侧栏队列）；同类别 FIFO 排队；建造手段类禁产 /
-//!    资金不足 / 未知条目 / 未知席位一律 `Err` 且绝不动世界。
+//!    未知条目 / 未知席位 / 队列满一律 `Err` 且绝不动世界；欠款也可入队（按进度付款）。
 //! 8. `test_ruleset_hash_includes_category_and_produces`（修正 ⑤）：
 //!    `category`/`produces` 参与 `ruleset_hash`——扰动差分 + 三类别两两不同哈希。
 //!
@@ -810,13 +810,9 @@ fn test_enqueue_deducts_cost_per_category_queue_and_validation() {
         Err(CmdError::QueueBusy { player: 0, item: REFINERY }),
         "建筑类别单槽：已有在建条目时拒绝再次入队"
     );
-    // 资金不足：渐进扣款下入队只校验「当前可负担」——先把钱压到 100 再造步兵。
+    // 欠款入队：把钱压到 100 也能排队（入队不验资金、不扣款）。
     w.players.get_mut(&0).unwrap().funds = 100;
-    assert_eq!(
-        apply_enqueue(&mut w, &r, 0, INFANTRY),
-        Err(CmdError::InsufficientFunds { player: 0 }),
-        "资金不足拒绝"
-    );
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("欠款入队：资金 100 也能排步兵");
     assert_eq!(
         apply_enqueue(&mut w, &r, 0, VEHICLE),
         Err(CmdError::NoProductionBuilding { player: 0, item: VEHICLE }),
@@ -824,10 +820,95 @@ fn test_enqueue_deducts_cost_per_category_queue_and_validation() {
     );
     assert_eq!(apply_enqueue(&mut w, &r, 0, 99), Err(CmdError::UnknownItem { item: 99 }));
     assert_eq!(apply_enqueue(&mut w, &r, 7, INFANTRY), Err(CmdError::NoSuchPlayer { player: 7 }));
-    assert_eq!(w.players[&0].funds, 100, "Err 路径绝不动世界（资金仍为压测值）");
+    assert_eq!(w.players[&0].funds, 100, "欠款入队不扣款；Err 路径绝不动世界");
     let _ = funds_before;
-    assert_eq!(q(&w, 0, ItemCategory::Infantry).len(), 2);
+    assert_eq!(q(&w, 0, ItemCategory::Infantry).len(), 3);
     assert_eq!(q(&w, 0, ItemCategory::Building).len(), 1);
+}
+
+/// 欠款入队：0 资金也能排上；没钱时停滞（progress/paid 不动）；注资后推进并完成。
+#[test]
+fn test_enqueue_without_funds_stalls_then_completes_when_funds_arrive() {
+    let r = rules();
+    let mut w = world(0, vec![ent(1, 0, BARRACKS, 0, 0), conyard_ent(2, 0, CONYARD, 4, 0)]);
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("0 资金也能入队（欠款入队）");
+    assert_eq!(q(&w, 0, ItemCategory::Infantry).len(), 1);
+
+    let power = full_power();
+    for _ in 0..5 {
+        tick_production(&mut w, &r, &power);
+    }
+    let e = &q(&w, 0, ItemCategory::Infantry)[0];
+    assert_eq!((e.progress, e.paid), (0, 0), "没钱：停滞、不扣款");
+    assert_eq!(w.players[&0].funds, 0);
+
+    w.players.get_mut(&0).unwrap().funds = 1_000;
+    for _ in 0..200 {
+        tick_production(&mut w, &r, &power);
+    }
+    assert!(q(&w, 0, ItemCategory::Infantry).is_empty(), "注资后应该完成");
+    assert_eq!(w.players[&0].funds, 800, "只按进度实扣 200");
+}
+
+/// 半途断钱：停滞不扣款（paid 不变、资金 0）；钱到继续并完成，累计只扣造价。
+#[test]
+fn test_partial_payment_stalls_without_deducting_then_resumes() {
+    let r = rules();
+    let mut w = world(40, vec![ent(1, 0, BARRACKS, 0, 0), conyard_ent(2, 0, CONYARD, 4, 0)]);
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("欠款入队");
+    let power = full_power();
+    for _ in 0..20 {
+        tick_production(&mut w, &r, &power);
+    }
+    let e = q(&w, 0, ItemCategory::Infantry)[0].clone();
+    assert_eq!(e.paid, 40, "40 块全部按进度付掉");
+    assert_eq!(w.players[&0].funds, 0);
+    assert!(e.progress > 0 && e.progress < e.total);
+
+    let stalled = e.progress;
+    for _ in 0..10 {
+        tick_production(&mut w, &r, &power);
+    }
+    let e2 = q(&w, 0, ItemCategory::Infantry)[0].clone();
+    assert_eq!(e2.progress, stalled, "断钱停滞（不推进）");
+    assert_eq!(e2.paid, 40, "断钱不扣款");
+    assert_eq!(w.players[&0].funds, 0);
+
+    w.players.get_mut(&0).unwrap().funds = 500;
+    for _ in 0..60 {
+        tick_production(&mut w, &r, &power);
+    }
+    assert!(q(&w, 0, ItemCategory::Infantry).is_empty(), "注资后完成");
+    assert_eq!(w.players[&0].funds, 340, "补扣剩余 160");
+}
+
+/// 同类别队列上限 100（单位类别）：第 101 条 `QueueFull`，且不动世界；其它类别互不影响。
+#[test]
+fn test_unit_queue_cap_is_100_per_category() {
+    let r = rules();
+    let mut w = world(
+        0,
+        vec![
+            ent(1, 0, BARRACKS, 0, 0),
+            conyard_ent(2, 0, CONYARD, 4, 0),
+        ],
+    );
+    for _ in 0..100 {
+        apply_enqueue(&mut w, &r, 0, INFANTRY).expect("前 100 条可入队");
+    }
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, INFANTRY),
+        Err(CmdError::QueueFull { player: 0 }),
+        "第 101 条拒绝"
+    );
+    assert_eq!(q(&w, 0, ItemCategory::Infantry).len(), 100);
+    assert_eq!(w.players[&0].funds, 0, "Err 路径不动资金");
+    // 建筑单槽仍独立生效
+    apply_enqueue(&mut w, &r, 0, POWER_PLANT).expect("建筑类别不占单位队列名额");
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, REFINERY),
+        Err(CmdError::QueueBusy { player: 0, item: REFINERY })
+    );
 }
 
 // ===========================================================================

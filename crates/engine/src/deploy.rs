@@ -66,8 +66,8 @@ pub enum CmdError {
     /// 生产前置失败：该席位无条目所属类别的**已完成**生产建筑（在建不计，
     /// 见 [`crate::economy::production::apply_enqueue`]）。
     NoProductionBuilding { player: PlayerId, item: ItemId },
-    /// 资金不足（入队需一次性扣全款）。
-    InsufficientFunds { player: PlayerId },
+    /// 同类别队列已达上限（[`crate::economy::production::MAX_QUEUE_PER_CATEGORY`] 条）。
+    QueueFull { player: PlayerId },
     /// 该席位无此条目的完成未放置建筑（`pending_placement` 无匹配条目）。
     NoPendingPlacement { player: PlayerId, item: ItemId },
     /// 建筑类别是**单槽**：已有在建/待放置条目时拒绝再次入队。
@@ -94,7 +94,9 @@ impl fmt::Display for CmdError {
             CmdError::NoProductionBuilding { player, item } => {
                 write!(f, "席位 {player} 无条目 {item} 所属类别的已完成生产建筑（在建不计）")
             }
-            CmdError::InsufficientFunds { player } => write!(f, "席位 {player} 资金不足"),
+            CmdError::QueueFull { player } => {
+                write!(f, "席位 {player} 该类别队列已满（上限 100 条）")
+            }
             CmdError::QueueBusy { player, item } => {
                 write!(f, "席位 {player} 建筑队列已占用（单槽），拒绝条目 {item}")
             }

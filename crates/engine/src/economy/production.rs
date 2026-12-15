@@ -272,7 +272,11 @@ fn create_entity(
 /// 校验顺序写死（失败整体拒绝、绝不动世界）：席位存在 → 条目存在 →
 /// **非建造手段类**（[`CmdError::NotProducible`]，第一版禁产第二基地）→
 /// **生产前置**（对应类别须有**已完成**生产建筑，[`CmdError::NoProductionBuilding`]）→
-/// 资金足够（[`CmdError::InsufficientFunds`]）→ 一次性扣全款、追加该类别队尾。
+/// 建筑单槽（[`CmdError::QueueBusy`]）/ 同类别队列上限
+/// [`MAX_QUEUE_PER_CATEGORY`]（[`CmdError::QueueFull`]）→ 追加该类别队尾。
+///
+/// **不校验资金**（欠款入队）：入队不扣款，之后 `tick_production` 按进度逐 tick 扣，
+/// 资金不足付不起当 tick 的进度款就停滞（不推进、不扣款），钱到继续；取消/被毁按已付退。
 /// 条目 `total = max(cost × 1000, 1)`（‰资金进度单位，见模块契约）。
 ///
 /// **生产前置（决策裁定）**：`Build`/`Train` 要求该席位存在条目所属类别的
@@ -310,14 +314,19 @@ pub fn apply_enqueue(
             return Err(CmdError::QueueBusy { player, item });
         }
     }
-    {
-        let p = world.players.get(&player).expect("席位已证存在");
-        if p.funds < cost {
-            return Err(CmdError::InsufficientFunds { player });
+    // **队列上限**（单位类别；建筑单槽已在上方拦住）：防 0 元无限堆单。
+    if category != ItemCategory::Building {
+        let len = world
+            .queues
+            .get(&(player, category))
+            .map(|q| q.len())
+            .unwrap_or(0);
+        if len >= MAX_QUEUE_PER_CATEGORY {
+            return Err(CmdError::QueueFull { player });
         }
     }
-    // **渐进扣款**（RA2 口径）：入队只校验「当前可负担」，**不当场扣钱**；
-    // `tick_production` 按进度逐 tick 扣，取消/被毁时退「已付」部分。
+    // **欠款入队 + 渐进扣款**：入队不校验资金、也不当场扣钱；
+    // `tick_production` 按进度逐 tick 扣，断钱即停滞，取消/被毁时退「已付」部分。
     world
         .queues
         .entry((player, category))
@@ -380,6 +389,8 @@ fn has_completed_producer(
 /// 2026-12-14 用户反馈基础建造速度太慢，从 2000 再翻一倍）。与电力倍率、
 /// 多生产建筑倍率**相乘**。
 const PRODUCTION_RATE_PERMILLE: u64 = 4000;
+/// 同类别队列上限（单位类别；建筑仍是单槽）：0 元也能入队后防无限堆单。
+pub const MAX_QUEUE_PER_CATEGORY: usize = 100;
 
 /// 多生产建筑加速倍率（‰）：该类别**已完成**的生产建筑数量 n →
 /// `1000 + 500×(n−1)`，封顶 `4000`（1 栋 1×、2 栋 1.5×、3 栋 2×、7 栋及以上 4×）。
