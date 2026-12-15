@@ -495,7 +495,160 @@ class Executor:
         return kinds, notes
 
     def _army(self, obs, own):
-        return [], []
+        rules = self.rules
+        intent = self.intent
+        if intent is None:
+            return [], []
+        army = core_units(obs, rules)
+        if not army:
+            return [], []
+        ids = [e["id"] for e in army]
+        kinds, notes = [], []
+        # 逐单位 10 格索敌（两种姿态通用）：有目标 → 全体 Attack 威胁最高者
+        target = pick_attack_target(obs, rules, ids)
+        if target is not None:
+            kinds.append(protocol.kind_attack(ids, target))
+            notes.append("[E] 进攻 %d 单位→#%d" % (len(ids), target))
+            return kinds, notes
+        conyard = _find_conyard(obs, rules)
+        if conyard is None:
+            return kinds, notes
+        cx, cy = _center(conyard, rules)
+        if intent.stance == "defend":
+            enemies = [e for e in obs.get("entities", []) if e["owner"] != obs["you"]]
+            near = [e for e in enemies if _cheb((e["gx"], e["gy"]), (cx, cy)) <= DEFEND_RADIUS]
+            if near:
+                t = min(near, key=lambda e: (_cheb((e["gx"], e["gy"]), (cx, cy)), e["id"]))
+                kinds.append(protocol.kind_attack(ids, t["id"]))
+                notes.append("[E] 防守反击 %d 单位→#%d" % (len(ids), t["id"]))
+                return kinds, notes
+            w = int(self.layers.get("w", 0) or 0) or 96
+            h = int(self.layers.get("h", 0) or 0) or 96
+            rx = min(max(cx + RALLY_OFFSET, 0), w - 1)
+            ry = min(max(cy + RALLY_OFFSET, 0), h - 1)
+            if any(_cheb((e["gx"], e["gy"]), (rx, ry)) > RALLY_LEASH for e in army):
+                kinds.append(protocol.kind_move(ids, rx, ry))
+                notes.append("[E] 集结 %d 单位→(%d,%d)" % (len(ids), rx, ry))
+            return kinds, notes
+        tx, ty = resolve_attack_point(obs, rules, self.layers, intent)
+        kinds.append(protocol.kind_move(ids, tx, ty))
+        notes.append("[E] 推进 %d 单位→(%d,%d)" % (len(ids), tx, ty))
+        return kinds, notes
+
+
+DEFEND_RADIUS = 16
+RALLY_OFFSET = 3
+RALLY_LEASH = 4
+ENGAGE_RADIUS = 10
+
+
+def _cheb(a, b):
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1]))
+
+
+def _center(e, rules):
+    nm = _item_name_by_id(rules, e["kind"])
+    fp = rules.get(nm, {}).get("footprint", [1, 1]) if nm else [1, 1]
+    return (e["gx"] + int(fp[0]) // 2, e["gy"] + int(fp[1]) // 2)
+
+
+def threat_score(name, rules):
+    """威胁分：weapon.damage*1000//cooldown_ticks；无武器 = 0。"""
+    w = rules.get(name, {}).get("weapon") if name else None
+    if not w:
+        return 0
+    cd = int(w.get("cooldown_ticks", 1)) or 1
+    return int(w.get("damage", 0)) * 1000 // cd
+
+
+def core_units(obs, rules):
+    """己方作战单位：infantry / vehicle 且不是矿车、不在施工。"""
+    out = []
+    for e in obs.get("entities", []):
+        if e["owner"] != obs["you"] or e.get("constructing") is not None:
+            continue
+        nm = _item_name_by_id(rules, e["kind"])
+        r = rules.get(nm, {}) if nm else {}
+        if r.get("category") in ("infantry", "vehicle") and not r.get("mine_ore"):
+            out.append(e)
+    return out
+
+
+def _find_conyard(obs, rules):
+    own = [e for e in obs.get("entities", []) if e["owner"] == obs["you"]]
+    for e in own:
+        nm = _item_name_by_id(rules, e["kind"])
+        if nm and rules.get(nm, {}).get("is_conyard") and e.get("constructing") is None:
+            return e
+    return None
+
+
+def pick_attack_target(obs, rules, unit_ids, radius=ENGAGE_RADIUS):
+    """逐单位索敌：任一 `unit_ids` 单位 radius 格内的敌方实体为候选；
+    先威胁分高、再离最近己方作战单位近、再 EntityId 小。"""
+    you = obs["you"]
+    id_set = set(unit_ids)
+    units = [e for e in obs.get("entities", []) if e["owner"] == you and e["id"] in id_set]
+    if not units:
+        return None
+    cands = []
+    for e in obs.get("entities", []):
+        if e["owner"] == you:
+            continue
+        nearest = min(_cheb((u["gx"], u["gy"]), (e["gx"], e["gy"])) for u in units)
+        if nearest > radius:
+            continue
+        nm = _item_name_by_id(rules, e["kind"])
+        cands.append((-threat_score(nm, rules) if nm else 0, nearest, e["id"]))
+    if not cands:
+        return None
+    cands.sort()
+    return cands[0][2]
+
+
+def resolve_attack_point(obs, rules, layers, intent):
+    """attack 姿态的战略目标点：坐标 / 方位走到边界 / 敌方基地（退化链）/ 地图中心。"""
+    kind, val = intent.attack_target
+    w = int(layers.get("w", 0) or 0) or 96
+    h = int(layers.get("h", 0) or 0) or 96
+    if kind == "cell":
+        return val
+    conyard = _find_conyard(obs, rules)
+    if conyard is None:
+        return (w // 2, h // 2)
+    cx, cy = _center(conyard, rules)
+    if kind == "dir":
+        dx, dy = DIRS8[val]
+        ks = []
+        if dx > 0:
+            ks.append((w - 1 - cx) // dx)
+        elif dx < 0:
+            ks.append((0 - cx) // dx)
+        if dy > 0:
+            ks.append((h - 1 - cy) // dy)
+        elif dy < 0:
+            ks.append((0 - cy) // dy)
+        k = min(ks) if ks else 0
+        return (
+            max(0, min(w - 1, cx + dx * k)),
+            max(0, min(h - 1, cy + dy * k)),
+        )
+    enemies = [e for e in obs.get("entities", []) if e["owner"] != obs["you"]]
+    if not enemies:
+        return (w // 2, h // 2)
+    conyards = [
+        e
+        for e in enemies
+        if rules.get(_item_name_by_id(rules, e["kind"]) or "", {}).get("is_conyard")
+    ]
+    buildings = [
+        e
+        for e in enemies
+        if rules.get(_item_name_by_id(rules, e["kind"]) or "", {}).get("category") == "building"
+    ]
+    cands = conyards or buildings or enemies
+    target = min(cands, key=lambda e: (_cheb((e["gx"], e["gy"]), (cx, cy)), e["id"]))
+    return _center(target, rules)
 
 
 def _layer8():
@@ -657,3 +810,51 @@ def selftest():
     ex5.apply_intent(Intent(miner_target=0, train={"infantry": 5}, army_target=5))
     kinds, _ = ex5.tick(obs_of(200, [ent(1, 2, 3, 3)]))
     assert not any("Train" in k for k in kinds), kinds
+
+    # ---- Task 5: 部队调度 ----
+    def u(i, kind, x, y):
+        return {"id": i, "owner": 1, "kind": kind, "gx": x, "gy": y, "hp": 100,
+                "constructing": None, "primary": False}
+
+    def en(i, kind, x, y):
+        return {"id": i, "owner": 0, "kind": kind, "gx": x, "gy": y, "hp": 100,
+                "constructing": None, "primary": False}
+
+    assert threat_score("vehicle", rules) == 1000 and threat_score("infantry", rules) == 625
+    assert threat_score("miner", rules) == 0 and threat_score("conyard", rules) == 0
+
+    # 逐单位 10 格：敌人坦克离我方第二个步兵 5 格 → 触发；且威胁（坦克）优先于更近的步兵
+    obs_a = {"you": 1, "entities": [u(1, 8, 10, 10), u(2, 8, 50, 50), en(9, 9, 55, 55), en(10, 8, 12, 10)]}
+    assert pick_attack_target(obs_a, rules, [1, 2]) == 9
+    obs_b = {"you": 1, "entities": [u(1, 8, 10, 10), en(9, 9, 55, 55)]}
+    assert pick_attack_target(obs_b, rules, [1]) is None
+
+    lay20 = {"w": 20, "h": 20, "walk": [], "build": []}
+    obs_c = {"you": 1, "entities": [u(1, 2, 5, 5), en(8, 2, 12, 12)]}
+    assert resolve_attack_point(obs_c, rules, lay20, Intent(attack_target=("dir", "NE"))) == (12, 0)
+    assert resolve_attack_point(obs_c, rules, lay20, Intent(attack_target=("cell", (3, 4)))) == (3, 4)
+    assert resolve_attack_point(obs_c, rules, lay20, Intent(attack_target=("enemy_base", None))) == (13, 13)
+    obs_d = {"you": 1, "entities": [u(1, 2, 5, 5)]}
+    assert resolve_attack_point(obs_d, rules, lay20, Intent(attack_target=("enemy_base", None))) == (10, 10)
+
+    # attack 姿态：10 格内有敌人 → 全体 Attack 威胁最高者
+    exa = Executor(rules, lay20, commander.PlanQueue())
+    exa.apply_intent(Intent(stance="attack", attack_target=("dir", "NE")))
+    k, notes = exa.tick(obs_of(200, obs_a["entities"]))
+    atk = [x for x in k if "Attack" in x or "Move" in x]
+    assert atk == [{"Attack": {"units": [1, 2], "target": 9}}], (kinds, notes)
+
+    # attack 姿态：10 格内无敌人 → 全体 Move 朝目标点（NE → (12,0)）
+    k, notes = exa.tick(obs_of(240, [u(1, 2, 5, 5), u(2, 8, 8, 8)]))
+    mv = [x for x in k if "Move" in x]
+    assert mv == [{"Move": {"units": [2], "to": {"x": 12, "y": 0}}}], (k, notes)
+
+    # defend 姿态：敌人在建造厂 16 格内 → Attack；否则在集结点附近就不发指令
+    exd = Executor(rules, lay20, commander.PlanQueue())
+    exd.apply_intent(Intent(stance="defend"))
+    k, _ = exd.tick(obs_of(200, [u(1, 2, 5, 5), u(2, 8, 8, 8), en(9, 9, 9, 9)]))
+    assert [x for x in k if "Attack" in x] == [{"Attack": {"units": [2], "target": 9}}], k
+    k, _ = exd.tick(obs_of(240, [u(1, 2, 5, 5), u(2, 8, 8, 8)]))   # 8,8 距集结点(9,9) ≤4
+    assert not [x for x in k if "Attack" in x or "Move" in x], k
+    k, _ = exd.tick(obs_of(280, [u(1, 2, 5, 5), u(2, 8, 15, 15)]))  # 离集结点远 → 集结
+    assert [x for x in k if "Move" in x] == [{"Move": {"units": [2], "to": {"x": 9, "y": 9}}}], k
