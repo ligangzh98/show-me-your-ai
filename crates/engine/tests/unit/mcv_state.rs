@@ -15,10 +15,10 @@
 use std::collections::BTreeMap;
 
 use engine::{
-    advance_construction, apply_cancel_deploy, apply_damage, apply_deploy, complete_construction,
-    hash_state, initial_deploy_state, CmdError, DeployState, Entity, EntityId, Fixed, ItemId,
-    MapData, MapState, MoveIntegrator, PlaceError, PlayerId, RngState, Ruleset, WorldState,
-    COORD_SCALE,
+    advance_construction, apply_cancel_deploy, apply_damage, apply_deploy, can_place_ignoring,
+    complete_construction, hash_state, initial_deploy_state, CmdError, DeployState, Entity,
+    EntityId, Fixed, GridPos, ItemId, MapData, MapState, MoveIntegrator, OrderSummary, PlaceError,
+    PlayerId, RngState, Ruleset, WorldState, COORD_SCALE,
 };
 
 /// 真数据表（测试即校验仓库内数据文件可加载且自洽）。
@@ -87,7 +87,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
         players: BTreeMap::new(),
         queues: BTreeMap::new(),
         entities: ents,
-        map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        map: MapState::new(0, 0, Vec::new(), BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 0,
@@ -123,10 +123,11 @@ fn test_mcv_deploy_transition_atomically() {
     let e = &w.entities[&1];
     // 调用返回后即「建造厂（在建）」，施工进度从 0 开始——无第三种中间态：
     // 枚举结构上只有三态，观察点上只见过边的两个端点。
+    // E6：BuildingUnderConstruction 新增 orig（部署前 MCV 左上角格）。
     assert_eq!(
         e.deploy,
-        Some(DeployState::BuildingUnderConstruction { progress: 0, from_item: MCV }),
-        "部署生效即原子归类为建造厂（在建），progress 从 0 起、from_item 记来源 MCV 条目"
+        Some(DeployState::BuildingUnderConstruction { progress: 0, from_item: MCV, orig: GridPos { x: 4, y: 4 } }),
+        "部署生效即原子归类为建造厂（在建），progress 从 0 起、from_item 记来源 MCV 条目、orig 记原坐标"
     );
     assert_ne!(hash_state(&w), h_before, "转移必须真实改变权威状态");
     // 身份翻转（不是「MCV 套个状态」）：kind 原子换建造厂条目，血量绝对值携带。
@@ -135,6 +136,20 @@ fn test_mcv_deploy_transition_atomically() {
     assert_eq!(e.owner, 0, "归属不变");
     // 任意稳定状态实体必属三类之一（机动 MCV / 建造厂 / 其它），无「两者皆非」真空。
     assert!(matches!(e.deploy, Some(_)), "部署链实体不得落入「其它」类（None）真空");
+}
+
+/// PF3：MCV 自身占地与目标足迹重叠时，ignore=Some(自身) 可放、None 因自碰撞不可放。
+#[test]
+fn test_can_place_ignore_self() {
+    let map = blank_map(16, 16);
+    let r = rules();
+    let w = world(vec![mcv(7, 0, 4, 4, 1_000)]);
+    let at = GridPos { x: 4, y: 4 };
+    let err = can_place_ignoring(&map, &w, &r, CONYARD, at, None).expect_err("不忽略自身应碰撞");
+    assert!(matches!(err, PlaceError::Occupied { .. }), "应为 Occupied，得到 {err:?}");
+    let fp = can_place_ignoring(&map, &w, &r, CONYARD, at, Some(7))
+        .expect("ignore=Some(自身) 应可放置");
+    assert_eq!(fp, (3, 2), "返回建造厂占地");
 }
 
 // ===========================================================================
@@ -200,15 +215,16 @@ fn test_construction_progress_advances_and_completes() {
 
     // 施工进度推进（骨架钩子：推进量由生产系统供给，本任务只建状态与转移）。
     assert_eq!(advance_construction(&mut w, 1, 300), Ok(300), "推进应返回新进度");
+    // E6：断言补充 orig 字段（部署前 (4,4)）。
     assert_eq!(
         w.entities[&1].deploy,
-        Some(DeployState::BuildingUnderConstruction { progress: 300, from_item: MCV }),
+        Some(DeployState::BuildingUnderConstruction { progress: 300, from_item: MCV, orig: GridPos { x: 4, y: 4 } }),
         "进度累积进权威状态，from_item 不变"
     );
     assert_eq!(advance_construction(&mut w, 1, u32::MAX), Ok(u32::MAX), "进度饱和不回绕");
     assert_eq!(
         w.entities[&1].deploy,
-        Some(DeployState::BuildingUnderConstruction { progress: u32::MAX, from_item: MCV })
+        Some(DeployState::BuildingUnderConstruction { progress: u32::MAX, from_item: MCV, orig: GridPos { x: 4, y: 4 } })
     );
 
     // 边 2：施工完成 → 建造厂（完成）；from_item 随变体原样保留。
@@ -381,7 +397,7 @@ fn test_tick_construction_completes_at_build_time() {
     for t in 1..build_time {
         engine::tick_construction(&mut w, &r);
         match w.entities[&1].deploy {
-            Some(DeployState::BuildingUnderConstruction { progress, from_item }) => {
+            Some(DeployState::BuildingUnderConstruction { progress, from_item, orig: _ }) => {
                 assert_eq!(progress, t as u32, "每 tick 恰 +1（第 {t} tick）");
                 assert_eq!(from_item, MCV, "from_item 全程保留来源 MCV");
             }
@@ -404,4 +420,72 @@ fn test_tick_construction_completes_at_build_time() {
         engine::tick_construction(&mut w, &r);
     }
     assert_eq!(hash_state(&w), h, "完成态无转移（施工驱动只动在建态）");
+}
+
+
+// ===========================================================================
+// E6（审查 B15）：部署清移动态、取消部署还原原坐标、orig 入哈希
+// ===========================================================================
+
+/// 当前有 move_target / attack_target / order / 积分进度时部署 → 全部清空。
+#[test]
+fn test_deploy_clears_motion_fields() {
+    let map = blank_map(16, 16);
+    let r = rules();
+    let mut w = world(vec![mcv(1, 0, 4, 4, 1_000)]);
+    {
+        let e = w.entities.get_mut(&1).unwrap();
+        e.move_target = Some(GridPos { x: 9, y: 9 });
+        e.attack_target = Some(2);
+        e.auto_attack = true;
+        e.order = Some(OrderSummary::Move { to: GridPos { x: 9, y: 9 } });
+        e.move_int.path_param = 3;
+        e.move_int.remainder = Fixed(77);
+    }
+    apply_deploy(&map, &mut w, &r, 1).expect("部署应生效");
+    let e = &w.entities[&1];
+    assert_eq!(e.move_target, None, "清 move_target");
+    assert_eq!(e.attack_target, None, "清 attack_target");
+    assert_eq!(e.order, None, "清 order");
+    assert_eq!(e.move_int.path_param, 0, "清 path_param");
+    assert_eq!(e.move_int.remainder, Fixed(0), "清 remainder");
+    assert!(!e.auto_attack, "清 auto_attack");
+}
+
+/// 在会触发 deploy_anchor 偏移的位置部署（地图右侧向左居中），取消还原原位。
+#[test]
+fn test_cancel_deploy_restores_original_cell() {
+    let map = blank_map(16, 16);
+    let r = rules();
+    let mut w = world(vec![mcv(1, 0, 12, 4, 1_000)]);
+    let orig = GridPos { x: 12, y: 4 };
+    apply_deploy(&map, &mut w, &r, 1).expect("部署应生效");
+    let deployed_pos = (w.entities[&1].pos_x, w.entities[&1].pos_y);
+    assert_ne!(deployed_pos, (Fixed(12 * COORD_SCALE), Fixed(4 * COORD_SCALE)), "偏移生效");
+    assert_eq!(
+        w.entities[&1].deploy,
+        Some(DeployState::BuildingUnderConstruction { progress: 0, from_item: MCV, orig }),
+        "orig 记录部署前左上角格"
+    );
+    apply_cancel_deploy(&mut w, &r, 1).expect("在建可取消");
+    let e = &w.entities[&1];
+    assert_eq!((e.pos_x, e.pos_y), (Fixed(orig.x as i64 * COORD_SCALE), Fixed(orig.y as i64 * COORD_SCALE)), "取消还原原坐标");
+    assert_eq!(e.deploy, Some(DeployState::McvMobile));
+    assert_eq!(e.move_target, None, "取消后不保留旧移动目标");
+}
+
+/// DeployState::BuildingUnderConstruction.orig 参与状态哈希。
+#[test]
+fn test_deploy_state_orig_in_hash() {
+    let map = blank_map(16, 16);
+    let r = rules();
+    let mut w = world(vec![mcv(1, 0, 4, 4, 1_000)]);
+    apply_deploy(&map, &mut w, &r, 1).expect("部署应生效");
+    let h0 = hash_state(&w);
+    let mut w2 = w.clone();
+    match &mut w2.entities.get_mut(&1).unwrap().deploy {
+        Some(DeployState::BuildingUnderConstruction { orig, .. }) => orig.x += 1,
+        other => panic!("应为在建态: {other:?}"),
+    }
+    assert_ne!(hash_state(&w2), h0, "orig 必须进哈希");
 }

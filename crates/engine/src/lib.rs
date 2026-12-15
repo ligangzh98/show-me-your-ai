@@ -19,6 +19,7 @@ pub mod engine;
 pub mod hash;
 pub mod host;
 pub mod intake;
+pub mod lifecycle;
 pub mod log;
 pub mod map;
 pub mod mapgen;
@@ -44,20 +45,25 @@ pub use economy::power::{
 };
 pub use economy::production::{
     apply_enqueue, apply_place, apply_set_primary, on_building_destroyed, tick_production,
+    MAX_QUEUE_PER_CATEGORY,
 };
 pub use economy::repair::{apply_repair, apply_sell, tick_repairs};
 pub use engine::{Engine, EngineConfig, InitError, TickRecord};
-pub use hash::hash_state;
+pub use hash::{hash_state, hash_state_with_verdict, VerdictView};
 pub use host::{
     game_meta, load_data, m0_map, m0_meta, m0_rules, m0_ruleset_hash, run_headless, HeadlessBot,
     HostError, RunSummary, ENGINE_VERSION, M0_MAP_HASH,
 };
 pub use intake::{DropReason, NoOpRecord, SubmitError};
+pub use lifecycle::remove_entity;
 pub use log::{replay, CommandLog, LogError, LogMeta, Replay, LOG_FORMAT};
-pub use map::{can_place, validate_map, InitialEntity, MapData, MapError, PlaceError};
-pub use mapgen::{generate, MapGenParams, MAPGEN_VERSION};
+pub use map::{
+    can_place, can_place_ignoring, placement_check, validate_map, InitialEntity, MapData, MapError,
+    PlaceError,
+};
+pub use mapgen::{generate, Layout, MapGenParams, MAPGEN_VERSION};
 pub use move_::{cell_at, find_path, step_movement, step_movement_with_cache, MoveCache};
-pub use observe::{build_observation, visible, VisionState};
+pub use observe::{build_observation, visible, VisionState, ORE_FULL_INTERVAL};
 pub use protocol::*;
 pub use rng::RngState;
 pub use ruleset::{
@@ -66,10 +72,10 @@ pub use ruleset::{
 };
 pub use session::{ObsQueue, Session, BOT_PLAYER_GRACE_MS, HUMAN_PLAYER_GRACE_MS, OBS_QUEUE_CAP};
 pub use state::{
-    DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, QueueEntry,
-    WorldState,
+    DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, OrderSummary,
+    PlayerState, QueueEntry, WorldState,
 };
-pub use tcp_host::run_tcp_host;
+pub use tcp_host::{run_tcp_host, run_tcp_host_with_human_slots};
 pub use teams::{TeamAssignment, TeamError};
 pub use verdict::rout::has_build_means;
 pub use verdict::{

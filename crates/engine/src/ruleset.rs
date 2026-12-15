@@ -159,6 +159,13 @@ pub const DEFAULT_STARTING_FUNDS: i64 = 10_000;
 /// 默认护甲（承受伤害千分比 = 1000 = 无减伤）：TOML 缺省 `armor_permille` 取值。
 pub const DEFAULT_ARMOR_PERMILLE: i64 = 1000;
 
+/// 默认建造半径（格）：`first.toml` 的 `build_radius` 必填。
+pub const DEFAULT_BUILD_RADIUS: i64 = 8;
+/// 默认同类别队列上限：`first.toml` 的 `max_queue_per_category` 必填。
+pub const DEFAULT_MAX_QUEUE_PER_CATEGORY: usize = 100;
+/// 默认全局生产速率（‰）：`first.toml` 的 `production_rate_permille` 必填。
+pub const DEFAULT_PRODUCTION_RATE_PERMILLE: u64 = 4000;
+
 /// 规则集：条目表 + 数值换算常量。权威数值口径经 [`Ruleset::hash`] 对外承诺。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ruleset {
@@ -180,6 +187,12 @@ pub struct Ruleset {
     /// 地图初始实体建立席位时入账 [`crate::state::PlayerState::funds`]。
     /// 影响胜负的数值 → 参与 [`Ruleset::hash`]。
     pub starting_funds: i64,
+    /// 建造半径（格，边到边 Chebyshev，默认 [`DEFAULT_BUILD_RADIUS`] = 8）。
+    pub build_radius: i64,
+    /// 同类别单位队列上限（默认 [`DEFAULT_MAX_QUEUE_PER_CATEGORY`] = 100）。
+    pub max_queue_per_category: usize,
+    /// 基准生产速度（‰，默认 [`DEFAULT_PRODUCTION_RATE_PERMILLE`] = 4000）。
+    pub production_rate_permille: u64,
 }
 
 impl Default for Ruleset {
@@ -192,6 +205,9 @@ impl Default for Ruleset {
             tick_hz: DEFAULT_TICK_HZ,
             low_power_floor_permille: crate::economy::power::PRODUCTION_SPEED_FLOOR_PERMILLE,
             starting_funds: DEFAULT_STARTING_FUNDS,
+            build_radius: DEFAULT_BUILD_RADIUS,
+            max_queue_per_category: DEFAULT_MAX_QUEUE_PER_CATEGORY,
+            production_rate_permille: DEFAULT_PRODUCTION_RATE_PERMILLE,
         }
     }
 }
@@ -234,6 +250,10 @@ struct RulesetFile {
     /// 开局资金（每席位）：缺省 = [`DEFAULT_STARTING_FUNDS`]。
     #[serde(default = "default_starting_funds")]
     starting_funds: i64,
+    /// R1：必填全局规则字段（缺字段拒载，防旧规则表静默失配）。
+    build_radius: i64,
+    max_queue_per_category: i64,
+    production_rate_permille: i64,
 }
 
 /// TOML 缺省低电惩罚下限 = 设计写死 250（1/4）。
@@ -325,6 +345,27 @@ impl Ruleset {
             )));
         }
         rules.starting_funds = file.starting_funds;
+        if file.build_radius < 0 {
+            return Err(RulesetError::Parse(format!(
+                "build_radius 取值 {} 越契约（不得为负）",
+                file.build_radius
+            )));
+        }
+        if file.max_queue_per_category < 1 {
+            return Err(RulesetError::Parse(format!(
+                "max_queue_per_category 取值 {} 越契约（必须 ≥ 1）",
+                file.max_queue_per_category
+            )));
+        }
+        if file.production_rate_permille < 1 {
+            return Err(RulesetError::Parse(format!(
+                "production_rate_permille 取值 {} 越契约（必须 ≥ 1）",
+                file.production_rate_permille
+            )));
+        }
+        rules.build_radius = file.build_radius;
+        rules.max_queue_per_category = file.max_queue_per_category as usize;
+        rules.production_rate_permille = file.production_rate_permille as u64;
         for it in file.items {
             let item = it.id;
             if rules.items.contains_key(&item) {
@@ -419,6 +460,9 @@ impl Ruleset {
         put_u32(&mut out, self.tick_hz);
         put_i64(&mut out, self.low_power_floor_permille);
         put_i64(&mut out, self.starting_funds);
+        put_i64(&mut out, self.build_radius);
+        put_u64(&mut out, self.max_queue_per_category as u64);
+        put_u64(&mut out, self.production_rate_permille);
         put_u64(&mut out, self.items.len() as u64);
         for (id, def) in &self.items {
             put_u32(&mut out, *id);
@@ -468,8 +512,9 @@ impl Ruleset {
 /// 载荷 → v2；顶层增 `low_power_floor_permille` 低电惩罚下限 → v3；条目增
 /// `category`/`produces` 显式类别 → v4；顶层增 `starting_funds` 开局资金 → v5；
 /// 条目增 `build_time` 施工时长 → v6；条目增 `speed` 移动速度 → v7；条目增
-/// `armor_permille` 护甲减伤（战斗，Task 15）→ v8）。
-const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v8";
+/// `armor_permille` 护甲减伤（战斗，Task 15）→ v8；顶层增 `build_radius` /
+/// `max_queue_per_category` / `production_rate_permille`（P6 R1）→ v9）。
+const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v9";
 
 // ---- 规范化编码：定长大端（与 `hash.rs` 同纪律）----
 

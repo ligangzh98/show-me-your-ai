@@ -33,7 +33,8 @@ const MCV: u32 = 1;
 const VEHICLE: u32 = 9;
 
 /// 战车满血（item 9）：受伤沉淀断言的锚点。
-const VEHICLE_HP: i64 = 300;
+// R3：载具 hp 300→550。
+const VEHICLE_HP: i64 = 550;
 
 /// 对战脚本实体 id 口径（`battle_map()` 的 `initial` 文件序）。
 const P0_MOVERS: [u64; 5] = [0, 1, 2, 3, 4];

@@ -18,6 +18,7 @@
 import argparse
 import sys
 
+import commander
 import protocol
 
 
@@ -30,9 +31,604 @@ def sample_handshake():
         "hp_scale": 256,
         "money_scale": 1,
         "tick_hz": 20,
+        "teams": [0, 1],
         "slot": 1,
         "role": "Player",
     }
+
+
+def _st_raw_obs(tick):
+    return {
+        "tick": tick,
+        "you": 1,
+        "entities": [],
+        "economy": {"funds": 0, "power_supply": 0, "power_demand": 0},
+    }
+
+
+def _st_obs(tick=100, entities=None, funds=10000, production=None, pending=None, **extra):
+    obs = {
+        "tick": tick,
+        "you": 1,
+        "entities": list(entities or []),
+        "economy": {"funds": funds, "power_supply": 0, "power_demand": 0},
+        "production": list(production or []),
+        "pending_placement": list(pending or []),
+        "ore": [],
+    }
+    obs.update(extra)
+    return obs
+
+
+# ---------------------------------------------------------------------------
+# P5 A8–A16 回归自测（每个 Task 一个或多个独立 `_st_xxx`）
+# ---------------------------------------------------------------------------
+
+
+def _st_read_line_split_across_recv():
+    import socket
+    import threading
+    import time
+
+    a, b = socket.socketpair()
+
+    def peer():
+        for part in (b'{"ti', b'ck":1}', b"\n"):
+            b.sendall(part)
+            time.sleep(0.005)
+
+    th = threading.Thread(target=peer)
+    th.start()
+    try:
+        buf = bytearray()
+        line = protocol.read_line(a, buf)
+        th.join(1.0)
+        assert line == b'{"tick":1}', line
+        assert bytes(buf) == b"", buf
+    finally:
+        a.close()
+        b.close()
+
+
+def _st_read_line_too_long():
+    import socket
+    import threading
+
+    a, b = socket.socketpair()
+
+    def sender():
+        try:
+            b.sendall(b"x" * (70 * 1024))
+        except OSError:
+            pass
+
+    th = threading.Thread(target=sender, daemon=True)
+    th.start()
+    try:
+        try:
+            protocol.read_line(a, bytearray())
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("超过 limit 的行必须抛 ValueError")
+    finally:
+        a.close()
+        b.close()
+        th.join(1.0)
+
+
+def _st_handshake_keeps_leftover():
+    import socket
+    import threading
+    import time
+
+    a, b = socket.socketpair()
+    hs = sample_handshake()
+    payload = (
+        protocol.encode_line(hs).encode("utf-8")
+        + b"\n"
+        + protocol.encode_line(_st_raw_obs(1)).encode("utf-8")
+        + b"\n"
+        + protocol.encode_line(_st_raw_obs(2)).encode("utf-8")
+        + b"\n"
+    )
+    th = threading.Thread(target=lambda: b.sendall(payload))
+    th.start()
+    try:
+        reply, left = protocol.handshake_read(a)
+        th.join(1.0)
+        assert protocol.decode_line(reply) == hs, reply
+        got = []
+        ev = threading.Event()
+
+        def on_obs(obs):
+            got.append(obs["tick"])
+            ev.set()
+            return [], []
+
+        link = commander.Link(a, hs, 1, on_obs=on_obs, initial_buf=left)
+        link.start()
+        deadline = time.time() + 2.0
+        while len(got) < 2 and time.time() < deadline:
+            time.sleep(0.005)
+        link.closed = True
+        link.thread.join(1.0)
+        assert got == [1, 2], got
+    finally:
+        a.close()
+        b.close()
+
+
+def _st_on_obs_exception_does_not_kill_reader():
+    import socket
+    import threading
+    import time
+
+    a, b = socket.socketpair()
+    hs = sample_handshake()
+    logs = []
+    attempts = []
+    cond = threading.Condition()
+
+    def on_obs(obs):
+        with cond:
+            attempts.append(obs["tick"])
+            cond.notify_all()
+            if obs["tick"] == 3:
+                raise KeyError("boom")
+        return [], []
+
+    link = commander.Link(a, hs, 1, on_obs=on_obs, log_fn=logs.append)
+    link.start()
+    try:
+        for t in (1, 2, 3, 4, 5):
+            b.sendall(
+                (protocol.encode_line(_st_raw_obs(t)) + "\n").encode("utf-8")
+            )
+            deadline = time.time() + 2.0
+            with cond:
+                while t not in attempts and time.time() < deadline:
+                    cond.wait(0.02)
+            assert t in attempts, attempts
+        link.closed = True
+        link.thread.join(1.0)
+        assert attempts == [1, 2, 3, 4, 5], attempts
+        tbs = [ln for ln in logs if "Traceback" in ln]
+        assert len(tbs) == 1 and "KeyError" in tbs[0], logs
+    finally:
+        a.close()
+        b.close()
+
+
+def _st_decode_failures_close_link():
+    import socket
+    import time
+
+    a, b = socket.socketpair()
+    hs = sample_handshake()
+    logs = []
+    link = commander.Link(a, hs, 1, on_obs=None, log_fn=logs.append)
+    link.start()
+    try:
+        for i in range(200):
+            b.sendall(b"{not json\n")
+            deadline = time.time() + 2.0
+            while link.decode_failures < i + 1 and time.time() < deadline:
+                time.sleep(0.002)
+            assert link.decode_failures == i + 1, (i, link.decode_failures)
+        deadline = time.time() + 2.0
+        while not link.closed and time.time() < deadline:
+            time.sleep(0.005)
+        assert link.closed is True
+    finally:
+        a.close()
+        b.close()
+
+
+def _st_closed_set_on_eof():
+    import socket
+    import time
+
+    a, b = socket.socketpair()
+    hs = sample_handshake()
+    link = commander.Link(a, hs, 1, on_obs=None, log_fn=lambda s: None)
+    link.start()
+    try:
+        b.close()
+        deadline = time.time() + 2.0
+        while not link.closed and time.time() < deadline:
+            time.sleep(0.005)
+        assert link.closed is True
+    finally:
+        a.close()
+
+
+def _st_send_is_blocking():
+    import socket
+
+    a, b = socket.socketpair()
+    a.settimeout(30)
+    try:
+        link = commander.Link(a, sample_handshake(), 1, on_obs=None, log_fn=lambda s: None)
+        assert link.sock.gettimeout() is None, a.gettimeout()
+    finally:
+        a.close()
+        b.close()
+
+
+def _st_send_commands_single_sendall():
+    class _MockSock:
+        def __init__(self):
+            self.calls = []
+
+        def sendall(self, payload):
+            self.calls.append(payload)
+
+    sock = _MockSock()
+    cmds = [
+        {"player": 1, "seq": i, "tick": 2, "kind": {"Stop": {"units": [i]}}}
+        for i in (1, 2, 3)
+    ]
+    n = protocol.send_commands(sock, cmds)
+    assert n == 3, n
+    assert len(sock.calls) == 1, len(sock.calls)
+    lines = sock.calls[0].split(b"\n")
+    assert lines[-1] == b"" and len(lines) - 1 == 3, lines
+    assert [protocol.decode_line(x)["seq"] for x in lines[:-1]] == [1, 2, 3]
+
+
+def _st_dispatch_waits_for_pending():
+    rules = commander.load_rules("data/maps/field_96.toml")
+    obs = _st_obs(tick=100, funds=0, pending=[3])
+    plan = commander.PlanQueue()
+    plan.add(["barracks"])
+    kind, _note = plan.dispatch(obs, rules)
+    assert kind is None, (kind, _note)
+    assert plan.snapshot() == ["barracks"], plan.snapshot()
+
+
+def _st_dispatch_when_clear():
+    rules = commander.load_rules("data/maps/field_96.toml")
+    obs = _st_obs(tick=100, funds=0, pending=[])
+    plan = commander.PlanQueue()
+    plan.add(["barracks"])
+    kind, note = plan.dispatch(obs, rules)
+    assert kind == {"Build": {"item": 6}} and note, (kind, note)
+
+
+def _st_train_capped_with_feedback():
+    rules = commander.load_rules("data/maps/field_96.toml")
+    queued = [
+        {"item": 8, "category": "infantry", "progress": 0, "total": 200000}
+        for _ in range(4)
+    ]
+    obs = _st_obs(tick=100, production=queued)
+    cmds = [{"op": "train", "item": "infantry"} for _ in range(3)]
+    kinds, errs = commander.validate_commands(cmds, obs, rules, (96, 96))
+    assert kinds == [{"Train": {"item": 8}}], (kinds, errs)
+    joined = "；".join(errs)
+    assert "最多 5" in joined and "兵营" in joined, errs
+
+
+def _st_hybrid_economy_respects_pending():
+    import hybrid
+
+    rules = commander.load_rules("data/maps/field_96.toml")
+    lay = {
+        "w": 20,
+        "h": 20,
+        "walk": [[1] * 20 for _ in range(20)],
+        "build": [[1] * 20 for _ in range(20)],
+    }
+    ex = hybrid.Executor(rules, lay, commander.PlanQueue())
+    ex.apply_intent(hybrid.Intent(build_order=["barracks"]))
+    conyard = {
+        "id": 1,
+        "owner": 1,
+        "kind": 2,
+        "gx": 5,
+        "gy": 5,
+        "hp": 1500,
+        "constructing": None,
+        "primary": True,
+    }
+    obs = _st_obs(tick=100, entities=[conyard], funds=1000, production=[], pending=[3])
+    kinds, _notes = ex.tick(obs)
+    assert not any("Build" in k for k in kinds), kinds
+    obs2 = dict(obs, tick=101, pending_placement=[])
+    kinds2, _notes2 = ex.tick(obs2)
+    assert {"Build": {"item": 6}} in kinds2, kinds2
+
+
+def _st_extract_after_thinking_braces():
+    text = '思考 {a:1} 例子\n```json\n{"commands":[]}\n```'
+    obj = commander._extract_json_obj(text)
+    assert obj == {"commands": []}, obj
+
+
+def _st_extract_last_valid():
+    text = '先 {"commands":[1]} 中间 {"commands":[2]} 结束'
+    obj = commander._extract_json_obj(text)
+    assert obj == {"commands": [2]}, obj
+
+
+def _st_extract_none():
+    text = "只有非法花括号 {a:1} 和 {b: 2，没有合法 JSON"
+    obj = commander._extract_json_obj(text)
+    assert obj is None, obj
+
+
+def _st_extract_hybrid_keys():
+    text = '{"foo":1} 然后 {"build_order":["barracks"]}'
+    obj = commander._extract_json_obj(text, want_keys=("build_order",))
+    assert obj == {"build_order": ["barracks"]}, obj
+
+
+def _st_extract_bounded():
+    import time
+
+    text = "{" * 10000
+    started = time.time()
+    obj = commander._extract_json_obj(text)
+    elapsed = time.time() - started
+    assert obj is None and elapsed < 1.0, (obj, elapsed)
+
+
+def _st_item_table_shows_real_build_time():
+    import hybrid
+
+    rules = commander.load_rules("data/maps/field_96.toml")
+    sysmsg = commander.render_system(rules)
+    power_lines = [
+        line for line in sysmsg.splitlines() if "power_plant" in line and "cost=" in line
+    ]
+    assert power_lines and "150 tick" in power_lines[0] and "7.5 秒" in power_lines[0], power_lines
+    conyard_lines = [
+        line for line in sysmsg.splitlines() if line.strip().startswith("- conyard")
+    ]
+    assert conyard_lines and "100 tick" in conyard_lines[0], conyard_lines
+    sys2 = hybrid.render_system_hybrid(rules)
+    assert "150 tick" in sys2 and "7.5 秒" in sys2
+    # A12/R1：速率从规则表读取（缺省回退常量）。
+    assert rules["production_rate_permille"] == 4000, rules.get("production_rate_permille")
+    assert commander.build_ticks(rules["power_plant"], 1000) == 600
+    assert commander.build_ticks(rules["power_plant"], rules["production_rate_permille"]) == 150
+
+
+def _st_ore_cache_keeps_last_on_empty_frame():
+    hs = sample_handshake()
+    protocol.reset_ore_cache()
+    full = {
+        "tick": 20,
+        "you": 1,
+        "entities": [],
+        "economy": {"funds": 0, "power_supply": 0, "power_demand": 0},
+        "ore": [{"x": 12, "y": 44, "amount": 5000}],
+        "ore_tick": 20,
+    }
+    obs = protocol.decode_observation(full, hs)
+    assert obs["ore"] == [{"x": 12, "y": 44, "amount": 5000}], obs
+    assert obs["ore_tick"] == 20
+    empty = {
+        "tick": 21,
+        "you": 1,
+        "entities": [],
+        "economy": {"funds": 0, "power_supply": 0, "power_demand": 0},
+        "ore": [],
+        "ore_tick": 20,
+    }
+    obs2 = protocol.decode_observation(empty, hs)
+    assert obs2["ore"] == [{"x": 12, "y": 44, "amount": 5000}], "空帧沿用缓存"
+    assert obs2["ore_tick"] == 20, "ore_tick 保持最近全量 tick"
+    next_full = dict(full, tick=40, ore_tick=40, ore=[{"x": 3, "y": 4, "amount": 9}])
+    obs3 = protocol.decode_observation(next_full, hs)
+    assert obs3["ore"] == [{"x": 3, "y": 4, "amount": 9}], obs3
+    obs4 = protocol.decode_observation(dict(empty, tick=41, ore_tick=40), hs)
+    assert obs4["ore"] == [{"x": 3, "y": 4, "amount": 9}], "沿用最新缓存"
+    # 全量帧矿已采光（ore_tick == tick 且 ore 空）→ 清空缓存。
+    obs5 = protocol.decode_observation(dict(empty, tick=60, ore_tick=60), hs)
+    assert obs5["ore"] == [], "全量空帧必须清空旧矿缓存"
+    # ore_tick 走严格整数通道，浮点拒绝。
+    try:
+        protocol.decode_observation(dict(empty, ore_tick=20.0), hs)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ore_tick 浮点必须拒绝")
+    protocol.reset_ore_cache()
+
+
+def _st_decode_keeps_allies():
+    hs = sample_handshake()
+    obj = sample_obs()
+    obj["allies"] = [2]
+    obj["alive_players"] = [0, 1, 2]
+    obj["eliminated"] = [[2, {"verdict": "lose", "reason": "rout"}]]
+    obs = protocol.decode_observation(obj, hs)
+    assert obs["allies"] == [2], obs
+    assert obs["alive_players"] == [0, 1, 2], obs
+    assert obs["eliminated"] == [[2, {"verdict": "lose", "reason": "rout"}]], obs
+
+
+def _st_executor_skips_allies():
+    import hybrid
+
+    rules = commander.load_rules("data/maps/field_96.toml")
+
+    def ent(i, owner, kind, x, y):
+        return {
+            "id": i,
+            "owner": owner,
+            "kind": kind,
+            "gx": x,
+            "gy": y,
+            "hp": 100,
+            "constructing": None,
+            "primary": False,
+        }
+
+    obs = {
+        "you": 0,
+        "tick": 200,
+        "allies": [2],
+        "entities": [
+            ent(1, 0, 8, 10, 10),   # 己方步兵
+            ent(10, 2, 9, 13, 10),  # 盟友坦克，3 格内
+            ent(20, 1, 8, 18, 10),  # 敌方步兵，8 格内
+        ],
+        "economy": {"funds": 0, "power_supply": 0, "power_demand": 0},
+        "production": [],
+        "pending_placement": [],
+        "ore": [],
+    }
+    assert protocol.is_enemy(obs, 2) is False
+    assert protocol.is_enemy(obs, 1) is True
+    assert protocol.is_enemy(obs, 0) is False
+    ex = hybrid.Executor(rules, {"w": 96, "h": 96, "walk": [], "build": []}, commander.PlanQueue())
+    ex.apply_intent(hybrid.Intent(stance="defend"))
+    kinds, _notes = ex.tick(obs)
+    atks = [k for k in kinds if "Attack" in k]
+    assert atks == [{"Attack": {"units": [1], "target": 20}}], kinds
+
+
+def _st_handshake_checks_teams():
+    local = sample_handshake()
+    remote = dict(local, teams=[0, 0])
+    try:
+        protocol.verify_handshake(local, remote)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("teams 不一致必须拒连")
+    try:
+        protocol.decode_handshake({"coord_scale": 1024})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("缺字段握手必须拒绝")
+
+
+def _st_reader_processes_latest_frame_only():
+    import socket
+    import threading
+    import time
+
+    a, b = socket.socketpair()
+    hs = sample_handshake()
+    calls = []
+    ev = threading.Event()
+
+    def on_obs(obs):
+        calls.append(obs["tick"])
+        ev.set()
+        return [], []
+
+    link = commander.Link(a, hs, 1, on_obs=on_obs, log_fn=lambda s: None)
+    raw = b"".join(
+        (protocol.encode_line(_st_raw_obs(t)) + "\n").encode("utf-8")
+        for t in range(1, 11)
+    )
+    b.sendall(raw)
+    link.start()
+    try:
+        assert ev.wait(1.0), calls
+        deadline = time.time() + 1.0
+        while link.dropped_frames < 9 and time.time() < deadline:
+            time.sleep(0.005)
+        time.sleep(0.05)
+        link.closed = True
+        link.thread.join(1.0)
+        assert calls == [10], calls
+        assert link.dropped_frames == 9, link.dropped_frames
+    finally:
+        a.close()
+        b.close()
+
+
+def _st_find_place_cell_matches_reference():
+    import random
+
+    import hybrid
+
+    rules = commander.load_rules("data/maps/field_96.toml")
+    rng = random.Random(20261216)
+    for case in range(50):
+        w = rng.randint(6, 14)
+        h = rng.randint(6, 14)
+        walk = [
+            [1 if rng.random() < 0.85 else 0 for _ in range(w)] for _ in range(h)
+        ]
+        build = [
+            [1 if (walk[y][x] and rng.random() < 0.85) else 0 for x in range(w)]
+            for y in range(h)
+        ]
+        ents = [
+            {
+                "id": 1,
+                "owner": 1,
+                "kind": 2 if rng.random() < 0.8 else 6,
+                "gx": rng.randint(0, w - 1),
+                "gy": rng.randint(0, h - 1),
+            }
+        ]
+        for j in range(rng.randint(0, 4)):
+            ents.append(
+                {
+                    "id": 10 + j,
+                    "owner": rng.choice([0, 1]),
+                    "kind": rng.choice([2, 4, 5, 6, 7, 8, 9]),
+                    "gx": rng.randint(0, w - 1),
+                    "gy": rng.randint(0, h - 1),
+                }
+            )
+        obs = {"you": 1, "entities": ents}
+        item_id = rng.choice([3, 4, 6, 7, 8, 9])
+        tried = {
+            (item_id, rng.randint(0, w - 1), rng.randint(0, h - 1))
+            for _ in range(rng.randint(0, 3))
+        }
+        extra = [
+            (
+                rng.randint(0, w - 1),
+                rng.randint(0, h - 1),
+                rng.randint(1, 2),
+                rng.randint(1, 2),
+            )
+            for _ in range(rng.randint(0, 2))
+        ]
+        layers = {"w": w, "h": h, "walk": walk, "build": build}
+        got = hybrid.find_place_cell(obs, rules, layers, item_id, tried, extra)
+        ref = hybrid._find_place_cell_ref(obs, rules, layers, item_id, tried, extra)
+        assert got == ref, (case, got, ref)
+
+
+def _st_log_nonblocking():
+    import threading
+    import time
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def writer(_text):
+        entered.set()
+        release.wait(2.0)
+
+    logger = commander.AsyncLog(maxsize=4, writer=writer)
+    saved = getattr(commander, "_LOGGER", None)
+    commander._LOGGER = logger
+    try:
+        commander.log("first")
+        assert entered.wait(1.0)
+        started = time.time()
+        for i in range(1000):
+            commander.log("line %d" % i)
+        elapsed = time.time() - started
+    finally:
+        release.set()
+        if saved is not None:
+            commander._LOGGER = saved
+    assert elapsed < 0.2, elapsed
+    assert logger.dropped > 0, logger.dropped
 
 
 def sample_obs():
@@ -414,6 +1010,36 @@ def selftest():
     import hybrid
 
     hybrid.selftest()
+
+    # ---- P5 A8–A16 独立用例 ----
+    for _fn in (
+        _st_read_line_split_across_recv,
+        _st_read_line_too_long,
+        _st_handshake_keeps_leftover,
+        _st_on_obs_exception_does_not_kill_reader,
+        _st_decode_failures_close_link,
+        _st_closed_set_on_eof,
+        _st_send_is_blocking,
+        _st_send_commands_single_sendall,
+        _st_dispatch_waits_for_pending,
+        _st_dispatch_when_clear,
+        _st_train_capped_with_feedback,
+        _st_hybrid_economy_respects_pending,
+        _st_extract_after_thinking_braces,
+        _st_extract_last_valid,
+        _st_extract_none,
+        _st_extract_hybrid_keys,
+        _st_extract_bounded,
+        _st_item_table_shows_real_build_time,
+        _st_ore_cache_keeps_last_on_empty_frame,
+        _st_decode_keeps_allies,
+        _st_executor_skips_allies,
+        _st_handshake_checks_teams,
+        _st_reader_processes_latest_frame_only,
+        _st_find_place_cell_matches_reference,
+        _st_log_nonblocking,
+    ):
+        _fn()
     print("selftest OK")
     return 0
 

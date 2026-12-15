@@ -18,6 +18,7 @@ const FIELD_96_TOML: &str = include_str!("../../../../data/maps/field_96.toml");
 /// 条目 ID 口径（与 `data/factions/first.toml` 一致）。
 const MCV: ItemId = 1;
 const CONYARD: ItemId = 2;
+const BARRACKS: ItemId = 6;
 const INFANTRY: ItemId = 8;
 
 /// field_96：96×96 大图（比 duel_64 更大更细）必须能加载、通过校验、矿量够打一局。
@@ -94,7 +95,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
         players: BTreeMap::new(),
         queues: BTreeMap::new(),
         entities: ents,
-        map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        map: MapState::new(0, 0, Vec::new(), BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 0,
@@ -265,15 +266,17 @@ fn test_starting_funds_ruleset_data_and_hash() {
         "数据表值与缺省口径一致"
     );
 
-    // 缺省 = 默认；显式覆盖生效。
-    let def = Ruleset::from_toml("").expect("空表应可加载");
+    // R1：R1 全局字段必填；带全局字段时 starting_funds 缺省 = 默认，显式覆盖生效。
+    const G: &str = "build_radius = 8\nmax_queue_per_category = 100\nproduction_rate_permille = 4000\n";
+    assert!(Ruleset::from_toml("").is_err(), "R1：缺全局字段（含 build_radius）必须拒载");
+    let def = Ruleset::from_toml(G).expect("带全局字段空条目表应可加载");
     assert_eq!(def.starting_funds, engine::DEFAULT_STARTING_FUNDS, "缺键取默认开局资金");
-    let custom = Ruleset::from_toml("starting_funds = 500\n").expect("覆盖值应可加载");
+    let custom = Ruleset::from_toml(&format!("{G}starting_funds = 500\n")).expect("覆盖值应可加载");
     assert_eq!(custom.starting_funds, 500, "数据表覆盖生效");
 
     // 负值拒载（起点倒欠 = 非法数据）。
     assert!(
-        Ruleset::from_toml("starting_funds = -1\n").is_err(),
+        Ruleset::from_toml(&format!("{G}starting_funds = -1\n")).is_err(),
         "starting_funds 为负必须拒载"
     );
 
@@ -451,14 +454,14 @@ fn test_ruleset_loads_first_faction_toml() {
     // build_time 取值契约（必填、≥ 1）：缺字段/违例值一律拒载。
     assert!(
         Ruleset::from_toml(
-            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nspeed = 1\n"
+            "build_radius = 8\nmax_queue_per_category = 100\nproduction_rate_permille = 4000\n[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nspeed = 1\n"
         )
         .is_err(),
         "build_time 缺字段必须拒载"
     );
     assert!(
         Ruleset::from_toml(
-            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 0\nspeed = 1\n"
+            "build_radius = 8\nmax_queue_per_category = 100\nproduction_rate_permille = 4000\n[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 0\nspeed = 1\n"
         )
         .is_err(),
         "build_time = 0 必须拒载（施工时长 ≥ 1）"
@@ -466,21 +469,21 @@ fn test_ruleset_loads_first_faction_toml() {
     // speed 取值契约（必填、0..=1048576）：缺字段/负值/越上限一律拒载。
     assert!(
         Ruleset::from_toml(
-            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\n"
+            "build_radius = 8\nmax_queue_per_category = 100\nproduction_rate_permille = 4000\n[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\n"
         )
         .is_err(),
         "speed 缺字段必须拒载"
     );
     assert!(
         Ruleset::from_toml(
-            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nspeed = -1\n"
+            "build_radius = 8\nmax_queue_per_category = 100\nproduction_rate_permille = 4000\n[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nspeed = -1\n"
         )
         .is_err(),
         "speed 负值必须拒载"
     );
     assert!(
         Ruleset::from_toml(
-            "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nspeed = 1048577\n"
+            "build_radius = 8\nmax_queue_per_category = 100\nproduction_rate_permille = 4000\n[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nspeed = 1048577\n"
         )
         .is_err(),
         "speed 越上限必须拒载（≤ 1048576）"
@@ -671,5 +674,213 @@ fn to_toml_round_trip_preserves_map_hash() {
             .expect("to_toml 输出必须能被 from_toml 读回");
         assert_eq!(again, m);
         assert_eq!(again.hash(), m.hash());
+    }
+}
+
+
+// ===========================================================================
+// P6 R1 / R2a：规则字段入表、建造半径读规则、矿格禁建、初始部署位不压矿
+// ===========================================================================
+
+#[test]
+fn test_ruleset_requires_global_fields() {
+    for field in ["build_radius", "max_queue_per_category", "production_rate_permille"] {
+        let line = match field {
+            "build_radius" => "build_radius = 8\n",
+            "max_queue_per_category" => "max_queue_per_category = 100\n",
+            _ => "production_rate_permille = 4000\n",
+        };
+        assert!(FIRST_TOML.contains(line), "first.toml 应含 {field}");
+        let bad = FIRST_TOML.replacen(line, "", 1);
+        let err = Ruleset::from_toml(&bad).expect_err("缺全局字段必须拒载");
+        assert!(
+            err.to_string().contains(field),
+            "错误信息应含字段名 {field}：{err}"
+        );
+    }
+}
+
+#[test]
+fn test_build_radius_from_rules() {
+    use engine::map::in_build_radius;
+    use engine::{apply_place, CmdError};
+    let mut r = rules();
+    r.build_radius = 2;
+    let m = blank_map(24, 24);
+    let mut w = world(vec![unit(1, 0, CONYARD, 4, 4)]);
+    w.players.insert(0, engine::PlayerState { funds: 10_000 });
+    w.pending_placement.push((0, BARRACKS));
+    // 建造厂 3×2 @ (4,4)：占 x=4..6,y=4..5。兵营 2×2 @ (8,4) 边到边距离 2。
+    assert!(in_build_radius(&w, &r, 0, BARRACKS, GridPos { x: 8, y: 4 }), "距离 2 可建");
+    assert!(!in_build_radius(&w, &r, 0, BARRACKS, GridPos { x: 9, y: 4 }), "距离 3 超半径");
+    let err = apply_place(&mut w, &m, &r, 0, BARRACKS, GridPos { x: 9, y: 4 }).unwrap_err();
+    assert!(
+        matches!(err, CmdError::Placement(PlaceError::TooFarFromBase { radius: 2, .. })),
+        "应为 TooFarFromBase radius=2：{err:?}"
+    );
+    apply_place(&mut w, &m, &r, 0, BARRACKS, GridPos { x: 8, y: 4 }).expect("距离 2 应可放");
+}
+
+#[test]
+fn test_place_on_ore_rejected_and_adjacent_ok() {
+    use engine::apply_place;
+    let r = rules();
+    let mut m = blank_map(16, 16);
+    // 兵营 2×2 @ (8,4) 覆盖 (8..10,4..6)；在 (9,5) 放矿 → 必须拒绝。
+    m.ore[(5 * 16 + 9) as usize] = 4000;
+    let mut w = world(vec![unit(1, 0, CONYARD, 4, 4)]);
+    w.players.insert(0, engine::PlayerState { funds: 10_000 });
+    w.pending_placement.push((0, BARRACKS));
+    let funds0 = w.players[&0].funds;
+    let err = apply_place(&mut w, &m, &r, 0, BARRACKS, GridPos { x: 8, y: 4 }).unwrap_err();
+    assert!(
+        matches!(err, engine::CmdError::Placement(PlaceError::OnOre { .. })),
+        "压矿应报 OnOre：{err:?}"
+    );
+    assert_eq!(w.pending_placement, vec![(0, BARRACKS)], "失败保留 pending");
+    assert_eq!(w.players[&0].funds, funds0, "失败不改资金");
+
+    // 紧贴矿格但不覆盖：矿在 (11,4)（兵营占 8..=9? 8..10 即 x=8,9）；改到 (10,4) 也相邻。
+    m.ore[(5 * 16 + 9) as usize] = 0;
+    m.ore[(4 * 16 + 10) as usize] = 4000; // (10,4) 紧邻兵营右侧
+    apply_place(&mut w, &m, &r, 0, BARRACKS, GridPos { x: 8, y: 4 })
+        .expect("紧贴矿格但不覆盖应可放");
+}
+
+#[test]
+fn test_deploy_on_ore_rejected() {
+    use engine::deploy::{apply_deploy, CmdError};
+    use engine::DeployState;
+    let r = rules();
+    let mut m = blank_map(16, 16);
+    // MCV 2×2 @ (4,4) 部署锚点首选 (4,4) 的 3×2 建造厂；压 (5,4) 矿。
+    m.ore[(4 * 16 + 5) as usize] = 4000;
+    let mut mcv = unit(1, 0, MCV, 4, 4);
+    mcv.deploy = Some(DeployState::McvMobile);
+    mcv.hp = 1000;
+    let mut w = world(vec![mcv]);
+    let err = apply_deploy(&m, &mut w, &r, 1).unwrap_err();
+    assert!(
+        matches!(err, CmdError::Placement(PlaceError::OnOre { .. })),
+        "MCV 部署压矿应报 Placement(OnOre)：{err:?}"
+    );
+    assert_eq!(w.entities[&1].kind, MCV, "失败不改实体条目");
+    assert_eq!(w.entities[&1].pos_x, Fixed(4 * COORD_SCALE), "失败不改位置");
+}
+
+fn assert_mcv_deploy_footprint_not_on_ore(m: &MapData, r: &Ruleset, label: &str) {
+    use engine::deploy::deploy_anchor;
+    let conyard = r
+        .items
+        .iter()
+        .find(|(_, d)| d.is_conyard)
+        .map(|(&id, d)| (id, d.clone()))
+        .expect("规则表应有建造厂");
+    for e in &m.initial {
+        let Some(def) = r.items.get(&e.item) else { continue };
+        if def.build_method() != Some(BuildMethod::DeployableFactory) {
+            continue;
+        }
+        let pref = deploy_anchor(m, e.at.clone(), def.footprint.0 as i32, conyard.1.footprint.0 as i32);
+        for at in [pref, e.at.clone()] {
+            for dy in 0..conyard.1.footprint.1 as i32 {
+                for dx in 0..conyard.1.footprint.0 as i32 {
+                    let x = at.x + dx;
+                    let y = at.y + dy;
+                    let idx = (y as u32 * m.w + x as u32) as usize;
+                    assert_eq!(
+                        m.ore[idx], 0,
+                        "{label} 席位 {} 部署足迹 ({x},{y}) 压矿",
+                        e.owner
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_initial_deploy_spots_not_on_ore() {
+    let r = rules();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/maps");
+    let mut count = 0;
+    for entry in std::fs::read_dir(&dir).expect("读 data/maps") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("读地图");
+        let m = MapData::from_toml(&text).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        assert_mcv_deploy_footprint_not_on_ore(&m, &r, &path.display().to_string());
+        count += 1;
+    }
+    assert!(count >= 4, "至少检查 duel/field/arena 地图（实际 {count}）");
+}
+
+/// C7：`placement_check` 与旧 `can_place + in_build_radius` 组合逐格逐条目等价
+/// （固定 seed 手写 LCG 生成 200 个 `(item, at)`，不引入 rand）。
+#[test]
+fn test_placement_check_matches_can_place() {
+    use engine::map::{in_build_radius, placement_check};
+    let r = rules();
+    let mut map = blank_map(24, 24);
+    // 造一点地形差异：河/不可建/矿格。
+    for x in 0..24i64 {
+        map.walk[(10 * 24 + x) as usize] = if x % 3 == 0 { 0 } else { 1 };
+        map.build[(12 * 24 + x) as usize] = if x % 4 == 0 { 0 } else { 1 };
+    }
+    for k in 0..40 {
+        let x = (k * 7 + 3) % 24;
+        let y = (k * 11 + 5) % 24;
+        map.ore[(y * 24 + x) as usize] = 3000;
+    }
+    let w = world(vec![
+        unit(1, 0, CONYARD, 4, 4),
+        unit(2, 0, INFANTRY, 9, 9),
+        unit(3, 1, CONYARD, 16, 16),
+        unit(4, 1, INFANTRY, 2, 2),
+    ]);
+    let items: Vec<ItemId> = r.items.keys().copied().collect();
+    let mut lcg: u64 = 0x5eed_1234_abcd_9876;
+    let mut next = || {
+        lcg = lcg
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (lcg >> 33) as u32
+    };
+    for _ in 0..200 {
+        let item = items[(next() as usize) % items.len()];
+        let x = (next() % 26) as i32 - 1;
+        let y = (next() % 26) as i32 - 1;
+        let at = GridPos { x, y };
+        let expected = match can_place(&map, &w, &r, item, at.clone()) {
+            Ok(_) => {
+                if in_build_radius(&w, &r, 0, item, at.clone()) {
+                    Ok(())
+                } else {
+                    Err(PlaceError::TooFarFromBase { at: at.clone(), radius: r.build_radius })
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let occupants = w.entities.values().map(|e| {
+            (
+                e.owner,
+                e.kind,
+                GridPos {
+                    x: e.pos_x.0.div_euclid(COORD_SCALE) as i32,
+                    y: e.pos_y.0.div_euclid(COORD_SCALE) as i32,
+                },
+            )
+        });
+        let ore = |x: i32, y: i32| -> u32 {
+            if x < 0 || y < 0 || x >= 24 || y >= 24 {
+                0
+            } else {
+                map.ore[y as usize * 24 + x as usize]
+            }
+        };
+        let got = placement_check(&map, &r, occupants, &ore, 0, item, at);
+        assert_eq!(got, expected, "item {item} at {x},{y}");
     }
 }

@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use bot_sdk::{connect_memory, BotError, Connection};
-use engine::{Engine, EngineConfig, Session, SubmitError};
+use engine::{Engine, EngineConfig, OrderSummary, Session, SubmitError};
 use protocol::{CommandKind, EntityId, GridPos, Observation, PlayerCommand, PlayerId, Role};
 
 use official::{items, OfficialBot};
@@ -127,8 +127,9 @@ fn test_third_party_bot_follows_public_observation_api() {
     assert_eq!(
         keys,
         [
+            // PF5：新增 ore_tick（最近一次全量 ore 的 tick）。
             "alive_players", "allies", "economy", "eliminated", "entities", "ore",
-            "pending_placement", "production", "tick", "you",
+            "ore_tick", "pending_placement", "production", "tick", "you",
         ],
         "参赛帧键集恰为过滤面（实体 + 己方经济 + 己方生产面 + 矿脉地形 + 多席位存活面；无聚合面）"
     );
@@ -213,9 +214,9 @@ fn test_third_party_bot_follows_public_observation_api() {
         .expect("发指令不应失败");
     conn1.flush_to(&mut engine).expect("第三方席位提交不应失败");
     engine.step();
-    let stop = |id: EntityId| CommandKind::Stop { units: vec![id] };
-    assert_eq!(engine.world().entities[&own0].order, Some(stop(own0)), "官方席位同效果");
-    assert_eq!(engine.world().entities[&own1].order, Some(stop(own1)), "第三方席位同效果");
+    // E1：`Entity.order` 改为只存 `OrderSummary`（不再存 CommandKind 选择集）。
+    assert_eq!(engine.world().entities[&own0].order, Some(OrderSummary::Stop), "官方席位同效果");
+    assert_eq!(engine.world().entities[&own1].order, Some(OrderSummary::Stop), "第三方席位同效果");
 
     // 越权选择集：双席位同为空转（他人单位不动、自身不动）。
     // seq 从水位之上起（前文官方/第三方已各自发过指令，水位只前进）。

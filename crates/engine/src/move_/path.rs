@@ -44,7 +44,7 @@ pub const NEIGHBOR_ORDER: [(i32, i32); 8] = [
 ];
 
 /// 可走判定（`cells` 语义见 [`MapState::cells`]；空 `cells` = 无界全可走）。
-fn walkable(map: &MapState, x: i32, y: i32) -> bool {
+pub(crate) fn walkable(map: &MapState, x: i32, y: i32) -> bool {
     if map.cells.is_empty() {
         return true;
     }
@@ -71,15 +71,22 @@ pub fn building_cells(world: &crate::state::WorldState, rules: &crate::ruleset::
         if def.category != crate::ruleset::ItemCategory::Building {
             continue;
         }
-        // 精炼厂不挡路：矿车要「开进」精炼厂卸货（卸货判据是到达其锚点格）。
-        if def.is_refinery {
-            continue;
-        }
         let x0 = e.pos_x.0.div_euclid(protocol::COORD_SCALE) as i32;
         let y0 = e.pos_y.0.div_euclid(protocol::COORD_SCALE) as i32;
+        // R2b：精炼厂除卸货入口格（最靠地图中心的足迹格）外阻挡通行。
+        let entry = if def.is_refinery {
+            let c = crate::economy::mining::entry_cell(e, def, &world.map);
+            Some((c.x, c.y))
+        } else {
+            None
+        };
         for dy in 0..def.footprint.1.max(1) as i32 {
             for dx in 0..def.footprint.0.max(1) as i32 {
-                set.insert((x0 + dx, y0 + dy));
+                let cell = (x0 + dx, y0 + dy);
+                if Some(cell) == entry {
+                    continue;
+                }
+                set.insert(cell);
             }
         }
     }

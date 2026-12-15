@@ -52,7 +52,8 @@ const INFANTRY: ItemId = 8;
 const VEHICLE: ItemId = 9;
 
 /// 战车满血（`data/factions/first.toml` item 9）：受伤沉淀断言的锚点。
-const VEHICLE_HP: i64 = 300;
+// R3：载具 hp 300→550（data/factions/first.toml item 9）。
+const VEHICLE_HP: i64 = 550;
 /// 目标 MCV 满血（item 1）：交战掉血断言的锚点。
 const MCV_HP: i64 = 1_000;
 
@@ -488,7 +489,7 @@ fn conyard_under_construction(id: EntityId, owner: PlayerId, gx: i64, gy: i64, h
         gx,
         gy,
         hp,
-        Some(DeployState::BuildingUnderConstruction { progress: 30, from_item: MCV }),
+        Some(DeployState::BuildingUnderConstruction { progress: 30, from_item: MCV, orig: GridPos { x: gx as i32, y: gy as i32 } }),
     )
 }
 
@@ -514,7 +515,7 @@ fn world(tick: u64, entities: Vec<Entity>, funds: (i64, i64)) -> WorldState {
         ]),
         entities: ents,
         queues: BTreeMap::new(),
-        map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        map: MapState::new(0, 0, Vec::new(), BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 4,

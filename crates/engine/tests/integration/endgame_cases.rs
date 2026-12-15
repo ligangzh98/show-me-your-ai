@@ -92,7 +92,7 @@ mod observe {
             players,
             entities,
             queues: BTreeMap::new(),
-            map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
+            map: MapState::new(0, 0, Vec::new(), BTreeMap::new()),
             pending_placement: Vec::new(),
             primary_producer: BTreeMap::new(),
             next_entity_id: 4,
@@ -211,7 +211,8 @@ mod observe {
             key_set(&serde_json::to_value(&player).expect("序列化不应失败")),
             keys([
                 "tick", "you", "entities", "economy", "production", "pending_placement", "ore",
-                "allies", "alive_players", "eliminated",
+                // PF5：新增 ore_tick（最近一次全量 ore 的 tick）。
+                "ore_tick", "allies", "alive_players", "eliminated",
                 "id", "owner", "kind", "pos_x", "pos_y", "hp", "repairing", "primary", "funds",
                 "power_supply", "power_demand",
             ]),
@@ -222,7 +223,7 @@ mod observe {
             key_set(&serde_json::to_value(&god).expect("序列化不应失败")),
             keys([
                 "tick", "you", "entities", "economy", "spectator_economy", "production",
-                "pending_placement", "ore", "allies", "alive_players", "eliminated",
+                "pending_placement", "ore", "ore_tick", "allies", "alive_players", "eliminated",
                 "id", "owner", "kind", "pos_x", "pos_y", "hp",
                 "repairing", "primary", "funds", "power_supply", "power_demand",
             ]),
@@ -964,12 +965,7 @@ mod m3_match {
             players,
             entities,
             queues: BTreeMap::new(),
-            map: MapState {
-                w: map.w,
-                h: map.h,
-                cells: map.walk.clone(),
-                ore_amounts: map.initial_state().ore_amounts,
-            },
+            map: MapState::new(map.w, map.h, map.walk.clone(), map.initial_state().ore_amounts),
             pending_placement: Vec::new(),
             primary_producer: BTreeMap::new(),
             next_entity_id: id,

@@ -15,7 +15,7 @@ use macroquad::prelude::*;
 
 use crate::art;
 use crate::l10n::{self, Lang};
-use crate::llm::{validate_name, CheckState, LlmProfile, ProfileStore};
+use crate::llm::{validate_name, CheckState, LlmProfile, Os, ProfileStore};
 use engine::TeamAssignment;
 
 const PANEL: u32 = 0x14181c;
@@ -37,11 +37,10 @@ pub enum Opponent {
 
 impl Opponent {
     fn label(self, zh: bool) -> &'static str {
-        match (self, zh) {
-            (Opponent::OfficialAi, true) => "官方 AI",
-            (Opponent::OfficialAi, false) => "OFFICIAL AI",
-            (Opponent::PythonDemo, true) => "Python 示例",
-            (Opponent::PythonDemo, false) => "PYTHON DEMO",
+        let lang = Lang::from_zh(zh);
+        match self {
+            Opponent::OfficialAi => l10n::ui(lang, "opp_official_ai"),
+            Opponent::PythonDemo => l10n::ui(lang, "opp_python_demo"),
         }
     }
 
@@ -67,15 +66,12 @@ const DEFAULT_AI_LEVEL: AiLevel = AiLevel::Rookie;
 
 impl AiLevel {
     pub fn label(self, zh: bool) -> &'static str {
-        match (self, zh) {
-            (AiLevel::Rookie, true) => "新手",
-            (AiLevel::Rookie, false) => "ROOKIE",
-            (AiLevel::Weak, true) => "弱",
-            (AiLevel::Weak, false) => "WEAK",
-            (AiLevel::Medium, true) => "中",
-            (AiLevel::Medium, false) => "MEDIUM",
-            (AiLevel::Master, true) => "大师",
-            (AiLevel::Master, false) => "MASTER",
+        let lang = Lang::from_zh(zh);
+        match self {
+            AiLevel::Rookie => l10n::ui(lang, "level_rookie"),
+            AiLevel::Weak => l10n::ui(lang, "level_weak"),
+            AiLevel::Medium => l10n::ui(lang, "level_medium"),
+            AiLevel::Master => l10n::ui(lang, "level_master"),
         }
     }
 
@@ -98,6 +94,9 @@ impl AiLevel {
     }
 }
 
+/// 旁观/本地 AI 代打使用的席位号（不与参赛席位 0..=4 冲突）。
+pub const SPECTATOR_SLOT: u8 = 8;
+
 /// 对局模式（决定席位数/队伍/真人位置）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GameMode {
@@ -119,9 +118,9 @@ impl GameMode {
 
     pub fn teams(self) -> TeamAssignment {
         match self {
-            GameMode::Duel => TeamAssignment::new(vec![0, 1]).expect("1v1 队伍"),
+            GameMode::Duel => TeamAssignment::new(vec![0, 1]).expect("duel teams"),
             GameMode::Ffa5 => TeamAssignment::ffa(5),
-            GameMode::OneVFour => TeamAssignment::new(vec![0, 1, 1, 1, 1]).expect("1v4 队伍"),
+            GameMode::OneVFour => TeamAssignment::new(vec![0, 1, 1, 1, 1]).expect("1v4 teams"),
         }
     }
 
@@ -139,14 +138,17 @@ impl GameMode {
         }
     }
 
+    /// Python 示例 Bot 的席位（当前固定坐 0 号席）。
+    pub fn python_demo_slot() -> u8 {
+        0
+    }
+
     pub fn label(self, zh: bool) -> &'static str {
-        match (self, zh) {
-            (GameMode::Duel, true) => "1v1",
-            (GameMode::Duel, false) => "1V1",
-            (GameMode::Ffa5, true) => "自由混战(5)",
-            (GameMode::Ffa5, false) => "FFA (5)",
-            (GameMode::OneVFour, true) => "1v4",
-            (GameMode::OneVFour, false) => "1V4",
+        let lang = Lang::from_zh(zh);
+        match self {
+            GameMode::Duel => if zh { "1v1" } else { "1V1" },
+            GameMode::Ffa5 => l10n::ui(lang, "mode_ffa5"),
+            GameMode::OneVFour => if zh { "1v4" } else { "1V4" },
         }
     }
 
@@ -177,11 +179,10 @@ impl MySeat {
     }
 
     pub fn label(self, zh: bool) -> &'static str {
-        match (self, zh) {
-            (MySeat::Human, true) => "我自己",
-            (MySeat::Human, false) => "MYSELF",
-            (MySeat::LocalAi, true) => "本地 AI",
-            (MySeat::LocalAi, false) => "LOCAL AI",
+        let lang = Lang::from_zh(zh);
+        match self {
+            MySeat::Human => l10n::ui(lang, "seat_me"),
+            MySeat::LocalAi => l10n::ui(lang, "seat_local_ai"),
         }
     }
 }
@@ -201,11 +202,10 @@ impl Style {
         }
     }
     pub fn label(self, zh: bool) -> &'static str {
-        match (self, zh) {
-            (Style::Full, true) => "全权",
-            (Style::Full, false) => "FULL",
-            (Style::Hybrid, true) => "指挥",
-            (Style::Hybrid, false) => "COMMANDER",
+        let lang = Lang::from_zh(zh);
+        match self {
+            Style::Full => l10n::ui(lang, "style_full"),
+            Style::Hybrid => l10n::ui(lang, "style_hybrid"),
         }
     }
     pub fn cli(self) -> &'static str {
@@ -363,16 +363,16 @@ pub fn form_from_profile(p: &LlmProfile) -> AiForm {
 /// 表单 → 档案（只有勾了「记住密钥」才允许保存）。
 pub fn profile_from_form(f: &AiForm) -> Result<LlmProfile, String> {
     if !f.remember_key {
-        return Err("未勾选「记住密钥」：本局临时使用，不保存".to_string());
+        return Err(l10n::t("remember_key_off").to_string());
     }
     let name = validate_name(&f.name)?;
     let base_url = f.base_url.trim();
     let model = f.model.trim();
     if base_url.is_empty() {
-        return Err("地址不能为空".to_string());
+        return Err(l10n::t("profile_url_empty").to_string());
     }
     if model.is_empty() {
-        return Err("模型名不能为空".to_string());
+        return Err(l10n::t("profile_model_empty").to_string());
     }
     Ok(LlmProfile {
         name,
@@ -408,6 +408,7 @@ pub struct Launch {
     pub opponent: Opponent,
     pub ai_level: AiLevel,
     pub mode: GameMode,
+    /// `0` = 自动（开局前一刻分配端口；`launcher::prepare_game` 负责）。
     pub port: u16,
     pub log_path: PathBuf,
     /// 我的席位：我自己 / 本地 AI 代打。
@@ -499,19 +500,46 @@ pub fn clear_field(f: &mut AiForm, fld: Field) {
     field_slot(f, fld).clear();
 }
 
-/// 路径显示：把 HOME 前缀缩成 `~`。
+/// 路径显示：Windows 把 `%APPDATA%` 前缀缩成 `%APPDATA%`，其余平台把 HOME 缩成 `~`。
 pub fn pretty_path(path: &std::path::Path) -> String {
+    if cfg!(windows) {
+        let base = std::env::var("APPDATA")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()).map(|u| {
+                    format!("{}\\AppData\\Roaming", u.trim_end_matches(['\\', '/']))
+                })
+            });
+        return pretty_path_for(path, Os::Windows, base.as_deref());
+    }
     let home = std::env::var("HOME").ok();
-    pretty_path_with(path, home.as_deref())
+    pretty_path_for(path, if cfg!(target_os = "macos") { Os::Mac } else { Os::Linux }, home.as_deref())
 }
 
-/// 纯函数版（便于单测）。
-pub fn pretty_path_with(path: &std::path::Path, home: Option<&str>) -> String {
+/// 纯函数版（便于单测）：非 Windows 用 `~` 缩 HOME；Windows 用 `%APPDATA%`。
+pub fn pretty_path_for(path: &std::path::Path, os: Os, base: Option<&str>) -> String {
     let s = path.to_string_lossy().to_string();
-    match home {
-        Some(h) if !h.is_empty() && s.starts_with(h) => format!("~{}", &s[h.len()..]),
-        _ => s,
+    let Some(b) = base.filter(|b| !b.is_empty()) else {
+        return s;
+    };
+    if os == Os::Windows {
+        let b = b.trim_end_matches(['\\', '/']);
+        if let Some(rest) = s.strip_prefix(b) {
+            return format!("%APPDATA%{rest}");
+        }
+        s
+    } else if let Some(rest) = s.strip_prefix(b) {
+        format!("~{rest}")
+    } else {
+        s
     }
+}
+
+/// 旧名保留：按 HOME 缩 `~`。
+#[allow(dead_code)]
+pub fn pretty_path_with(path: &std::path::Path, home: Option<&str>) -> String {
+    pretty_path_for(path, Os::Mac, home)
 }
 
 /// 本地 AI 代打目前只支持 1v1（多席位模式还没接替身 Bot）。
@@ -640,7 +668,7 @@ impl AiModalState {
         self.form.name = p.name.clone();
         self.saved = Some(p);
         self.error = match self.store.save(&crate::llm::profiles_path()) {
-            Ok(()) => Some("已保存".to_string()),
+            Ok(()) => Some(l10n::t("profile_saved").to_string()),
             Err(e) => Some(e),
         };
     }
@@ -648,7 +676,7 @@ impl AiModalState {
     /// 删除当前档案。
     fn delete_profile(&mut self) {
         let Some(p) = self.saved.clone() else {
-            self.error = Some("没有可删除的档案".to_string());
+            self.error = Some(l10n::t("profile_nothing_delete").to_string());
             return;
         };
         self.store.remove(&p.name);
@@ -697,7 +725,6 @@ pub enum ModalAction {
 
 /// 画配置模态并处理输入（模态打开时独占输入）。
 pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> ModalAction {
-    let zh = lang.zh();
     let (sw, sh) = (screen_width(), screen_height());
     let (mx, my, mw, mh) = modal_rect(sw, sh);
     let (mxp, myp) = mouse_position();
@@ -708,7 +735,7 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
     draw_rectangle(0.0, 0.0, sw, sh, art::c(0x000000));
     draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, 0.62));
     panel(mx, my, mw, mh, PANEL);
-    let title = if zh { "本地 AI 配置" } else { "LOCAL AI SETUP" };
+    let title = l10n::ui(lang, "modal_title");
     l10n::text(font, title, mx + 24.0, my + 30.0, 18.0, art::c(ACCENT));
 
     if button(font, modal_button_rect(sw, sh, ModalButton::Close), "×", false, 16.0, mxp, myp, pressed) {
@@ -732,7 +759,7 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
         .saved
         .as_ref()
         .map(|p| p.name.clone())
-        .unwrap_or_else(|| if zh { "（未保存）" } else { "(unsaved)" }.to_string());
+        .unwrap_or_else(|| l10n::ui(lang, "modal_unsaved_profile").to_string());
     l10n::text(font, &shown_name, name_box.0 + 10.0, name_box.1 + 20.0, 14.0, art::c(TEXT));
     if button(font, modal_button_rect(sw, sh, ModalButton::Next), ">", false, 14.0, mxp, myp, pressed) && !checking {
         ai.cycle_profile(1);
@@ -849,11 +876,8 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
 
     // 节奏
     l10n::text(font, l10n::ui(lang, "cadence"), mx + 24.0, my + 320.0, 14.0, art::c(DIM));
-    let cadence_txt = if zh {
-        format!("{} 秒/次", ai.form.cadence_secs)
-    } else {
-        format!("{}s / turn", ai.form.cadence_secs)
-    };
+    let cadence_txt =
+        l10n::fmt_lang(lang, "modal_cadence_value", &[&ai.form.cadence_secs.to_string()]);
     if button(font, (mx + 118.0, my + 302.0, 30.0, 26.0), "<", false, 14.0, mxp, myp, pressed) {
         ai.form.cadence_secs = [2, 3, 5, 10]
             .iter()
@@ -895,9 +919,18 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
     let cfg_path = pretty_path(&crate::llm::profiles_path());
     l10n::text(
         font,
-        &format!("{}: {cfg_path}", if zh { "配置文件" } else { "CONFIG" }),
+        &format!("{}: {cfg_path}", l10n::ui(lang, "modal_config_file")),
         mx + 24.0,
         my + 438.0,
+        11.0,
+        art::c(DIM),
+    );
+    // 明文密钥风险提示（不接入系统凭据管理器）。
+    l10n::text(
+        font,
+        &l10n::fmt_lang(lang, "key_plaintext_hint", &[&cfg_path]),
+        mx + 24.0,
+        my + 454.0,
         11.0,
         art::c(DIM),
     );
@@ -930,7 +963,7 @@ pub fn modal_frame(ai: &mut AiModalState, font: Option<&Font>, lang: Lang) -> Mo
         }
     }
     if ai.confirm_close {
-        l10n::text(font, l10n::ui(lang, "unsaved"), mx + 24.0, my + 462.0, 13.0, art::c(0xe06a6a));
+        l10n::text(font, l10n::ui(lang, "unsaved"), mx + 24.0, my + 470.0, 13.0, art::c(0xe06a6a));
     }
     ModalAction::None
 }
@@ -1004,11 +1037,19 @@ pub fn map_seat_count(path: &std::path::Path) -> Option<u8> {
 }
 
 /// 只保留与模式席位数一致的地图（解析失败/席位数不符都跳过）。
+/// R4：自由混战默认优先 ring_128_5p（环形等距布局）。
 pub fn maps_for_mode(paths: Vec<PathBuf>, mode: GameMode) -> Vec<PathBuf> {
-    paths
+    let mut out: Vec<PathBuf> = paths
         .into_iter()
         .filter(|p| map_seat_count(p) == Some(mode.seats()))
-        .collect()
+        .collect();
+    if mode == GameMode::Ffa5 {
+        out.sort_by_key(|p| {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if stem == "ring_128_5p" { 0 } else { 1 }
+        });
+    }
+    out
 }
 
 fn scan_maps() -> Vec<PathBuf> {
@@ -1057,25 +1098,17 @@ fn now_secs() -> u64 {
 /// 开局时生成随机图并落盘到 `data/maps/`（`load_data` 靠该目录向上找 `factions/`）。
 fn make_random_map(seed: u64, mode: GameMode) -> Result<PathBuf, String> {
     let (_, rules) = engine::load_data(std::path::Path::new("data/maps/duel_64.toml"))
-        .map_err(|e| format!("装载规则失败: {e}"))?;
+        .map_err(|e| l10n::fmt("menu_load_rules_failed", &[&e.to_string()]))?;
     let (w, h) = if mode.seats() == 5 { (128, 128) } else { (64, 64) };
     let map = engine::mapgen::generate(
         &engine::mapgen::MapGenParams { seed, w, h, players: mode.seats(), ..Default::default() },
         &rules,
     )
-    .map_err(|e| format!("生成地图失败（请重试）: {e}"))?;
+    .map_err(|e| l10n::fmt("menu_gen_map_failed", &[&e.to_string()]))?;
     let path = PathBuf::from("data/maps").join(gen_map_filename(now_secs(), seed));
     std::fs::write(&path, map.to_toml(&format!("gen-seed{seed}")))
-        .map_err(|e| format!("写地图失败: {e}"))?;
+        .map_err(|e| l10n::fmt("menu_write_map_failed", &[&e.to_string()]))?;
     Ok(path)
-}
-
-fn pick_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .ok()
-        .and_then(|l| l.local_addr().ok())
-        .map(|a| a.port())
-        .unwrap_or(9116)
 }
 
 fn random_seed() -> u64 {
@@ -1122,7 +1155,7 @@ pub fn default_launch() -> Launch {
         opponent: Opponent::OfficialAi,
         ai_level: DEFAULT_AI_LEVEL,
         mode: GameMode::Duel,
-        port: pick_port(),
+        port: 0,
         log_path: log_path_for(seed),
         my_seat: MySeat::Human,
         llm: None,
@@ -1175,6 +1208,24 @@ fn menu_layout() -> MenuLayout {
     }
 }
 
+/// 开局闸门决策（纯函数，便于单测）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateAction {
+    Start,
+    OpenModal,
+    WaitCheck,
+    StartCheck,
+}
+
+pub fn start_gate(reason: Option<BlockReason>) -> GateAction {
+    match reason {
+        None => GateAction::Start,
+        Some(BlockReason::CheckFailed) | Some(BlockReason::NeedFields) => GateAction::OpenModal,
+        Some(BlockReason::Checking) => GateAction::WaitCheck,
+        Some(BlockReason::NeedCheck) => GateAction::StartCheck,
+    }
+}
+
 /// 跑菜单直到用户点「开始游戏」（返回开局参数）或退出（返回 `None`）。
 /// `error` = 上一次启动失败的提示（返回菜单继续改配置）。
 pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Option<Launch> {
@@ -1196,7 +1247,6 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
     let mut start_now = false;
     let seed = random_seed();
     let mut speed_idx: usize = 1; // 1×
-    let port = pick_port();
 
     let mut status = error;
     loop {
@@ -1253,14 +1303,10 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         }
 
         // 标题
-        let title = if zh { "红色警戒风格 · 单机 RTS" } else { "RA2-LIKE · SINGLE PLAYER RTS" };
+        let title = l10n::ui(lang, "menu_title");
         let tw = l10n::measure(font, title, 30.0);
         l10n::text(font, title, (sw - tw.width) / 2.0, 62.0, 30.0, art::c(ACCENT));
-        let sub = if zh {
-            "确定性引擎 · 外挂 AI · 等轴渲染 —— 选好配置，一键开局"
-        } else {
-            "deterministic engine · external AI · isometric renderer"
-        };
+        let sub = l10n::ui(lang, "menu_subtitle");
         let swd = l10n::measure(font, sub, 15.0);
         l10n::text(font, sub, (sw - swd.width) / 2.0, 88.0, 15.0, art::c(DIM));
 
@@ -1274,10 +1320,10 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         let mut ry = layout.first_row_y;
 
         // ① 地图（内置图 + 末尾「随机地图」伪项）
-        l10n::text(font, if zh { "地图" } else { "MAP" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        l10n::text(font, l10n::ui(lang, "menu_map"), lx, ry + 24.0, 15.0, art::c(TEXT));
         let total = maps.len() + 1;
         let map_name = if map_idx == maps.len() {
-            if zh { "随机地图（每次随机生成）" } else { "RANDOM MAP" }.to_string()
+            l10n::ui(lang, "menu_random_map").to_string()
         } else {
             maps[map_idx]
                 .file_stem()
@@ -1298,7 +1344,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         ry += rowh;
 
         // ② 模式（1v1 / 自由混战 5 / 1v4）
-        l10n::text(font, if zh { "模式" } else { "MODE" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        l10n::text(font, l10n::ui(lang, "menu_mode"), lx, ry + 24.0, 15.0, art::c(TEXT));
         if button(font, (cx, ry + 2.0, 170.0, 30.0), mode.label(zh), true, 15.0, mx, my, pressed) {
             mode = mode.cycle();
             maps = maps_for_mode(all_maps.clone(), mode);
@@ -1311,7 +1357,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         }
         l10n::text(
             font,
-            if zh { "5 席 = 1 真人 + 4 AI" } else { "5 seats = 1 human + 4 AI" },
+            l10n::ui(lang, "menu_seats_hint"),
             cx + 180.0,
             ry + 23.0,
             12.5,
@@ -1320,10 +1366,10 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         ry += rowh;
 
         // ③ 对手
-        l10n::text(font, if zh { "对手" } else { "OPPONENT" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        l10n::text(font, l10n::ui(lang, "menu_opponent"), lx, ry + 24.0, 15.0, art::c(TEXT));
         let opponent_on = mode == GameMode::Duel;
         let opp_label = if !opponent_on {
-            if zh { "官方 AI ×4" } else { "OFFICIAL AI ×4" }
+            l10n::ui(lang, "menu_official_x4")
         } else {
             opponent.label(zh)
         };
@@ -1334,13 +1380,9 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         }
         let level_on = opponent == Opponent::OfficialAi;
         let level_txt = if level_on {
-            if zh {
-                format!("等级 {}", ai_level.label(zh))
-            } else {
-                format!("LEVEL {}", ai_level.label(zh))
-            }
+            l10n::fmt_lang(lang, "menu_level", &[ai_level.label(zh)])
         } else {
-            if zh { "等级 —" } else { "LEVEL —" }.to_string()
+            l10n::ui(lang, "menu_level_none").to_string()
         };
         if button(
             font,
@@ -1355,13 +1397,10 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         {
             ai_level = ai_level.cycle();
         }
-        let hint = if level_on {
-            if zh { "点一下切换" } else { "click to switch" }
-        } else if zh {
-            "仅官方 AI"
-        } else {
-            "official AI only"
-        };
+        let hint = l10n::ui(
+            lang,
+            if level_on { "menu_click_switch" } else { "menu_official_only" },
+        );
         l10n::text(font, hint, cx + 318.0, ry + 23.0, 12.5, art::c(DIM));
         ry += rowh;
 
@@ -1392,13 +1431,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         }
         l10n::text(
             font,
-            if !zh {
-                "full = commands / commander = intents + executor"
-            } else if style_on {
-                "全权=模型逐条指令；指挥=模型定战略+执行器"
-            } else {
-                "仅本地 AI 可选"
-            },
+            l10n::ui(lang, if style_on { "menu_style_hint_on" } else { "menu_style_hint_off" }),
             cx + 128.0,
             ry + 23.0,
             12.5,
@@ -1407,7 +1440,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         ry += rowh;
 
         // ④ 初始速度
-        l10n::text(font, if zh { "初始速度" } else { "SPEED" }, lx, ry + 24.0, 15.0, art::c(TEXT));
+        l10n::text(font, l10n::ui(lang, "menu_speed"), lx, ry + 24.0, 15.0, art::c(TEXT));
         for (i, permille) in crate::ui::SPEED_STEPS.iter().enumerate() {
             let bx = cx + i as f32 * 74.0;
             if button(
@@ -1426,7 +1459,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         }
         l10n::text(
             font,
-            if zh { "开局后可随时按 F2 改" } else { "F2 in game" },
+            l10n::ui(lang, "menu_speed_hint"),
             cx + 382.0,
             ry + 23.0,
             12.5,
@@ -1434,19 +1467,19 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         );
 
         // ⑤ 端口 / 日志（自动，免冲突）
-        l10n::text(font, if zh { "端口" } else { "PORT" }, lx, layout.port_y + 24.0, 15.0, art::c(TEXT));
+        l10n::text(font, l10n::ui(lang, "menu_port"), lx, layout.port_y + 24.0, 15.0, art::c(TEXT));
         l10n::text(
             font,
-            &format!("127.0.0.1:{port}（{}）", if zh { "自动" } else { "auto" }),
+            l10n::ui(lang, "menu_port_auto"),
             cx,
             layout.port_y + 24.0,
             15.0,
             art::c(TEXT),
         );
-        l10n::text(font, if zh { "日志" } else { "LOG" }, lx, layout.log_y + 24.0, 15.0, art::c(TEXT));
+        l10n::text(font, l10n::ui(lang, "menu_log"), lx, layout.log_y + 24.0, 15.0, art::c(TEXT));
         l10n::text(
             font,
-            "out/matches/<时间>-seed<随机>.ndjson",
+            l10n::ui(lang, "menu_log_placeholder"),
             cx,
             layout.log_y + 24.0,
             13.0,
@@ -1455,15 +1488,8 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
 
         // 状态 / 错误
         let (msg, col) = match &status {
-            Some(e) => (format!("启动失败：{e}"), art::c(0xe06a6a)),
-            None => (
-                if zh {
-                    "默认规则：兵营/车厂出单位 · 先生产后放置 · 施工中的建造厂不能下单".to_string()
-                } else {
-                    "default rules: barracks/war factory spawn units · build then place".to_string()
-                },
-                art::c(DIM),
-            ),
+            Some(e) => (l10n::fmt_lang(lang, "menu_launch_failed", &[e]), art::c(0xe06a6a)),
+            None => (l10n::ui(lang, "menu_default_rules").to_string(), art::c(DIM)),
         };
         l10n::text(font, &msg, lx, layout.status_y, 13.0, col);
 
@@ -1473,24 +1499,20 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         let start = button(
             font,
             start_r,
-            if zh { "开始游戏" } else { "START" },
+            l10n::ui(lang, "menu_start"),
             true,
             22.0,
             mx,
             my,
             pressed,
         ) || is_key_pressed(KeyCode::Enter);
-        if button(font, quit_r, if zh { "退出" } else { "QUIT" }, false, 18.0, mx, my, pressed)
+        if button(font, quit_r, l10n::ui(lang, "menu_quit"), false, 18.0, mx, my, pressed)
             || is_key_pressed(KeyCode::Escape)
         {
             std::process::exit(0);
         }
 
-        let hint = if zh {
-            "Enter = 开始 · Esc = 退出 · 左键框选/点地 · 右键取消 · F2 设置"
-        } else {
-            "Enter = start · Esc = quit · drag = select · right click = cancel · F2 settings"
-        };
+        let hint = l10n::ui(lang, "menu_bottom_hint");
         let hw = l10n::measure(font, hint, 13.0);
         l10n::text(font, hint, (sw - hw.width) / 2.0, sh - 28.0, 13.0, art::c(DIM));
 
@@ -1498,49 +1520,38 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
             // 开局闸门：本地 AI 必须先检测通过；拦下时把原因放回界面。
             if !start_now {
                 if seat_mode_blocked(my_seat, mode) {
-                    status = Some(
-                        if zh {
-                            "本地 AI 代打目前只支持 1v1（切回「我自己」，或把模式换回 1v1）"
-                        } else {
-                            "LOCAL AI SUPPORTS 1V1 ONLY"
-                        }
-                        .to_string(),
-                    );
+                    status = Some(l10n::ui(lang, "menu_local_ai_1v1_only").to_string());
                     next_frame().await;
                     continue;
                 }
-                match start_blocked_reason(my_seat, &ai.form, &ai.check) {
-                    None => {}
-                    Some(BlockReason::NeedFields) => {
-                        ai.open = true;
-                        ai.error = Some(l10n::ui(lang, "need_fields").to_string());
-                        next_frame().await;
-                        continue;
-                    }
-                    Some(BlockReason::CheckFailed) => {
+                let reason = start_blocked_reason(my_seat, &ai.form, &ai.check);
+                if reason == Some(BlockReason::NeedFields) {
+                    ai.error = Some(l10n::ui(lang, "need_fields").to_string());
+                }
+                match start_gate(reason) {
+                    GateAction::Start => {}
+                    GateAction::OpenModal => {
                         ai.open = true;
                         next_frame().await;
                         continue;
                     }
-                    Some(BlockReason::Checking) => {
+                    GateAction::WaitCheck => {
+                        // 检测进行中：不重复触发；每帧让出，等检测结束续开局。
                         ai.pending_start = true;
+                        next_frame().await;
                         continue;
                     }
-                    Some(BlockReason::NeedCheck) => {
+                    GateAction::StartCheck => {
                         // 没检测过点开始：自动检测一次，通过后自动续开局。
                         ai.pending_start = true;
                         ai.start_check();
+                        next_frame().await;
                         continue;
                     }
                 }
             }
             start_now = false;
-            // 先把「启动中」画出来，再阻塞去拉子进程（≈1–2s）。
-            draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, 0.62));
-            let t = if zh { "正在启动宿主与 AI…" } else { "starting host & AI…" };
-            let tw = l10n::measure(font, t, 22.0);
-            l10n::text(font, t, (sw - tw.width) / 2.0, sh / 2.0, 22.0, art::c(TEXT));
-            next_frame().await;
+            // 启动本身在后台线程跑（launcher::spawn_launch），不阻塞渲染线程。
 
             // 选中「随机地图」时即时生成（<5ms），失败回菜单显示原因。
             let map = if map_idx < maps.len() {
@@ -1574,7 +1585,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
                 opponent,
                 ai_level,
                 mode,
-                port,
+                port: 0,
                 log_path: log_path_for(seed),
                 my_seat,
                 llm,
@@ -1890,6 +1901,21 @@ mod tests {
     }
 
     #[test]
+    fn test_spectator_slot_not_a_player_slot() {
+        for mode in [GameMode::Duel, GameMode::Ffa5, GameMode::OneVFour] {
+            assert!(
+                SPECTATOR_SLOT >= mode.seats(),
+                "旁观席位 {SPECTATOR_SLOT} 不得落入 {:?} 的参赛席位 0..{}",
+                mode,
+                mode.seats()
+            );
+            assert!(!mode.bot_slots().contains(&SPECTATOR_SLOT));
+            assert_ne!(SPECTATOR_SLOT, mode.human_slot());
+        }
+        assert_eq!(GameMode::python_demo_slot(), 0);
+    }
+
+    #[test]
     fn test_map_seat_count_reads_initial_owners() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/maps");
         assert_eq!(map_seat_count(&root.join("duel_64.toml")), Some(2));
@@ -1940,4 +1966,28 @@ mod tests {
         assert!(modal_dirty(&f, None));
         assert!(!modal_dirty(&AiForm::default(), None));
     }
+    #[test]
+    fn test_start_gate_actions() {
+        assert_eq!(start_gate(None), GateAction::Start);
+        assert_eq!(start_gate(Some(BlockReason::CheckFailed)), GateAction::OpenModal);
+        assert_eq!(start_gate(Some(BlockReason::Checking)), GateAction::WaitCheck);
+        assert_eq!(start_gate(Some(BlockReason::NeedCheck)), GateAction::StartCheck);
+        assert_eq!(start_gate(Some(BlockReason::NeedFields)), GateAction::OpenModal);
+    }
+
+    #[test]
+    fn test_pretty_path_windows() {
+        let p = PathBuf::from(
+            "C:\\Users\\a\\AppData\\Roaming\\show-me-your-ai\\llm_profiles.json",
+        );
+        assert_eq!(
+            pretty_path_for(&p, Os::Windows, Some("C:\\Users\\a\\AppData\\Roaming")),
+            "%APPDATA%\\show-me-your-ai\\llm_profiles.json"
+        );
+        assert_eq!(
+            pretty_path_for(&p, Os::Windows, None),
+            p.to_string_lossy()
+        );
+    }
+
 }

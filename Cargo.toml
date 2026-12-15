@@ -1,3 +1,7 @@
 [workspace]
 members = ["crates/protocol", "crates/engine", "crates/bot_sdk", "crates/client", "bots/official"]
 resolver = "2"
+
+# release 也开整数溢出检查：与 debug 行为一致，避免发布版溢出回绕导致同 seed 分叉。
+[profile.release]
+overflow-checks = true

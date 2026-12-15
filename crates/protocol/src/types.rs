@@ -396,8 +396,12 @@ pub struct Observation {
     /// **矿脉剩余储量（稀疏地形面）**：只列 `amount > 0` 的格，键序 `(x, y)` 升序。
     /// 与静态地图不同——矿车采集会逐 tick 递减、采空即从列表消失（客户端擦掉矿）。
     /// 这是**地形**数据（谁都能看见的矿），不是小地图/占领聚合面。
+    /// PF5：每 20 tick 全量下发一次，其余 tick 为空列表（消费方沿用缓存）。
     #[serde(default)]
     pub ore: Vec<OreCellView>,
+    /// 最近一次全量 `ore` 下发的 tick（PF5）。旧宿主缺键默认 0。
+    #[serde(default, with = "crate::serde_int::strict_int")]
+    pub ore_tick: u64,
     /// Spectator 全场经济（每席位一份 = `(席位, 该席位经济摘要)`，`PlayerId`
     /// 升序）；参赛席位恒 `None`。缺省 = `None`（跨语言对手写 JSON 友好；
     /// `None` 不序列化该键，旧线格式逐字节兼容）。

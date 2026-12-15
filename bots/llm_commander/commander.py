@@ -8,10 +8,12 @@ import json
 import pathlib
 import os
 import queue
+import select
 import socket
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -98,12 +100,40 @@ def factions_path(map_path):
     return p.parent.parent / "factions" / "first.toml"
 
 
+class Rules(dict):
+    """条目名 → 字段的映射，同时携带顶层全局规则字段（R1）。
+
+    `rules["build_radius"]` / `rules.build_radius` 读取全局字段；`in` 与迭代
+    仍只包含条目名，避免污染 build_order 校验与条目表渲染。
+    """
+
+    def __init__(self, items, globals_):
+        super().__init__(items)
+        self.globals = dict(globals_)
+
+    def __getitem__(self, key):
+        if key in self.globals:
+            return self.globals[key]
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        if key in self.globals:
+            return self.globals[key]
+        return super().get(key, default)
+
+    def __getattr__(self, name):
+        globals_ = self.__dict__.get("globals", {})
+        if name in globals_:
+            return globals_[name]
+        raise AttributeError(name)
+
+
 def load_rules(map_path):
-    """条目名 → 决策所需的字段（造价/类别/产能/电力/生命/建造 tick/占地）。"""
+    """条目名 → 决策所需字段 + 顶层全局字段（build_radius 等，R1）。"""
     data = _load_toml(factions_path(map_path))
-    rules = {}
+    items = {}
     for it in data.get("items", []):
-        rules[it["name"]] = {
+        items[it["name"]] = {
             "id": it["id"],
             "cost": it.get("cost", 0),
             "category": it.get("category", ""),
@@ -120,7 +150,12 @@ def load_rules(map_path):
             "is_conyard": bool(it.get("is_conyard", False)),
             "produces_conyard": bool(it.get("produces_conyard", False)),
         }
-    return rules
+    globals_ = {
+        "build_radius": int(data.get("build_radius", 8)),
+        "max_queue_per_category": int(data.get("max_queue_per_category", 100)),
+        "production_rate_permille": int(data.get("production_rate_permille", 4000)),
+    }
+    return Rules(items, globals_)
 
 
 def id_to_name(rules):
@@ -148,6 +183,7 @@ def load_map_layers(map_path):
         "h": data.get("h", 0),
         "walk": data.get("walk", []),
         "build": data.get("build", []),
+        "ore": data.get("ore", []),
     }
 
 
@@ -203,7 +239,7 @@ def _own(obs):
 
 
 def _enemy(obs):
-    return [e for e in obs["entities"] if e["owner"] != obs["you"]]
+    return [e for e in obs["entities"] if protocol.is_enemy(obs, e["owner"])]
 
 
 def _nearest(own, e):
@@ -368,6 +404,9 @@ def build_digest(obs, rules, walk, history, map_size, plan=None):
 # 模型输出解析与校验（只翻译，不决策）
 # ---------------------------------------------------------------------------
 
+MAX_TRAIN_QUEUED = 5
+_CAT_LABEL = {"infantry": "兵营", "vehicle": "车厂", "building": "建筑"}
+
 VALID_OPS = {
     "build",
     "place",
@@ -388,27 +427,30 @@ VALID_OPS = {
 }
 
 
-def _extract_json_obj(text):
-    """从文本里抽出第一个 `{...}`（容忍 ```json 包裹与前后闲聊）。失败返回 None。"""
+def _extract_json_obj(text, want_keys=("commands",), max_tries=200):
+    """从文本里逐对象抽取 JSON（容忍思考内容里的非法花括号/代码块/多对象）。
+
+    返回最后一个含 `want_keys` 任一键的 dict；`want_keys=None` 时接受任意 dict。
+    找不到返回 None。最多尝试 `max_tries` 个 `{`（防病态输入 O(n²)）。
+    """
     if not isinstance(text, str):
         return None
-    s = text.strip()
-    if "```" in s:
-        head = s.find("```")
-        rest = s[head + 3 :]
-        if rest.lstrip().lower().startswith("json"):
-            rest = rest.lstrip()[4:]
-        end = rest.rfind("```")
-        if end >= 0:
-            s = rest[:end]
-    i = s.find("{")
-    j = s.rfind("}")
-    if i < 0 or j <= i:
-        return None
-    try:
-        return json.loads(s[i : j + 1])
-    except Exception:  # noqa: BLE001 - 模型输出不可信，任何解析错误都算失败
-        return None
+    dec = json.JSONDecoder()
+    found = None
+    i = text.find("{")
+    tries = 0
+    while i >= 0 and tries < max_tries:
+        tries += 1
+        try:
+            obj, end = dec.raw_decode(text, i)
+            if isinstance(obj, dict) and (
+                not want_keys or any(k in obj for k in want_keys)
+            ):
+                found = obj  # 取最后一个合法候选
+            i = text.find("{", end)
+        except json.JSONDecodeError:
+            i = text.find("{", i + 1)
+    return found
 
 
 def parse_model_output(text):
@@ -460,6 +502,11 @@ def validate_commands(cmds, obs, rules, map_size, plan=None):
     own = {e["id"] for e in obs["entities"] if e["owner"] == obs["you"]}
     visible = {e["id"] for e in obs["entities"]}
     w, h = map_size
+    queued_by_cat = {}
+    for q in obs.get("production", []) or []:
+        cat = str(q.get("category", "")).lower()
+        queued_by_cat[cat] = queued_by_cat.get(cat, 0) + 1
+    train_added = {}
 
     def item_id(name):
         r = rules.get(name) if isinstance(name, str) else None
@@ -540,6 +587,18 @@ def validate_commands(cmds, obs, rules, map_size, plan=None):
         if op == "build":
             kinds.append(protocol.kind_build(iid))
         elif op == "train":
+            name = cmd.get("item")
+            cat = rules.get(name, {}).get("category", "")
+            existing = queued_by_cat.get(cat, 0)
+            added = train_added.get(cat, 0)
+            if existing + added >= MAX_TRAIN_QUEUED:
+                label = _CAT_LABEL.get(cat, cat or "同类")
+                errors.append(
+                    "%s队列已有 %d 个，最多 %d 个，已丢弃多余 train"
+                    % (label, existing, MAX_TRAIN_QUEUED)
+                )
+                continue
+            train_added[cat] = added + 1
             kinds.append(protocol.kind_train(iid))
         elif op == "place":
             at = cell(cmd)
@@ -617,6 +676,52 @@ OP_LIST = (
 )
 
 
+def build_ticks(rule, rate=protocol.PRODUCTION_RATE_PERMILLE):
+    """条目真实建造 tick：部署产物（建造厂）用 build_time，其余按 cost/速率。
+
+    A12 / R1：速率来自规则表 `production_rate_permille`（缺省回退协议常量）。
+    """
+    if rule.get("is_conyard"):
+        return int(rule.get("build_time", 1))
+    cost = int(rule.get("cost", 0))
+    if not rate or int(rate) <= 0:
+        rate = protocol.PRODUCTION_RATE_PERMILLE
+    rate = int(rate)
+    return (cost * 1000 + rate - 1) // rate
+
+
+def item_table_lines(rules):
+    """条目表（名字 造价 类别 产能 电力 生命 建造耗时 占地）；全权/指挥共用。"""
+    lines = []
+    rate = protocol.PRODUCTION_RATE_PERMILLE
+    try:
+        rate = int(rules.get("production_rate_permille", rate))
+    except (TypeError, ValueError):
+        rate = protocol.PRODUCTION_RATE_PERMILLE
+    for name in sorted(rules, key=lambda n: rules[n]["id"]):
+        r = rules[name]
+        if r.get("is_conyard"):
+            timing = "建造耗时=%d tick（部署 build_time）" % int(r.get("build_time", 1))
+        else:
+            ticks = build_ticks(r, rate)
+            timing = "建造耗时≈%d tick（%.1f 秒，满电）" % (ticks, ticks / 20.0)
+        lines.append(
+            "- %-14s cost=%-5d %-9s produces=%-9s power=%-4d hp=%-5d %s fp=%sx%s"
+            % (
+                name,
+                r["cost"],
+                r["category"],
+                r["produces"] or "-",
+                r["power"],
+                r["hp"],
+                timing,
+                r["footprint"][0],
+                r["footprint"][1],
+            )
+        )
+    return lines
+
+
 def render_system(rules):
     lines = []
     lines.append("你是一局即时战略游戏的指挥官。你只能操作自己的阵营，输出必须是 JSON。")
@@ -635,23 +740,8 @@ def render_system(rules):
     lines.append("规则：坐标是格子整数（不是像素）；单位/建筑用观察里的 #id；")
     lines.append("条目一律写名字（不是数字 id）；只能指挥己方实体。")
     lines.append("")
-    lines.append("条目表（名字 造价 类别 产能 电力 生命 建造tick 占地）：")
-    for name in sorted(rules, key=lambda n: rules[n]["id"]):
-        r = rules[name]
-        lines.append(
-            "- %-14s cost=%-5d %-9s produces=%-9s power=%-4d hp=%-5d bt=%-4d fp=%sx%s"
-            % (
-                name,
-                r["cost"],
-                r["category"],
-                r["produces"] or "-",
-                r["power"],
-                r["hp"],
-                r["build_time"],
-                r["footprint"][0],
-                r["footprint"][1],
-            )
-        )
+    lines.append("条目表（名字 造价 类别 产能 电力 生命 建造耗时 占地）：")
+    lines.extend(item_table_lines(rules))
     lines.append("")
     lines.append("依赖关系：")
     lines.append("- 基地车(mcv) 先 deploy 成建造厂(conyard)，之后才能建建筑。")
@@ -788,6 +878,52 @@ def safe_print(text, stream=None):
         _STDOUT_OK = False
         return False
     return True
+
+
+class AsyncLog:
+    """非阻塞日志：调用线程只入队（满则丢弃），后台线程负责写 stdout。"""
+
+    def __init__(self, maxsize=256, writer=None):
+        self.q = queue.Queue(maxsize=maxsize)
+        self.writer = writer
+        self.dropped = 0
+        self.thread = None
+        self._start_lock = threading.Lock()
+
+    def put(self, text):
+        if self.thread is None:
+            self._ensure_thread()
+        try:
+            self.q.put_nowait(str(text))
+            return True
+        except queue.Full:
+            self.dropped += 1
+            return False
+
+    def _ensure_thread(self):
+        if self.thread is not None:
+            return
+        with self._start_lock:
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run, daemon=True)
+                self.thread.start()
+
+    def _run(self):
+        while True:
+            text = self.q.get()
+            writer = self.writer or safe_print
+            try:
+                writer(text)
+            except Exception:  # noqa: BLE001 - 日志线程永不因写失败退出
+                pass
+
+
+_LOGGER = AsyncLog()
+
+
+def log(text):
+    """线程安全的异步日志（读线程热路径使用，绝不阻塞）。"""
+    return _LOGGER.put(text)
 
 
 class FailurePolicy:
@@ -953,7 +1089,15 @@ class PlanQueue:
                         note = "%s 连续 %d 次没造出来，先放弃" % (name, tries)
             # 刚判定「被拒后重排」的这一帧不再立刻重发，留给下一帧。
             # 欠款入队（引擎 0.30.0）：不再等「资金 ≥ 造价」，槽空就发；引擎按进度扣款。
-            if not retry_pending and self.awaiting is None and not busy and self.items:
+            # 存在已完成未放置建筑时也先不派发：建筑单槽已被占用（A10）。
+            has_pending = bool(obs.get("pending_placement"))
+            if (
+                not retry_pending
+                and self.awaiting is None
+                and not busy
+                and not has_pending
+                and self.items
+            ):
                 name = self.items[0]
                 self.items.pop(0)
                 self.awaiting = (name, tick)
@@ -1116,7 +1260,7 @@ def plan_on_obs(plan, rules):
 class Link:
     """与宿主的连接：读线程独占 socket，决策线程只往队列里放指令。"""
 
-    def __init__(self, sock, hs, slot, on_obs=None):
+    def __init__(self, sock, hs, slot, on_obs=None, initial_buf=None, log_fn=None):
         self.sock = sock
         self.hs = hs
         self.slot = slot
@@ -1128,6 +1272,17 @@ class Link:
         self.tick = 0
         self.seq = 0
         self.closed = False
+        self.initial_buf = bytearray(initial_buf or b"")
+        self.log_fn = log_fn or log
+        self.decode_failures = 0
+        self.dropped_frames = 0
+        self._bad = 0
+        # 发送必须阻塞写（短超时会把 sendall 截半行）；读用 select 轮询。
+        try:
+            sock.settimeout(None)
+        except OSError:
+            pass
+        protocol.set_nodelay(sock)
         self.thread = threading.Thread(target=self._read_loop, daemon=True)
 
     def start(self):
@@ -1138,78 +1293,125 @@ class Link:
             return self.latest
 
     def _flush(self):
+        cmds = []
         while True:
             try:
                 kind = self.q.get_nowait()
             except queue.Empty:
-                return
+                break
             self.seq += 1
-            cmd = {
-                "player": self.slot,
-                "seq": self.seq,
-                "tick": self.tick,
-                "kind": kind,
-            }
-            try:
-                self.sock.sendall((protocol.encode_line(cmd) + "\n").encode("utf-8"))
-            except OSError:
-                self.closed = True
-                return
-
-    def _read_loop(self):
-        buf = b""
+            cmds.append(
+                {
+                    "player": self.slot,
+                    "seq": self.seq,
+                    "tick": self.tick,
+                    "kind": kind,
+                }
+            )
+        if not cmds:
+            return
         try:
-            self.sock.settimeout(0.05)
+            protocol.send_commands(self.sock, cmds)
         except OSError:
             self.closed = True
-            return
-        while not self.closed:
-            self._flush()
+
+    def _process_line(self, line):
+        """解码一行观察并回调；返回 False 表示连续坏帧过多应退出。"""
+        try:
+            obs = protocol.decode_observation(
+                protocol.decode_line(line.decode("utf-8")), self.hs
+            )
+        except Exception as exc:  # noqa: BLE001 - 坏帧只丢这一帧
+            self._bad += 1
+            self.decode_failures += 1
+            if self._bad == 1 or self._bad % 100 == 0:
+                self.log_fn("[link] 观察解码失败 %d 次：%r" % (self._bad, exc))
+            if self._bad >= 200:
+                self.log_fn("[link] 连续解码失败，退出")
+                return False
+            return True
+        self._bad = 0
+        with self.lock:
+            self.latest = obs
+            self.tick = obs["tick"]
+        if self.on_obs is not None:
             try:
-                chunk = self.sock.recv(65536)
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            if not chunk:
-                break
-            buf += chunk
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                if not line.strip():
+                kinds, notes = self.on_obs(obs)
+            except Exception:  # noqa: BLE001 - 回调异常不能杀死读线程
+                self.log_fn("[link] on_obs 异常：\n" + traceback.format_exc())
+                return True
+            for n in notes:
+                self.log_fn(n)
+            for k in kinds:
+                self.q.put(k)
+            self._flush()
+        return True
+
+    def _read_loop(self):
+        buf = bytearray(self.initial_buf)
+        try:
+            # 握手期间预读的开局帧逐行交付，不丢开局。
+            while not self.closed:
+                i = buf.find(b"\n")
+                if i < 0:
+                    break
+                line = bytes(buf[:i])
+                del buf[: i + 1]
+                if line.strip() and not self._process_line(line):
+                    return
+            while not self.closed:
+                self._flush()
+                try:
+                    ready, _, _ = select.select([self.sock], [], [], 0.05)
+                except (OSError, ValueError):
+                    break
+                if not ready:
                     continue
                 try:
-                    obs = protocol.decode_observation(
-                        protocol.decode_line(line.decode("utf-8")), self.hs
-                    )
-                except Exception:  # noqa: BLE001 - 坏帧只丢这一帧
+                    chunk = self.sock.recv(65536)
+                except (BlockingIOError, InterruptedError):
                     continue
-                with self.lock:
-                    self.latest = obs
-                    self.tick = obs["tick"]
-                # 每帧回调：全权模式 = 计划队列自动派发；指挥模式 = 执行器 tick。
-                if self.on_obs is not None:
-                    kinds, notes = self.on_obs(obs)
-                    for n in notes:
-                        safe_print(n)
-                    for k in kinds:
-                        self.q.put(k)
-        self.closed = True
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                end = buf.rfind(b"\n")
+                if end < 0:
+                    continue
+                block = bytes(buf[:end])
+                del buf[: end + 1]
+                lines = [ln for ln in block.split(b"\n") if ln.strip()]
+                if not lines:
+                    continue
+                # 只解码最新一帧；中间积压帧丢弃并计数（宿主队列本身也会丢旧帧）。
+                self.dropped_frames += len(lines) - 1
+                if not self._process_line(lines[-1]):
+                    break
+        except Exception:  # noqa: BLE001 - 读线程不得静默死掉
+            self.log_fn("[link] 读线程异常：\n" + traceback.format_exc())
+        finally:
+            self.closed = True
 
 
 def handshake(sock, slot, meta):
-    """先发本地握手 → 收宿主回执 → 逐字段核对（与 python_miner 同口径）。"""
+    """先发本地握手 → 收宿主回执 → 逐字段核对（与 python_miner 同口径）。
+
+    返回 `(hs, leftover: bytearray)`；leftover 是握手期间一并读到的开局帧字节。
+    """
     hs = dict(meta)
     hs["slot"] = slot
     hs["role"] = "Player"
     sock.sendall((protocol.encode_line(hs) + "\n").encode("utf-8"))
-    f = sock.makefile("r", encoding="utf-8")
-    line = f.readline()
-    if not line:
-        raise RuntimeError("宿主未回握手即关闭")
-    remote = protocol.decode_handshake(protocol.decode_line(line))
+    reply, leftover = protocol.handshake_read(sock)
+    remote = protocol.decode_handshake(protocol.decode_line(reply))
     protocol.verify_handshake(hs, remote)
-    return hs
+    try:
+        sock.settimeout(None)
+    except OSError:
+        pass
+    protocol.set_nodelay(sock)
+    return hs, leftover
 
 
 # ---------------------------------------------------------------------------
@@ -1240,7 +1442,7 @@ def run(args):
 
     meta = protocol.load_meta(args.meta, args.slot)
     sock = socket.create_connection(_addr(args.addr), timeout=30)
-    hs = handshake(sock, args.slot, meta)
+    hs, leftover = handshake(sock, args.slot, meta)
     safe_print(
         "[llm] 握手通过：coord_scale=%d hp_scale=%d money_scale=%d tick_hz=%d"
         % (hs["coord_scale"], hs["hp_scale"], hs["money_scale"], hs["tick_hz"])
@@ -1250,7 +1452,9 @@ def run(args):
     w, h, walk = load_walk(args.map)
     names = id_to_name(rules)
     plan = PlanQueue()
-    link = Link(sock, hs, args.slot, on_obs=plan_on_obs(plan, rules))
+    link = Link(
+        sock, hs, args.slot, on_obs=plan_on_obs(plan, rules), initial_buf=leftover
+    )
     link.start()
 
     policy = FailurePolicy(3)
@@ -1429,7 +1633,7 @@ def check_endpoint(base_url, model, api_key, timeout_list=5.0, timeout_chat=10.0
             "error": cerr,
             "hint": "端点不是 OpenAI 兼容格式",
         }
-    obj2 = _extract_json_obj(content)
+    obj2 = _extract_json_obj(content, want_keys=("ok",))
     if not isinstance(obj2, dict) or "ok" not in obj2:
         snippet = (content or "").strip().replace("\n", " ")[:80]
         thinking = ("reasoner" in chosen.lower()) or ("r1" in chosen.lower())

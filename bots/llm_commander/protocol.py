@@ -9,6 +9,10 @@ import json
 import os
 
 MAX_SAFE = 1 << 53
+# 全局生产速率的缺省值（‰，相对条目总进度）：4000 = 建造耗时 = cost × 1000 / 4000 = cost/4 tick。
+# P6 R1 已移入 first.toml；运行时由 commander.load_rules 读取 `production_rate_permille`
+# 传入 build_ticks/item_table_lines。此常量仅作无规则表时的回退默认值。
+PRODUCTION_RATE_PERMILLE = 4000
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +100,7 @@ HS_FIELDS = (
     "hp_scale",
     "money_scale",
     "tick_hz",
+    "teams",
     "slot",
     "role",
 )
@@ -111,10 +116,69 @@ def decode_handshake(obj):
     for name in ("coord_scale", "hp_scale", "money_scale", "tick_hz"):
         strict_int(obj[name], "handshake.%s" % name)
     strict_int(obj["slot"], "handshake.slot")
+    if not isinstance(obj["teams"], list):
+        raise ValueError("handshake.teams 必须是数组")
+    for i, team in enumerate(obj["teams"]):
+        strict_int(team, "handshake.teams[%d]" % i)
+        if team < 0 or team > 255:
+            raise ValueError("handshake.teams[%d] 越界: %r" % (i, team))
     for name in ("engine_version", "ruleset_hash", "map_hash", "role"):
         if not isinstance(obj[name], str):
             raise ValueError("handshake.%s 必须是字符串" % name)
     return dict(obj)
+
+
+# ---------------------------------------------------------------------------
+# 行缓冲读取 / 握手 / 批量写 / TCP 选项
+# ---------------------------------------------------------------------------
+
+
+def read_line(sock, buf, limit=64 * 1024):
+    """从 sock 读到第一个换行；buf 里多读的部分留给后续使用。"""
+    while True:
+        i = buf.find(b"\n")
+        if i >= 0:
+            line = bytes(buf[:i])
+            del buf[: i + 1]
+            return line
+        if len(buf) > limit:
+            raise ValueError("行过长")
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise ConnectionError("握手期间连接关闭")
+        buf.extend(chunk)
+
+
+def handshake_read(sock, limit=64 * 1024):
+    """读一行握手回执，返回 `(reply_line, leftover)`；多读的帧留在 leftover。"""
+    buf = bytearray()
+    line = read_line(sock, buf, limit)
+    return line, buf
+
+
+def set_nodelay(sock):
+    """TCP_NODELAY（socketpair 等非 TCP socket 不支持时静默跳过）。"""
+    try:
+        import socket
+
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (OSError, AttributeError):
+        pass
+
+
+def send_commands(sock, cmds):
+    """同一帧的多条指令合并成一次 sendall（NDJSON 行，返回发送条数）。"""
+    cmds = list(cmds)
+    if not cmds:
+        return 0
+    payload = b"".join((encode_line(cmd) + "\n").encode("utf-8") for cmd in cmds)
+    sock.sendall(payload)
+    return len(cmds)
+
+
+def is_enemy(obs, owner):
+    """owner 是否为本席位敌人（排除自己与盟友）。"""
+    return owner != obs["you"] and owner not in (obs.get("allies") or [])
 
 
 def verify_handshake(local, remote):
@@ -137,6 +201,17 @@ def load_meta(path, slot):
 # ---------------------------------------------------------------------------
 # 观察解码
 # ---------------------------------------------------------------------------
+
+# PF5：`ore` 每 20 tick 才全量下发一次；空列表帧沿用上次缓存。
+_ORE_CACHE = []
+_ORE_TICK_CACHE = 0
+
+
+def reset_ore_cache():
+    """重置矿量缓存（单测隔离用；线上一个连接进程一份缓存）。"""
+    global _ORE_TICK_CACHE
+    _ORE_CACHE.clear()
+    _ORE_TICK_CACHE = 0
 
 
 def decode_observation(obj, hs):
@@ -212,6 +287,30 @@ def decode_observation(obj, hs):
                 "amount": strict_int(cell["amount"], "ore[%d].amount" % i),
             }
         )
+    has_wire_tick = "ore_tick" in obj
+    ore_tick = strict_int(obj["ore_tick"] if has_wire_tick else 0, "obs.ore_tick")
+    tick = strict_int(obj["tick"], "obs.tick")
+    global _ORE_TICK_CACHE
+    # 全量帧：ore_tick == tick（矿采光空列表也算全量清空）；兼容旧宿主非空 ore。
+    is_full = bool(ore) or (has_wire_tick and ore_tick == tick)
+    if is_full:
+        _ORE_CACHE[:] = [dict(c) for c in ore]
+        _ORE_TICK_CACHE = ore_tick
+        effective_ore = ore
+        effective_ore_tick = ore_tick
+    else:
+        effective_ore = [dict(c) for c in _ORE_CACHE]
+        effective_ore_tick = ore_tick if has_wire_tick else _ORE_TICK_CACHE
+
+    allies = [
+        strict_int(v, "allies[%d]" % i)
+        for i, v in enumerate(obj.get("allies", []) or [])
+    ]
+    alive_players = [
+        strict_int(v, "alive_players[%d]" % i)
+        for i, v in enumerate(obj.get("alive_players", []) or [])
+    ]
+    eliminated = list(obj.get("eliminated", []) or [])
 
     return {
         "tick": strict_int(obj["tick"], "obs.tick"),
@@ -220,8 +319,12 @@ def decode_observation(obj, hs):
         "economy": economy,
         "production": production,
         "pending_placement": pending,
-        "ore": ore,
+        "ore": effective_ore,
+        "ore_tick": effective_ore_tick,
         "end_state": obj.get("end_state"),
+        "allies": allies,
+        "alive_players": alive_players,
+        "eliminated": eliminated,
     }
 
 

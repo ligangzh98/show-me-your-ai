@@ -16,7 +16,7 @@ use crate::ruleset::Ruleset;
 
 /// 生成器版本：改动算法（噪声/阈值/矿田布局/出生点规则）必须 +1。
 /// 版本进入回放复现约定，升级 = 旧种子不再得到同一张图。
-pub const MAPGEN_VERSION: u32 = 3;
+pub const MAPGEN_VERSION: u32 = 4;
 
 /// 边框宽度（格）：不可走、不可建（渲染器视为水域边框）。
 const BORDER: i64 = 2;
@@ -31,6 +31,16 @@ const ORE_PER_CELL: u32 = 4000;
 /// 找出生点失败 / 连通性失败时的重试上限。
 const MAX_TRIES: u64 = 8;
 
+/// 多席地图布局（R4）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Layout {
+    /// 旧行为：2 席点对称图 / 3–5 席「中心 + 环点」竞技场（默认，输出逐字节不变）。
+    #[default]
+    CenterPlusRing,
+    /// FFA 环形等距布局：N 个出生点均匀分布在半径 `min(w,h)/2 - 20` 的圆上。
+    Ring,
+}
+
 /// 生成参数。默认 64×64、MCV（item 1）开局。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MapGenParams {
@@ -41,11 +51,13 @@ pub struct MapGenParams {
     pub start_item: ItemId,
     /// 席位数（2 = 旧点对称图；3–5 = 中心 + 环点，启发式公平）。
     pub players: u8,
+    /// 布局（R4）：默认 `CenterPlusRing` 保持旧行为；`Ring` 用于 FFA。
+    pub layout: Layout,
 }
 
 impl Default for MapGenParams {
     fn default() -> Self {
-        Self { w: 64, h: 64, seed: 0, start_item: 1, players: 2 }
+        Self { w: 64, h: 64, seed: 0, start_item: 1, players: 2, layout: Layout::CenterPlusRing }
     }
 }
 
@@ -58,10 +70,16 @@ pub fn generate(p: &MapGenParams, rules: &Ruleset) -> Result<MapData, MapError> 
     }
     let mut last = MapError::Parse("mapgen: 未生成".to_string());
     for salt in 0..MAX_TRIES {
-        let got = match p.players {
-            2 => generate_two(p, rules, salt),
-            3..=5 => generate_arena(p, rules, salt),
-            n => Err(MapError::Parse(format!("mapgen: 不支持的席位数 {n}（仅 2..=5）"))),
+        let got = match (p.layout, p.players) {
+            (Layout::Ring, 3..=5) => generate_ring(p, rules, salt),
+            (Layout::Ring, n) => Err(MapError::Parse(format!(
+                "mapgen: Ring 布局仅支持 3..=5 席（得到 {n}）"
+            ))),
+            (Layout::CenterPlusRing, 2) => generate_two(p, rules, salt),
+            (Layout::CenterPlusRing, 3..=5) => generate_arena(p, rules, salt),
+            (Layout::CenterPlusRing, n) => {
+                Err(MapError::Parse(format!("mapgen: 不支持的席位数 {n}（仅 2..=5）")))
+            }
         };
         match got {
             Ok(m) => return Ok(m),
@@ -260,6 +278,131 @@ fn generate_arena(p: &MapGenParams, rules: &Ruleset, salt: u64) -> Result<MapDat
     // 所有出生点两两连通（洪泛从 seat0 出发）。
     if !all_connected(&walk, w, h, &spawns) {
         return Err(MapError::Parse(format!("mapgen: {} 席无法保证连通", p.players)));
+    }
+
+    let map = MapData {
+        w: p.w,
+        h: p.h,
+        walk,
+        build,
+        ore,
+        ore_regen_per_tick: 0,
+        initial: spawns
+            .iter()
+            .enumerate()
+            .map(|(owner, &(x, y))| crate::map::InitialEntity {
+                owner: owner as u8,
+                item: p.start_item,
+                at: GridPos { x: x as i32, y: y as i32 },
+            })
+            .collect(),
+    };
+    validate_map(&map, rules)?;
+    Ok(map)
+}
+
+/// R4：FFA 环形等距布局。N 个出生点均匀分布在半径 `min(w,h)/2 - 20` 的圆上
+/// （预计算整数顶点表）；每席 16×16 净区 + 向地图中心偏移 16 格的等量半径 3 矿田。
+fn generate_ring(p: &MapGenParams, rules: &Ruleset, _salt: u64) -> Result<MapData, MapError> {
+    let (w, h) = (p.w as i64, p.h as i64);
+    let n = (p.w * p.h) as usize;
+    // R4 ring 布局用开阔平地（仅保留 2 格边框）：避免非旋转对称的噪声岩地
+    // 给个别席位带来路径/扩张优势；矿格仍可走不可建。
+    let mut walk = vec![0u8; n];
+    let mut build = vec![0u8; n];
+    for y in BORDER..h - BORDER {
+        for x in BORDER..w - BORDER {
+            let idx = (y * w + x) as usize;
+            walk[idx] = 1;
+            build[idx] = 1;
+        }
+    }
+    let def = rules.items.get(&p.start_item).ok_or(MapError::UnknownItem {
+        item: p.start_item,
+        at: GridPos { x: 0, y: 0 },
+    })?;
+    let (fw, fh) = (i64::from(def.footprint.0), i64::from(def.footprint.1));
+    // 预计算 N 边形顶点（cos, sin ×1000，起点正上方）。只用整数三角值。
+    let verts: &[(i64, i64)] = match p.players {
+        3 => &[(0, -1000), (866, 500), (-866, 500)],
+        4 => &[(0, -1000), (1000, 0), (0, 1000), (-1000, 0)],
+        5 => &[(0, -1000), (951, -309), (588, 809), (-588, 809), (-951, -309)],
+        _ => return Err(MapError::Parse(format!("mapgen: Ring 不支持 {} 席", p.players))),
+    };
+    let r = w.min(h) / 2 - 20;
+    let cx = w / 2;
+    let cy = h / 2;
+    let round_div = |v: i64| -> i64 {
+        if v >= 0 {
+            (v + 500) / 1000
+        } else {
+            -((-v + 500) / 1000)
+        }
+    };
+    // 出生点 = 环上顶点；anchor 为 MCV 左上角（锚点中心对准环点）。
+    let points: Vec<(i64, i64)> = verts
+        .iter()
+        .map(|&(vx, vy)| (cx + round_div(r * vx), cy + round_div(r * vy)))
+        .collect();
+    let spawns: Vec<(i64, i64)> = points
+        .iter()
+        .map(|&(px, py)| (px - fw / 2, py - fh / 2))
+        .collect();
+
+    // 清 16×16 净区（16×16 对 2×2 MCV 偶数对称；与 arena 同口径 [-7..=8]）。
+    for &(sx, sy) in &spawns {
+        for dy in -7..=8i64 {
+            for dx in -7..=8i64 {
+                let (x, y) = (sx + dx, sy + dy);
+                if x < BORDER || y < BORDER || x >= w - BORDER || y >= h - BORDER {
+                    return Err(MapError::Parse("mapgen: ring 基地净区越界".to_string()));
+                }
+                let idx = (y * w + x) as usize;
+                walk[idx] = 1;
+                build[idx] = 1;
+            }
+        }
+    }
+
+    // 每席等量矿田：矿心沿径向往地图中心偏移 16 格（与 arena 的偏移量一致），
+    // 半径 3 圆（29 格 × 4000 = 116000）。
+    const ORE_OFFSET: i64 = 16;
+    let mut ore = vec![0u32; n];
+    for (i, &(vx, vy)) in verts.iter().enumerate() {
+        let ox0 = points[i].0 - round_div(ORE_OFFSET * vx);
+        let oy0 = points[i].1 - round_div(ORE_OFFSET * vy);
+        if ox0 < BORDER + 3 || oy0 < BORDER + 3 || ox0 > w - BORDER - 4 || oy0 > h - BORDER - 4 {
+            return Err(MapError::Parse("mapgen: ring 矿田越界".to_string()));
+        }
+        for oy in -3..=3i64 {
+            for ox in -3..=3i64 {
+                if ox * ox + oy * oy > 9 {
+                    continue;
+                }
+                let (x, y) = (ox0 + ox, oy0 + oy);
+                let idx = (y * w + x) as usize;
+                ore[idx] = ORE_PER_CELL;
+                walk[idx] = 1;
+                build[idx] = 0;
+            }
+        }
+    }
+
+    // 矿田不得压进任何基地净区。
+    for &(sx, sy) in &spawns {
+        for dy in -7..=8i64 {
+            for dx in -7..=8i64 {
+                let (x, y) = (sx + dx, sy + dy);
+                let idx = (y * w + x) as usize;
+                if walk[idx] != 1 || build[idx] != 1 {
+                    return Err(MapError::Parse("mapgen: ring 基地净区被矿占用".to_string()));
+                }
+            }
+        }
+    }
+
+    if !all_connected(&walk, w, h, &spawns) {
+        return Err(MapError::Parse("mapgen: ring 席位无法保证连通".to_string()));
     }
 
     let map = MapData {

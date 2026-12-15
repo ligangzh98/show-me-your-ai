@@ -80,9 +80,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use engine::{
     hash_state, DeployState, Entity, ItemCategory, MapState, MinerPhase, MinerState, MoveIntegrator,
-    PlayerState, QueueEntry, RngState, WorldState,
+    OrderSummary, PlayerState, QueueEntry, RngState, WorldState,
 };
-use protocol::{CommandKind, GridPos};
+use protocol::{GridPos};
 
 /// 基准世界：两个玩家、两个实体（**故意乱序插入**）、一张小图。
 /// 所有权威字段都有代表值；负定点数用于覆盖两补码符号位。
@@ -95,7 +95,8 @@ fn entity_alpha() -> Entity {
         pos_y: Fixed(-1024),
         hp: 25_600,
         move_int: MoveIntegrator { path_param: 11, remainder: Fixed(-7) },
-        order: Some(CommandKind::Move { units: vec![7, 3], to: GridPos { x: 2, y: 3 } }),
+        // E1：`Entity.order` 改存 `OrderSummary`（只记做什么，不记同批选择集）。
+        order: Some(OrderSummary::Move { to: GridPos { x: 2, y: 3 } }),
         move_target: Some(GridPos { x: 2, y: 3 }),
         // 战斗态代表值（Task 15）：攻击目标 + 攻击冷却。
         attack_target: Some(3),
@@ -110,6 +111,7 @@ fn entity_alpha() -> Entity {
             target_ore: Some((2, 3)),
             target_refinery: Some(5),
             phase: MinerPhase::TravelingToOre,
+            stuck_ticks: 0,
         }),
     }
 }
@@ -129,7 +131,7 @@ fn entity_beta() -> Entity {
         attack_cooldown: 0,
         auto_attack: false,
         repairing: false,
-        deploy: Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1 }),
+        deploy: Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1, orig: GridPos { x: 0, y: 0 } }),
         miner: None,
     }
 }
@@ -162,13 +164,7 @@ fn baseline() -> WorldState {
         players,
         queues,
         entities,
-        map: MapState {
-            w: 5,
-            h: 1,
-            cells: vec![0, 1, 2, 255, 7],
-            // 矿脉储量代表值：负坐标覆盖符号位。
-            ore_amounts: BTreeMap::from([((-3, 7), 12_345u32), ((4, 5), 1)]),
-        },
+        map: MapState::new(5, 1, vec![0, 1, 2, 255, 7], BTreeMap::from([((-3, 7), 12_345u32), ((4, 5), 1)])),
         // 完成未放置建筑（Task 12）：完成序即写入序（Vec 序是权威状态）。
         pending_placement: vec![(0, 3), (1, 4)],
         primary_producer: BTreeMap::new(),
@@ -209,12 +205,7 @@ fn test_hash_changes_on_any_authoritative_field() {
         players,
         queues,
         entities,
-        map: MapState {
-            w: 5,
-            h: 1,
-            cells: vec![0, 1, 2, 255, 7],
-            ore_amounts: BTreeMap::from([((-3, 7), 12_345u32), ((4, 5), 1)]),
-        },
+        map: MapState::new(5, 1, vec![0, 1, 2, 255, 7], BTreeMap::from([((-3, 7), 12_345u32), ((4, 5), 1)])),
         pending_placement: vec![(0, 3), (1, 4)],
         primary_producer: BTreeMap::new(),
         next_entity_id: 9,
@@ -267,7 +258,8 @@ fn test_hash_changes_on_any_authoritative_field() {
     assert_ne!(hash_state(&w), h0, "move_int.path_param 必须进哈希");
 
     let mut w = base.clone();
-    w.entities.get_mut(&3).unwrap().order = Some(CommandKind::Stop { units: vec![] });
+    // E1：order 类型改为 OrderSummary（不再存 CommandKind 选择集）。
+    w.entities.get_mut(&3).unwrap().order = Some(OrderSummary::Stop);
     assert_ne!(hash_state(&w), h0, "entity.order 必须进哈希");
 
     let mut w = base.clone();
@@ -296,7 +288,7 @@ fn test_hash_changes_on_any_authoritative_field() {
 
     let mut w = base.clone();
     w.entities.get_mut(&3).unwrap().miner =
-        Some(MinerState { override_active: false, load: 1, target_ore: None, target_refinery: None, phase: MinerPhase::Mining });
+        Some(MinerState { override_active: false, load: 1, target_ore: None, target_refinery: None, phase: MinerPhase::Mining, stuck_ticks: 0 });
     assert_ne!(hash_state(&w), h0, "entity.miner 必须进哈希");
 
     let mut w = base.clone();
@@ -304,7 +296,9 @@ fn test_hash_changes_on_any_authoritative_field() {
     assert_ne!(hash_state(&w), h0, "实体集合（键/基数）必须进哈希");
 
     let mut w = base.clone();
+    // E10：改可走性后必须重算摘要（cells_digest 入哈希替代逐字节 cells）。
     w.map.cells[0] ^= 1;
+    w.map.recompute_cells_digest();
     assert_ne!(hash_state(&w), h0, "map.cells 必须进哈希");
 
     let mut w = base.clone();
@@ -319,41 +313,32 @@ fn test_hash_changes_on_any_authoritative_field() {
     w.map.ore_amounts.insert((0, 0), 9);
     assert_ne!(hash_state(&w), h0, "map.ore_amounts 必须进哈希");
 
-    // ---- CommandKind 全变体（含 Mine 的 None/Some、选择集 units 载荷）两两不同哈希：枚举标签与载荷都进哈希 ----
-    let kinds = [
-        CommandKind::Move { units: vec![1, 2], to: GridPos { x: 2, y: 3 } },
-        CommandKind::Move { units: vec![1, 2], to: GridPos { x: 3, y: 3 } },
-        CommandKind::Move { units: vec![2, 1], to: GridPos { x: 2, y: 3 } },
-        CommandKind::Move { units: vec![], to: GridPos { x: 2, y: 3 } },
-        CommandKind::Attack { units: vec![4], target: 9 },
-        CommandKind::Attack { units: vec![], target: 9 },
-        CommandKind::Attack { units: vec![4], target: 8 },
-        CommandKind::Stop { units: vec![] },
-        CommandKind::Stop { units: vec![3] },
-        CommandKind::Deploy { unit: 7 },
-        CommandKind::Deploy { unit: 8 },
-        CommandKind::CancelDeploy { unit: 7 },
-        CommandKind::Build { item: 1 },
-        CommandKind::Place { item: 1, at: GridPos { x: 1, y: 1 } },
-        CommandKind::Train { item: 1 },
-        CommandKind::SetRally { at: GridPos { x: 1, y: 1 } },
-        CommandKind::Mine { units: vec![], target: None },
-        CommandKind::Mine { units: vec![5], target: None },
-        CommandKind::Mine { units: vec![5], target: Some(GridPos { x: 9, y: 0 }) },
-        CommandKind::Mine { units: vec![5], target: Some(GridPos { x: 0, y: 9 }) },
-        CommandKind::Resign,
+    // E1：`Entity.order` 改存 `OrderSummary`（不存 CommandKind 选择集）；
+    // 原先对 CommandKind 全变体的哈希穷举改为 OrderSummary 全变体。
+}
+
+/// E1：`OrderSummary` 全变体（含 Move 目标格、Attack 目标、Mine 的 None/Some）两两不同哈希。
+#[test]
+fn test_order_summary_variants_change_hash() {
+    let base = baseline();
+    let variants = [
+        None,
+        Some(OrderSummary::Move { to: GridPos { x: 1, y: 1 } }),
+        Some(OrderSummary::Move { to: GridPos { x: 1, y: 2 } }),
+        Some(OrderSummary::Attack { target: 5 }),
+        Some(OrderSummary::Stop),
+        Some(OrderSummary::Mine { target: None }),
+        Some(OrderSummary::Mine { target: Some(GridPos { x: 3, y: 3 }) }),
     ];
-    for (i, ki) in kinds.iter().enumerate() {
-        for kj in &kinds[i + 1..] {
-            let mut a = base.clone();
-            a.entities.get_mut(&7).unwrap().order = Some(ki.clone());
-            let mut b = base.clone();
-            b.entities.get_mut(&7).unwrap().order = Some(kj.clone());
-            assert_ne!(
-                hash_state(&a),
-                hash_state(&b),
-                "CommandKind 变体必须两两不同哈希: {ki:?} vs {kj:?}"
-            );
+    let mut hashes = Vec::new();
+    for v in &variants {
+        let mut w = base.clone();
+        w.entities.get_mut(&3).unwrap().order = v.clone();
+        hashes.push(hash_state(&w));
+    }
+    for i in 0..hashes.len() {
+        for j in i + 1..hashes.len() {
+            assert_ne!(hashes[i], hashes[j], "OrderSummary 变体必须两两不同哈希: {:?} vs {:?}", variants[i], variants[j]);
         }
     }
 }
@@ -369,8 +354,9 @@ fn test_deploy_state_in_state_hash() {
     // 逐变体扰动（与基准不同必变哈希；`progress`、`from_item` 各扰动一次）
     for v in [
         Some(DeployState::McvMobile),
-        Some(DeployState::BuildingUnderConstruction { progress: 6, from_item: 1 }),
-        Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 2 }),
+        Some(DeployState::BuildingUnderConstruction { progress: 6, from_item: 1, orig: GridPos { x: 0, y: 0 } }),
+        Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 2, orig: GridPos { x: 0, y: 0 } }),
+        Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1, orig: GridPos { x: 1, y: 0 } }),
         Some(DeployState::BuildingComplete { from_item: 1 }),
         None,
     ] {
@@ -379,13 +365,14 @@ fn test_deploy_state_in_state_hash() {
         assert_ne!(hash_state(&w), h0, "扰动 deploy 必须变哈希: {v:?}");
     }
 
-    // 全取值两两不同哈希（编码单射：含 progress/from_item 载荷 ±1、None/Some 区分）
+    // 全取值两两不同哈希（编码单射：含 progress/from_item/orig 载荷 ±1、None/Some 区分）
     let variants = [
         None,
         Some(DeployState::McvMobile),
-        Some(DeployState::BuildingUnderConstruction { progress: 0, from_item: 1 }),
-        Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1 }),
-        Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 2 }),
+        Some(DeployState::BuildingUnderConstruction { progress: 0, from_item: 1, orig: GridPos { x: 0, y: 0 } }),
+        Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1, orig: GridPos { x: 0, y: 0 } }),
+        Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 2, orig: GridPos { x: 0, y: 0 } }),
+        Some(DeployState::BuildingUnderConstruction { progress: 5, from_item: 1, orig: GridPos { x: 1, y: 0 } }),
         Some(DeployState::BuildingComplete { from_item: 1 }),
         Some(DeployState::BuildingComplete { from_item: 2 }),
     ];
@@ -502,24 +489,29 @@ fn test_miner_state_and_ore_reserves_in_state_hash() {
     w.entities.get_mut(&7).unwrap().miner.as_mut().unwrap().phase = MinerPhase::Mining;
     assert_ne!(hash_state(&w), h0, "miner.phase 必须进哈希");
 
+    // E3：stuck_ticks 新权威字段入哈希。
+    let mut w = base.clone();
+    w.entities.get_mut(&7).unwrap().miner.as_mut().unwrap().stuck_ticks = 1;
+    assert_ne!(hash_state(&w), h0, "miner.stuck_ticks 必须进哈希");
+
     let mut w = base.clone();
     w.entities.get_mut(&7).unwrap().miner = None;
     assert_ne!(hash_state(&w), h0, "miner None/Some 区分必须进哈希");
 
-    // ---- MinerState 全取值两两不同哈希（编码单射：override/load/目标格 ±1/精炼厂 ±1/四阶段）----
+    // ---- MinerState 全取值两两不同哈希（编码单射：override/load/目标格 ±1/精炼厂 ±1/四阶段；E3 含 stuck_ticks）----
     let variants = [
         None,
-        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: true, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 1, target_ore: None, target_refinery: None, phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 0, target_ore: Some((2, 3)), target_refinery: None, phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 0, target_ore: Some((2, 4)), target_refinery: None, phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 0, target_ore: Some((3, 3)), target_refinery: None, phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: Some(5), phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: Some(6), phase: MinerPhase::Idle }),
-        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::TravelingToOre }),
-        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::Mining }),
-        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::TravelingToRefinery }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::Idle, stuck_ticks: 0 }),
+        Some(MinerState { override_active: true, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::Idle, stuck_ticks: 0 }),
+        Some(MinerState { override_active: false, load: 1, target_ore: None, target_refinery: None, phase: MinerPhase::Idle, stuck_ticks: 0 }),
+        Some(MinerState { override_active: false, load: 0, target_ore: Some((2, 3)), target_refinery: None, phase: MinerPhase::Idle, stuck_ticks: 0 }),
+        Some(MinerState { override_active: false, load: 0, target_ore: Some((2, 4)), target_refinery: None, phase: MinerPhase::Idle, stuck_ticks: 0 }),
+        Some(MinerState { override_active: false, load: 0, target_ore: Some((3, 3)), target_refinery: None, phase: MinerPhase::Idle, stuck_ticks: 0 }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: Some(5), phase: MinerPhase::Idle, stuck_ticks: 0 }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: Some(6), phase: MinerPhase::Idle, stuck_ticks: 0 }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::TravelingToOre, stuck_ticks: 0 }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::Mining, stuck_ticks: 0 }),
+        Some(MinerState { override_active: false, load: 0, target_ore: None, target_refinery: None, phase: MinerPhase::TravelingToRefinery, stuck_ticks: 0 }),
     ];
     for (i, a) in variants.iter().enumerate() {
         for b in &variants[i + 1..] {
@@ -622,6 +614,36 @@ fn test_production_queue_and_pending_placement_in_state_hash() {
     assert_ne!(hash_state(&w), h0, "next_entity_id 必须进哈希");
 }
 
+// ===========================================================================
+// E10（审查 O3）：哈希域 v15 + 静态地形层摘要
+// ===========================================================================
+
+/// 两份独立构造、cells 内容相同的世界：哈希相同（摘要只依赖内容）。
+#[test]
+fn test_hash_independent_of_cells_copy() {
+    let a = open_map(8, 8);
+    let b = MapState::new(8, 8, a.cells.clone(), BTreeMap::new());
+    let wa = move_world(a, runner(1, 0, 0, None));
+    let wb = move_world(b, runner(1, 0, 0, None));
+    assert_eq!(hash_state(&wa), hash_state(&wb), "同 cells 内容必须同哈希");
+}
+
+/// 改一格可走性（并重算摘要）→ 哈希不同。
+#[test]
+fn test_hash_changes_when_cell_walkability_changes() {
+    let mut w = move_world(open_map(4, 4), runner(1, 0, 0, None));
+    let h = hash_state(&w);
+    w.map.cells[0] = 0;
+    w.map.recompute_cells_digest();
+    assert_ne!(hash_state(&w), h, "cells 可走性变化必须改变哈希");
+}
+
+/// 哈希域为 v15（V1 批次收口）。
+#[test]
+fn test_domain_is_v15() {
+    assert_eq!(engine::hash::DOMAIN, b"ra2-world-state-v15");
+}
+
 /// 规约 M0-UNIT 4：日志游标不是世界状态，绝不进哈希。
 /// 结构证明（编译期）：
 /// 1. `hash_state` 只接受 `&WorldState` 一个参数——签名若带游标参数，本测试无法编译；
@@ -630,7 +652,7 @@ fn test_production_queue_and_pending_placement_in_state_hash() {
 #[test]
 fn test_log_cursor_not_in_world_hash() {
     let w = baseline();
-    // 编译期：若 hash_state 签名含游标参数，本行无法编译
+    // 编译期：若 hash_state 签名含游标参数，本行无法编译（E6/E3：deploy/miner 新字段已在上方解构补齐）
     let h: [u8; 32] = hash_state(&w);
 
     // 编译期：穷举解构证明 WorldState 恰有这八个字段、无日志游标
@@ -720,15 +742,17 @@ fn test_forbid_float_in_authoritative_state() {
         assert_no_float(attack_cooldown);
         match deploy {
             None | Some(DeployState::McvMobile) => {}
-            Some(DeployState::BuildingUnderConstruction { progress, from_item }) => {
+            Some(DeployState::BuildingUnderConstruction { progress, from_item, orig }) => {
                 assert_no_float(progress);
                 assert_no_float(from_item);
+                assert_no_float(&orig.x);
+                assert_no_float(&orig.y);
             }
             Some(DeployState::BuildingComplete { from_item }) => assert_no_float(from_item),
         }
         match miner {
             None => {}
-            Some(MinerState { override_active: _, load, target_ore, target_refinery, phase }) => {
+            Some(MinerState { override_active: _, load, target_ore, target_refinery, phase, stuck_ticks: _ }) => {
                 assert_no_float(load);
                 match target_ore {
                     None => {}
@@ -750,7 +774,7 @@ fn test_forbid_float_in_authoritative_state() {
             }
         }
     }
-    let MapState { w, h, cells, ore_amounts } = map;
+    let MapState { w, h, cells, ore_amounts, cells_digest: _ } = map;
     assert_no_float(&w);
     assert_no_float(&h);
     for c in &cells {
@@ -773,6 +797,7 @@ fn test_forbid_float_in_authoritative_state() {
         include_str!("../../src/combat.rs"),
         include_str!("../../src/economy/mining.rs"),
         include_str!("../../src/economy/production.rs"),
+        include_str!("../../src/lifecycle.rs"),
         include_str!("../../../protocol/src/types.rs"),
         include_str!("../../../protocol/src/fixed.rs"),
     ] {
@@ -792,14 +817,14 @@ use protocol::COORD_SCALE;
 /// 移动测试规则表：单条目 runner（`speed` = Q10 定点「格/tick」）。
 fn move_rules_with_speed(speed: i64) -> Ruleset {
     Ruleset::from_toml(&format!(
-        "[[items]]\nid = 1\nname = \"runner\"\nbuild_time = 1\nfootprint = [1, 1]\nhp = 100\ncost = 0\npower = 0\ncategory = \"vehicle\"\nspeed = {speed}\n"
+        "build_radius = 8\nmax_queue_per_category = 100\nproduction_rate_permille = 4000\n[[items]]\nid = 1\nname = \"runner\"\nbuild_time = 1\nfootprint = [1, 1]\nhp = 100\ncost = 0\npower = 0\ncategory = \"vehicle\"\nspeed = {speed}\n"
     ))
     .expect("移动测试规则表应可加载")
 }
 
 /// 开阔可走图（w×h 全可走）。
 fn open_map(w: u32, h: u32) -> MapState {
-    MapState { w, h, cells: vec![1; (w * h) as usize], ore_amounts: BTreeMap::new() }
+    MapState::new(w, h, vec![1; (w * h) as usize], BTreeMap::new())
 }
 
 /// 带障碍的图：`blocked` 为不可走格列表（其余可走）。
@@ -808,6 +833,7 @@ fn map_with(w: u32, h: u32, blocked: &[(i32, i32)]) -> MapState {
     for &(x, y) in blocked {
         m.cells[(y as u32 * w + x as u32) as usize] = 0;
     }
+    m.recompute_cells_digest();
     m
 }
 
@@ -1110,4 +1136,28 @@ fn test_damage_fixed_point_trunc_rounding() {
     assert_eq!(damage_after_armor(i64::MAX, 2000), i64::MAX, "上溢必须饱和到 i64::MAX");
     assert!(take_overflow_event(), "饱和必须置溢出事件（debug 断言位）");
     assert!(!take_overflow_event(), "take 必须读取并清除");
+}
+
+
+// ===========================================================================
+// P6 R1：新全局规则字段进 ruleset_hash
+// ===========================================================================
+
+#[test]
+fn test_ruleset_hash_covers_new_fields() {
+    let first = include_str!("../../../../data/factions/first.toml");
+    let base = engine::Ruleset::from_toml(first).expect("first.toml");
+    let h0 = base.hash();
+
+    let mut r = base.clone();
+    r.build_radius += 1;
+    assert_ne!(r.hash(), h0, "build_radius 必须计入 ruleset_hash");
+
+    let mut r = base.clone();
+    r.max_queue_per_category += 1;
+    assert_ne!(r.hash(), h0, "max_queue_per_category 必须计入 ruleset_hash");
+
+    let mut r = base.clone();
+    r.production_rate_permille += 1;
+    assert_ne!(r.hash(), h0, "production_rate_permille 必须计入 ruleset_hash");
 }

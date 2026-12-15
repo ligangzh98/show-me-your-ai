@@ -39,3 +39,19 @@
   超范围拒绝、近处成功、链式扩建、敌建筑不扩范围。
 - 客户端测试 `test_placement_preview_requires_nearby_own_building`：
   己方建筑附近绿框、超范围红框、敌建筑不扩范围。
+
+
+## 修订（P6 R1/R2a，engine 0.32.0）
+
+- 建造半径移入规则表：`data/factions/first.toml` 顶层 `build_radius = 8`（与
+  `max_queue_per_category = 100`、`production_rate_permille = 4000` 一并必填）；
+  `engine::map::in_build_radius` / `apply_place` 读 `Ruleset::build_radius`，
+  三字段均计入 `ruleset_hash`（域前缀升 v9）。`engine::map::BUILD_RADIUS` 仅作
+  历史默认兼容常量保留。
+- 官方 AI（`BotRules::build_radius`）与 LLM 混合执行器从同一份 `first.toml`
+  读建造半径；规则表缺字段即拒载，握手 `ruleset_hash` 不一致拒连。
+- **矿格禁建（R2a）**：`can_place` 对足迹内任一 `map.ore > 0` 的格返回
+  `PlaceError::OnOre { at }`（MCV 部署同走该检查）；初始 MCV 的部署足迹与
+  mapgen 生成图均保证不压矿。
+- **精炼厂挡路（R2b）**：`building_cells` 对精炼厂只开放卸货入口格
+  `mining::entry_cell`，其余足迹格为障碍（20 seed 对比后保留）。

@@ -38,6 +38,9 @@ use engine::{
 /// barracks（produces = infantry）、infantry（造价 200）、killer（伤害 1000 /
 /// 射程 5 / 冷却 1，一发致死位）。
 const RULES_TOML: &str = r#"
+build_radius = 8
+max_queue_per_category = 100
+production_rate_permille = 4000
 [[items]]
 id = 1
 name = "gunner"
@@ -139,7 +142,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
         players,
         queues: BTreeMap::new(),
         entities: entities.into_iter().map(|e| (e.id, e)).collect(),
-        map: MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() },
+        map: MapState::new(8, 8, vec![1; 64], BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 100,
@@ -539,6 +542,9 @@ fn test_ruleset_combat_fields_validation_and_hash() {
     fn one_item(extra: &str) -> Result<Ruleset, RulesetError> {
         Ruleset::from_toml(&format!(
             r#"
+build_radius = 8
+max_queue_per_category = 100
+production_rate_permille = 4000
 [[items]]
 id = 1
 name = "x"
@@ -744,4 +750,160 @@ fn test_attack_order_on_ally_ignored() {
         None,
         "打队友的 Attack 必须静默无效（目标在射程外，不会被自动索敌重新锁定）"
     );
+}
+
+// ===========================================================================
+// E9（审查 D5）：实体移除收敛到 lifecycle::remove_entity
+// ===========================================================================
+
+#[test]
+fn test_remove_entity_clears_attack_references() {
+    use engine::remove_entity;
+    let r = rules();
+    let mut w = world(vec![
+        ent(1, 0, GUNNER, 0, 0, 100),
+        ent(2, 1, DUCK, 5, 0, 500),
+        ent(3, 0, GUNNER, 1, 0, 100),
+    ]);
+    for id in [1u64, 3] {
+        let e = w.entities.get_mut(&id).unwrap();
+        e.attack_target = Some(2);
+        e.move_target = Some(GridPos { x: 4, y: 0 });
+        e.move_int.path_param = 5;
+    }
+    remove_entity(&mut w, &r, 2);
+    assert!(!w.entities.contains_key(&2), "目标从实体表移除");
+    for id in [1u64, 3] {
+        let e = &w.entities[&id];
+        assert_eq!(e.attack_target, None, "攻击引用清理（实体 {id}）");
+        assert_eq!(e.move_target, None, "显式追击 move_target 清理（实体 {id}）");
+        assert_eq!(e.move_int.path_param, 0, "路径进度清理（实体 {id}）");
+    }
+}
+
+#[test]
+fn test_remove_entity_keeps_move_for_auto_attackers() {
+    use engine::remove_entity;
+    let r = rules();
+    let mut w = world(vec![ent(1, 0, GUNNER, 0, 0, 100), ent(2, 1, DUCK, 2, 0, 500)]);
+    {
+        let e = w.entities.get_mut(&1).unwrap();
+        e.move_target = Some(GridPos { x: 7, y: 0 });
+        e.move_int.path_param = 3;
+        e.attack_target = Some(2);
+        e.auto_attack = true;
+    }
+    remove_entity(&mut w, &r, 2);
+    let u = &w.entities[&1];
+    assert_eq!(u.attack_target, None);
+    assert!(!u.auto_attack);
+    assert_eq!(u.move_target, Some(GridPos { x: 7, y: 0 }), "移动中自动目标保留移动指令");
+    assert_eq!(u.move_int.path_param, 3, "保留路径进度");
+}
+
+#[test]
+fn test_remove_entity_runs_production_hook() {
+    use engine::remove_entity;
+    let r = rules();
+    let mut w = world(vec![ent(1, 0, BARRACKS, 0, 0, 800)]);
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("兵营在场可入队");
+    let power = settle_power(&mut w, &r);
+    for _ in 0..5 {
+        tick_production(&mut w, &r, &power);
+    }
+    let paid = w.queues[&(0, ItemCategory::Infantry)][0].paid;
+    assert_eq!(paid, 20);
+    let funds_before = w.players[&0].funds;
+    remove_entity(&mut w, &r, 1);
+    assert!(!w.entities.contains_key(&1));
+    assert!(!w.queues.contains_key(&(0, ItemCategory::Infantry)), "队列取消");
+    assert_eq!(w.players[&0].funds, funds_before + paid, "退已付");
+}
+
+#[test]
+fn test_remove_entity_clears_miner_refinery_reference() {
+    use engine::{remove_entity, MinerPhase, MinerState};
+    let r = rules();
+    let mut w = world(vec![ent(1, 0, GUNNER, 0, 0, 100), ent(2, 1, DUCK, 5, 0, 500)]);
+    w.entities.insert(
+        3,
+        Entity {
+            id: 3,
+            owner: 0,
+            kind: 4,
+            pos_x: Fixed(COORD_SCALE),
+            pos_y: Fixed(0),
+            hp: 100,
+            move_int: MoveIntegrator { path_param: 7, remainder: Fixed(0) },
+            order: None,
+            move_target: Some(GridPos { x: 5, y: 0 }),
+            attack_target: None,
+            attack_cooldown: 0,
+            auto_attack: false,
+            repairing: false,
+            deploy: None,
+            miner: Some(MinerState {
+                override_active: false,
+                load: 120,
+                target_ore: Some((3, 3)),
+                target_refinery: Some(2),
+                phase: MinerPhase::TravelingToRefinery,
+                stuck_ticks: 0,
+            }),
+        },
+    );
+    remove_entity(&mut w, &r, 2);
+    let u = &w.entities[&3];
+    let st = u.miner.unwrap();
+    assert_eq!(st.target_refinery, None, "矿车精炼厂引用清理");
+    assert_eq!(st.phase, MinerPhase::Idle, "返程中目标消失回 Idle");
+    assert_eq!(st.load, 120, "载量保留");
+    assert_eq!(st.target_ore, Some((3, 3)));
+    assert_eq!(u.move_target, None, "旧 leg 停止");
+    assert_eq!(u.move_int.path_param, 0);
+}
+
+/// 击毁 / 出售 / 席位淘汰三条移除路径：除资金（出售返还）外，世界完全一致。
+#[test]
+fn test_apply_damage_and_sell_and_destroy_seat_agree() {
+    use engine::{apply_sell, QueueEntry};
+    use engine::verdict::destroy_seat;
+    use std::collections::VecDeque;
+    let r = rules();
+    let make = || {
+        let mut w = world(vec![
+            ent(1, 1, BARRACKS, 4, 0, 800),
+            ent(2, 0, GUNNER, 0, 0, 100),
+            ent(3, 0, GUNNER, 1, 2, 100),
+        ]);
+        for id in [2u64, 3] {
+            let e = w.entities.get_mut(&id).unwrap();
+            e.attack_target = Some(1);
+            e.move_target = Some(GridPos { x: 5, y: 0 });
+            e.move_int.path_param = 3;
+        }
+        w.entities.get_mut(&3).unwrap().auto_attack = true;
+        w.queues.insert(
+            (1, ItemCategory::Infantry),
+            VecDeque::from([QueueEntry { item: INFANTRY, progress: 20_000, total: 200_000, paid: 20 }]),
+        );
+        w
+    };
+    let mut w_dmg = make();
+    let mut w_sell = make();
+    let mut w_destroy = make();
+    assert!(engine::apply_damage(&mut w_dmg, &r, 1, i64::MAX));
+    apply_sell(&mut w_sell, &r, 1, 1).expect("可出售");
+    destroy_seat(&mut w_destroy, &r, 1);
+
+    assert_eq!(w_dmg.entities, w_sell.entities, "击毁 vs 出售：实体表一致");
+    assert_eq!(w_dmg.entities, w_destroy.entities, "击毁 vs 淘汰：实体表一致");
+    assert_eq!(w_dmg.queues, w_sell.queues, "队列清理一致");
+    assert_eq!(w_dmg.queues, w_destroy.queues, "队列清理一致");
+    assert_eq!(w_dmg.primary_producer, w_destroy.primary_producer);
+    // 资金：击毁/淘汰都只退队列已付 20；出售多退 50%（满血兵营 250）。
+    let base = 1_000;
+    assert_eq!(w_dmg.players[&1].funds, base + 20);
+    assert_eq!(w_destroy.players[&1].funds, base + 20);
+    assert_eq!(w_sell.players[&1].funds, base + 20 + 250);
 }

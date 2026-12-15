@@ -57,6 +57,15 @@ def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _extract_intent_obj(text):
+    """抽出意图 JSON：优先含意图字段的对象，找不到再退回任意合法 dict（便于报未知字段）。"""
+    want = tuple(INTENT_KEYS)
+    obj = commander._extract_json_obj(text, want_keys=want)
+    if obj is None:
+        obj = commander._extract_json_obj(text, want_keys=None)
+    return obj
+
+
 def parse_intent(text, rules, map_size):
     """模型回复 → `(Intent, [])` 或 `(None, errors)`（整份拒绝）。
 
@@ -64,7 +73,7 @@ def parse_intent(text, rules, map_size):
     """
     if not isinstance(text, str) or not text.strip():
         return None, ["模型输出为空（没有 JSON）"]
-    obj = commander._extract_json_obj(text)
+    obj = _extract_intent_obj(text)
     if obj is None:
         return None, ["输出里没有可解析的 JSON 对象"]
     if not isinstance(obj, dict):
@@ -199,7 +208,7 @@ def next_wait(cadence, elapsed, backoff):
 
 def classify_content(text, rules, map_size):
     """模型回复归类：`("ok", intent)` / `("parse", 非 JSON) / ("schema", 结构不合法)`。"""
-    if not isinstance(text, str) or not text.strip() or commander._extract_json_obj(text) is None:
+    if not isinstance(text, str) or not text.strip() or _extract_intent_obj(text) is None:
         return None, ["输出里没有可解析的 JSON 对象"], "parse"
     intent, errs = parse_intent(text, rules, map_size)
     if intent is None:
@@ -213,53 +222,103 @@ def push_history(history, text):
     return history[-3:]
 
 
-# 与引擎 `engine::map::BUILD_RADIUS` 保持一致（引擎改半径这里要同步）。
-BUILD_RADIUS = 8
 # 经济/出兵/部队调度的节拍（tick；20Hz 下 40 tick ≈ 2 秒）。
 EXEC_EVERY = 40
 # 发出 Place 后等引擎确认的 tick 数；超过仍未生效才把该格记为失败、换下一格。
 PLACE_TIMEOUT_TICKS = 15
 
 
-def in_build_radius(x, y, fw, fh, own_buildings):
-    """新建筑 `(x,y,fw,fh)` 是否在己方任意建筑足迹边到边 Chebyshev ≤ 8 内。"""
+def in_build_radius(x, y, fw, fh, own_buildings, radius=8):
+    """新建筑 `(x,y,fw,fh)` 是否在己方任意建筑足迹边到边 Chebyshev ≤ radius 内。
+
+    R1：radius 取自规则表 `rules["build_radius"]`（find_place_cell 传入）。
+    """
     for bx, by, bw, bh in own_buildings:
         dx = max(0, bx - (x + fw - 1), x - (bx + bw - 1))
         dy = max(0, by - (y + fh - 1), y - (by + bh - 1))
         if dx > dy:
             dx, dy = dy, dx
-        if dy <= BUILD_RADIUS:
+        if dy <= radius:
             return True
     return False
 
 
-def _item_name_by_id(rules, item_id):
+_RULE_INDEX_CACHE = {}
+_RING_CACHE = {}
+
+
+def _rule_index(rules):
+    """id → (name, (fw, fh)) 预建字典（按 rules 对象缓存，启动后热路径 O(1)）。"""
+    key = id(rules)
+    hit = _RULE_INDEX_CACHE.get(key)
+    if hit is not None and hit[0] is rules:
+        return hit[1]
+    if len(_RULE_INDEX_CACHE) >= 8:
+        _RULE_INDEX_CACHE.clear()
+    index = {}
     for name, r in rules.items():
-        if r.get("id") == item_id:
-            return name
-    return None
+        iid = r.get("id")
+        if iid is None:
+            continue
+        fp = r.get("footprint", [1, 1])
+        index[iid] = (name, (int(fp[0]), int(fp[1])))
+    _RULE_INDEX_CACHE[key] = (rules, index)
+    return index
+
+
+def _item_info(rules, item_id):
+    return _rule_index(rules).get(item_id)
+
+
+def _item_name_by_id(rules, item_id):
+    hit = _item_info(rules, item_id)
+    return hit[0] if hit else None
+
+
+def _item_footprint(rules, item_id):
+    hit = _item_info(rules, item_id)
+    return hit[1] if hit else (1, 1)
 
 
 def _entity_rects(obs, rules):
     rects = []
+    index = _rule_index(rules)
     for e in obs.get("entities", []):
-        name = _item_name_by_id(rules, e["kind"])
-        fp = rules.get(name, {}).get("footprint", [1, 1]) if name else [1, 1]
-        rects.append((e["gx"], e["gy"], int(fp[0]), int(fp[1])))
+        hit = index.get(e["kind"])
+        fp = hit[1] if hit else (1, 1)
+        rects.append((e["gx"], e["gy"], fp[0], fp[1]))
     return rects
 
 
 def _own_building_rects(obs, rules):
     out = []
+    index = _rule_index(rules)
     for e in obs.get("entities", []):
         if e["owner"] != obs["you"]:
             continue
-        name = _item_name_by_id(rules, e["kind"])
-        r = rules.get(name, {}) if name else {}
-        if r.get("category") == "building":
-            fp = r.get("footprint", [1, 1])
-            out.append((e["gx"], e["gy"], int(fp[0]), int(fp[1])))
+        hit = index.get(e["kind"])
+        if hit and rules.get(hit[0], {}).get("category") == "building":
+            fp = hit[1]
+            out.append((e["gx"], e["gy"], fp[0], fp[1]))
     return out
+
+
+def _ring_offsets(rmax):
+    """Chebyshev 环偏移表（按旧候选排序键预排好，按半径缓存）。"""
+    hit = _RING_CACHE.get(rmax)
+    if hit is not None:
+        return hit
+    if len(_RING_CACHE) >= 8:
+        _RING_CACHE.clear()
+    offs = []
+    for dy in range(-rmax, rmax + 1):
+        for dx in range(-rmax, rmax + 1):
+            cheb = max(abs(dx), abs(dy))
+            if cheb <= rmax:
+                offs.append((cheb, abs(dx) + abs(dy), dy, dx))
+    offs.sort()
+    _RING_CACHE[rmax] = offs
+    return offs
 
 
 def find_place_cell(obs, rules, layers, item_id, tried, extra_rects=()):
@@ -270,6 +329,73 @@ def find_place_cell(obs, rules, layers, item_id, tried, extra_rects=()):
     """
     w, h = layers.get("w", 0), layers.get("h", 0)
     walk, build_l = layers.get("walk", []), layers.get("build", [])
+    ore_l = layers.get("ore", [])
+    if not w or not h or not walk or not build_l:
+        return None
+    if item_id not in _rule_index(rules):
+        return None
+    fw, fh = _item_footprint(rules, item_id)
+    buildings = _own_building_rects(obs, rules)
+    if not buildings:
+        return None
+    # 原点：己方建造厂中心（没有就任一己方建筑中心）。
+    index = _rule_index(rules)
+    cy = None
+    for e in obs.get("entities", []):
+        if e["owner"] != obs["you"]:
+            continue
+        hit = index.get(e["kind"])
+        if hit and rules.get(hit[0], {}).get("is_conyard"):
+            efp = hit[1]
+            cy = (e["gx"] + efp[0] // 2, e["gy"] + efp[1] // 2)
+            break
+    if cy is None:
+        bx0, by0, bw0, bh0 = buildings[0]
+        cy = (bx0 + bw0 // 2, by0 + bh0 // 2)
+    ox, oy = cy
+    rects = _entity_rects(obs, rules) + list(extra_rects)
+    occupied = set()
+    for ex, ey, ew, eh in rects:
+        for yy in range(ey, ey + eh):
+            for xx in range(ex, ex + ew):
+                occupied.add((xx, yy))
+
+    rmax = min(max(w, h), 26)
+    for _cheb, _man, dy, dx in _ring_offsets(rmax):
+        x = ox + dx
+        y = oy + dy
+        if x < 0 or y < 0 or x + fw > w or y + fh > h:
+            continue
+        if (item_id, x, y) in tried:
+            continue
+        ok = True
+        for fy in range(fh):
+            row_walk = walk[y + fy]
+            row_build = build_l[y + fy]
+            for fx in range(fw):
+                if (
+                    (x + fx, y + fy) in occupied
+                    or row_walk[x + fx] == 0
+                    or row_build[x + fx] == 0
+                    or (ore_l and ore_l[y + fy][x + fx] > 0)
+                ):
+                    ok = False
+                    break
+            if not ok:
+                break
+        if not ok:
+            continue
+        if not in_build_radius(x, y, fw, fh, buildings, int(rules.get("build_radius", 8))):
+            continue
+        return (x, y)
+    return None
+
+
+def _find_place_cell_ref(obs, rules, layers, item_id, tried, extra_rects=()):
+    """旧 find_place_cell 参考实现（仅自测对拍用）。"""
+    w, h = layers.get("w", 0), layers.get("h", 0)
+    walk, build_l = layers.get("walk", []), layers.get("build", [])
+    ore_l = layers.get("ore", [])
     if not w or not h or not walk or not build_l:
         return None
     name = _item_name_by_id(rules, item_id)
@@ -280,7 +406,6 @@ def find_place_cell(obs, rules, layers, item_id, tried, extra_rects=()):
     buildings = _own_building_rects(obs, rules)
     if not buildings:
         return None
-    # 原点：己方建造厂中心（没有就任一己方建筑中心）。
     cy = None
     for e in obs.get("entities", []):
         if e["owner"] != obs["you"]:
@@ -295,7 +420,6 @@ def find_place_cell(obs, rules, layers, item_id, tried, extra_rects=()):
         cy = (bx0 + bw0 // 2, by0 + bh0 // 2)
     ox, oy = cy
     rects = _entity_rects(obs, rules) + list(extra_rects)
-
     cands = []
     rmax = min(max(w, h), 26)
     for y in range(0, h):
@@ -313,7 +437,11 @@ def find_place_cell(obs, rules, layers, item_id, tried, extra_rects=()):
         ok = True
         for dy in range(fh):
             for dx in range(fw):
-                if walk[y + dy][x + dx] == 0 or build_l[y + dy][x + dx] == 0:
+                if (
+                    walk[y + dy][x + dx] == 0
+                    or build_l[y + dy][x + dx] == 0
+                    or (ore_l and ore_l[y + dy][x + dx] > 0)
+                ):
                     ok = False
                     break
             if not ok:
@@ -326,7 +454,7 @@ def find_place_cell(obs, rules, layers, item_id, tried, extra_rects=()):
                 break
         if not ok:
             continue
-        if not in_build_radius(x, y, fw, fh, buildings):
+        if not in_build_radius(x, y, fw, fh, buildings, int(rules.get("build_radius", 8))):
             continue
         return (x, y)
     return None
@@ -359,6 +487,8 @@ class Executor:
         self.rules = rules
         self.layers = layers
         self.plan = plan
+        # 启动时预建 id → (name, footprint) 索引，热路径不再线性扫规则表。
+        self._index = _rule_index(rules)
         # 决策线程（apply_intent）与读线程（tick）共享 intent/plan/队列状态：
         # 这把锁保证「新意图 + 队列替换 + last_build_order」对读线程原子可见。
         self.lock = threading.Lock()
@@ -381,7 +511,8 @@ class Executor:
         return ["意图：" + intent_summary(intent)]
 
     def _name_of(self, e):
-        return _item_name_by_id(self.rules, e["kind"])
+        hit = self._index.get(e["kind"])
+        return hit[0] if hit else None
 
     def tick(self, obs):
         """每帧（每次收到观察）调用一次。返回 `(kinds, notes)`，notes 已带前缀。"""
@@ -458,8 +589,8 @@ class Executor:
                     self.place_warned.add(item_id)
                     notes.append("执行：找不到 %s 的合法位置" % _item_name_by_id(rules, item_id))
 
-        # ③ 建造队列派发（沿用 PlanQueue：槽空 + 钱够）
-        if conyard_done and self.intent is not None:
+        # ③ 建造队列派发（沿用 PlanQueue：槽空 + 钱够 + 无待放置）
+        if conyard_done and self.intent is not None and not pending:
             kind, note = self.plan.dispatch(obs, rules)
             if note:
                 notes.append("自动：" + note)
@@ -538,7 +669,11 @@ class Executor:
                     ),
                     None,
                 )
-                if item_name and q_counts[cat] <= 2 and has_producer(cat):
+                if (
+                    item_name
+                    and q_counts[cat] < commander.MAX_TRAIN_QUEUED
+                    and has_producer(cat)
+                ):
                     # 欠款入队：是否买得起交给引擎按进度扣款（断钱即停滞）
                     kinds.append(protocol.kind_train(rules[item_name]["id"]))
                     notes.append("执行：出兵 %s" % item_name)
@@ -570,7 +705,11 @@ class Executor:
             return kinds, notes
         cx, cy = _center(conyard, rules)
         if intent.stance == "defend":
-            enemies = [e for e in obs.get("entities", []) if e["owner"] != obs["you"]]
+            enemies = [
+                e
+                for e in obs.get("entities", [])
+                if protocol.is_enemy(obs, e["owner"])
+            ]
             near = [e for e in enemies if _cheb((e["gx"], e["gy"]), (cx, cy)) <= DEFEND_RADIUS]
             if near:
                 t = min(near, key=lambda e: (_cheb((e["gx"], e["gy"]), (cx, cy)), e["id"]))
@@ -608,12 +747,20 @@ def _center(e, rules):
 
 
 def threat_score(name, rules):
-    """威胁分：weapon.damage*1000//cooldown_ticks；无武器 = 0。"""
-    w = rules.get(name, {}).get("weapon") if name else None
+    """威胁分（R3）：hp × damage / cooldown / cost²（整数放大 1e6）；无武器 = 0。"""
+    r = rules.get(name, {}) if name else {}
+    w = r.get("weapon")
     if not w:
         return 0
     cd = int(w.get("cooldown_ticks", 1)) or 1
-    return int(w.get("damage", 0)) * 1000 // cd
+    cost = int(r.get("cost", 0))
+    if cost <= 0:
+        return 0
+    damage = int(w.get("damage", 0))
+    if damage <= 0:
+        return 0
+    hp = int(r.get("hp", 0))
+    return hp * damage * 1_000_000 // cd // (cost * cost)
 
 
 def is_combat_unit(name, rules):
@@ -659,7 +806,7 @@ def pick_attack_target(obs, rules, unit_ids, radius=ENGAGE_RADIUS):
         return None
     cands = []
     for e in obs.get("entities", []):
-        if e["owner"] == you:
+        if not protocol.is_enemy(obs, e["owner"]):
             continue
         nearest = min(_cheb((u["gx"], u["gy"]), (e["gx"], e["gy"])) for u in units)
         if nearest > radius:
@@ -699,7 +846,9 @@ def resolve_attack_point(obs, rules, layers, intent):
             max(0, min(w - 1, cx + dx * k)),
             max(0, min(h - 1, cy + dy * k)),
         )
-    enemies = [e for e in obs.get("entities", []) if e["owner"] != obs["you"]]
+    enemies = [
+        e for e in obs.get("entities", []) if protocol.is_enemy(obs, e["owner"])
+    ]
     if not enemies:
         return (w // 2, h // 2)
     conyards = [
@@ -773,23 +922,8 @@ def render_system_hybrid(rules):
     lines.append("按 build_order 排队建造、让矿车采矿与补矿车、按配比出兵、按姿态把部队集结/进攻。")
     lines.append("不要输出坐标、单位 id 或逐条指令（如 place/move/attack/mine/train/build 都不要写）。")
     lines.append("")
-    lines.append("条目表（名字 造价 类别 产能 电力 生命 建造tick 占地）：")
-    for name in sorted(rules, key=lambda n: rules[n]["id"]):
-        r = rules[name]
-        lines.append(
-            "- %-14s cost=%-5d %-9s produces=%-9s power=%-4d hp=%-5d bt=%-4d fp=%sx%s"
-            % (
-                name,
-                r["cost"],
-                r["category"],
-                r["produces"] or "-",
-                r["power"],
-                r["hp"],
-                r["build_time"],
-                r["footprint"][0],
-                r["footprint"][1],
-            )
-        )
+    lines.append("条目表（名字 造价 类别 产能 电力 生命 建造耗时 占地）：")
+    lines.extend(commander.item_table_lines(rules))
     lines.append("")
     lines.append("依赖关系：")
     lines.append("- 基地车(mcv) 由执行器自动 deploy 成建造厂(conyard)。")
@@ -814,7 +948,7 @@ def run_hybrid(args):
 
     meta = protocol.load_meta(args.meta, args.slot)
     sock = socket.create_connection(commander._addr(args.addr), timeout=30)
-    hs = commander.handshake(sock, args.slot, meta)
+    hs, leftover = commander.handshake(sock, args.slot, meta)
     commander.safe_print(
         "提示：握手通过（指挥模式）：coord_scale=%d hp_scale=%d money_scale=%d tick_hz=%d"
         % (hs["coord_scale"], hs["hp_scale"], hs["money_scale"], hs["tick_hz"])
@@ -831,7 +965,9 @@ def run_hybrid(args):
 
     plan = commander.PlanQueue()
     ex = Executor(rules, layers, plan)
-    link = commander.Link(sock, hs, args.slot, on_obs=ex.tick)
+    link = commander.Link(
+        sock, hs, args.slot, on_obs=ex.tick, initial_buf=leftover
+    )
     link.start()
 
     fail = 0
@@ -1126,11 +1262,12 @@ def selftest():
         return {"id": i, "owner": 0, "kind": kind, "gx": x, "gy": y, "hp": 100,
                 "constructing": None, "primary": False}
 
-    assert threat_score("vehicle", rules) == 1000 and threat_score("infantry", rules) == 625
+    # R3：threat_score 改用 hp×damage/cooldown/cost² 公式（步兵 1953 / 载具 1122）。
+    assert threat_score("vehicle", rules) == 1122 and threat_score("infantry", rules) == 1953
     assert threat_score("miner", rules) == 0 and threat_score("conyard", rules) == 0
 
-    # 逐单位 10 格：敌人坦克离我方第二个步兵 5 格 → 触发；且威胁（坦克）优先于更近的步兵
-    obs_a = {"you": 1, "entities": [u(1, 8, 10, 10), u(2, 8, 50, 50), en(9, 9, 55, 55), en(10, 8, 12, 10)]}
+    # 逐单位 10 格：高威胁步兵离我方第二个步兵 5 格 → 触发；且威胁高于更近的载具
+    obs_a = {"you": 1, "entities": [u(1, 8, 10, 10), u(2, 8, 50, 50), en(9, 8, 55, 55), en(10, 9, 12, 10)]}
     assert pick_attack_target(obs_a, rules, [1, 2]) == 9
     obs_b = {"you": 1, "entities": [u(1, 8, 10, 10), en(9, 9, 55, 55)]}
     assert pick_attack_target(obs_b, rules, [1]) is None
@@ -1276,3 +1413,29 @@ def selftest():
     assert "build_order" in sysmsg and "army_target" in sysmsg and "stance" in sysmsg, sysmsg[:200]
     assert "只列" in sysmsg and "不要输出坐标" in sysmsg and "/no_think" in sysmsg
     assert "power_plant" in sysmsg
+
+    # ---- R1：规则表全局字段（build_radius）与矿格过滤 ----
+    assert rules["build_radius"] == 8, rules.get("build_radius")
+    assert rules.build_radius == 8
+    assert in_build_radius(12, 2, 2, 2, [(2, 2, 3, 2)], rules["build_radius"])
+    assert not in_build_radius(13, 2, 2, 2, [(2, 2, 3, 2)], rules["build_radius"])
+    ore_lay = _layer8()
+    ore_lay["ore"] = [[0] * 8 for _ in range(8)]
+    for oy in range(8):
+        for ox in range(4, 8):
+            ore_lay["ore"][oy][ox] = 4000
+    cell_ore = find_place_cell(obs_p, rules, ore_lay, 3, set())
+    assert cell_ore is not None, "仍有不含矿的合法格"
+    cx, cy = cell_ore
+    for fy in range(fh):
+        for fx in range(fw):
+            assert ore_lay["ore"][cy + fy][cx + fx] == 0, ("落在矿上", cell_ore)
+    assert cell_ore == _find_place_cell_ref(obs_p, rules, ore_lay, 3, set())
+
+    # ---- R3：threat_score 使用 hp×damage/cooldown/cost² 公式 ----
+    si = threat_score("infantry", rules)
+    sv = threat_score("vehicle", rules)
+    assert si == 125 * 15 * 1_000_000 // 24 // (200 * 200), si
+    assert sv == 550 * 30 * 1_000_000 // 30 // (700 * 700), sv
+    want_ratio = (125 * 15 / 24 / 200**2) / (550 * 30 / 30 / 700**2)
+    assert abs(si / sv - want_ratio) < 0.01, (si, sv, si / sv, want_ratio)

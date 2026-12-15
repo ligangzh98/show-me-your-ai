@@ -1,6 +1,6 @@
 [package]
 name = "engine"
-version = "0.30.0"
+version = "0.33.0"
 edition = "2021"
 
 [dependencies]
@@ -101,3 +101,11 @@ path = "tests/regression/m1_economic.rs"
 [[test]]
 name = "regression_m2_combat_endgame"
 path = "tests/regression/m2_combat_endgame.rs"
+
+[[test]]
+name = "regression_golden_hash"
+path = "tests/regression/golden_hash.rs"
+
+[[test]]
+name = "regression_perf_bench"
+path = "tests/regression/perf_bench.rs"

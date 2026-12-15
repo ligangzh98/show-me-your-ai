@@ -525,7 +525,9 @@ data/maps/*
 - 菜单输入不支持 IME（中文名只能粘贴）。
 - 文本输入没有选区模型：**粘贴 = 整栏替换**（`⌘V` 或模态里的「粘贴」按钮），没有逐字光标。
 - 档案可存多份（最多 20），配置模态有 `新建 / < > / 保存 / 删除`；配置文件路径直接印在模态底部，
-  也可以手改 `~/Library/Application Support/show-me-your-ai/llm_profiles.json`。
+  也可以手改文件（macOS `~/Library/Application Support/show-me-your-ai/llm_profiles.json`、
+  Linux `$XDG_CONFIG_HOME/show-me-your-ai/llm_profiles.json`、
+  Windows `%APPDATA%\show-me-your-ai\llm_profiles.json`）。
 - 若端点只支持 `/v1/models` 但 chat 返回 HTML，检测会停在 `chat_json` 并给提示。
 - **建筑计划队列在 Bot 侧**（引擎建筑是单槽）：模型用 `plan_build`（上限 10、`front` 插队）排队，
   `unplan_build` 按「名字+同名序号」撤、`cancel_build` 取消在造的那栋；读线程每帧检查，
@@ -712,3 +714,216 @@ data/maps/*
 - 客户端 `ui::can_enqueue`：去掉「资金不足」置灰；同类别 ≥100 置灰「队列已满」。
 - Bot：`PlanQueue.dispatch` 与指挥模式 `Executor._economy` 去掉「资金 ≥ 全价才下单」门槛。
 - engine **0.30.0**（协议/哈希域/日志格式不变；ruleset_hash 不变）。官方 AI / python 示例仍自己攒钱下单，不受影响。
+
+
+---
+
+## 20. 2026-12-15 代码审查修复 P3：启动器 / 子进程 / Windows / 脚本 / CI
+
+**范围**：Task L1–L12（未改引擎规则、protocol、bot_sdk，未升 engine 版本；客户端/脚本/CI 改动）。
+
+- **Python 解释器探测**（`crates/client/src/platform.rs`）：`SHOWME_PYTHON` 覆盖 →
+  Windows `py -3` → `python` → `python3`；只接受 `--version` 输出含 `Python 3` 的候选
+  （Python 2 版本在 stderr 也看）；结果进程内缓存。客户端启动的所有 Python 子进程走
+  `python_command()`，统一注入 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`。
+  `SHOWME_PYTHON` 可指向某个 `python.exe`，检测日志可确认实际解释器。
+- **可执行文件后缀**：客户端 `platform::exe_name` / `resolve_bin_in`，脚本 `scripts/_platform.py`
+  `exe("tcp_host")` / `exe("official")`；Windows 补 `.exe`。
+- **启动器后台化 + 生命周期**（`crates/client/src/launcher.rs`）：
+  - `spawn_launch` 在后台线程跑 `prepare_game`，逐阶段发 `LaunchMsg::Stage`，启动画面显示阶段
+    与「取消」按钮；`wait_until` 可取消等待（连接重试 / meta / 首帧）。
+  - `ChildGuard` 在 Drop 时 kill + wait；`prepare_game` 任何 `?` 失败路径都由 Drop 回收。
+    Windows 用 `windows-sys` Job Object（`KILL_ON_JOB_CLOSE`）回收整棵子进程树（含 `py -3`
+    拉起的 `python.exe`）；panic hook 兜底杀登记 PID。设置面板确认退出/关窗口都会归还子进程。
+  - 连接改用 `bot_sdk::connection::connect_with_timeout(..., 300ms)`。
+- **端口自动分配（客户端/脚本侧回退）**：菜单端口行显示自动（`Launch.port = 0`），
+  `launcher` 在开局前一刻 `pick_port`；宿主早退时自动换端口最多重试 3 次。
+  `tcp_host` 的 `LISTENING` 行与 `--listen 127.0.0.1:0` 主动回报因文件归属未改
+  （客户端已备好 `parse_listening_line`，脚本 `_platform.parse_listening`，待宿主侧接入）。
+  `run_multi_matches.py` 同样在宿主早退时换端口重试。
+- **Windows 中文字体 / l10n**：`l10n::font_candidates(Os, windir)` 追加
+  `%WINDIR%\Fonts\simhei.ttf`（排第一，避开 `.ttc` 支持不确定性）、`msyh.ttc`、`msyhbd.ttc`、
+  `simsun.ttc`。所有用户可见文案统一走 `l10n::ui / fmt / fmt_lang`（全局当前语言由 main 设置；
+  状态栏文案按当前语言生成，删除 `translate_status`）。`l10n.rs` 单测遍历表保证中英齐全。
+- **LLM 档案/检测**：`Os::Windows` → `%APPDATA%\show-me-your-ai\llm_profiles.json`
+  （APPDATA 为空退 `USERPROFILE\AppData\Roaming`）；`pretty_path_for` 显示 `%APPDATA%`；
+  配置模态提示密钥明文风险（建议 `LLM_API_KEY`）；`save` 的 rename 遇 `PermissionDenied`
+  等 100ms 重试一次并保留 `.tmp`、错误含目标路径。检测子进程 stderr 独立线程并发读（留最后 4KB），
+  stdout 当前线程读，避免管道互锁；新增 `run_and_capture` 单测覆盖。
+- **菜单开局闸门**：`start_gate(Option<BlockReason>) -> GateAction` 纯函数；`Checking` /
+  `NeedCheck` 分支在 `continue` 前 `next_frame().await`，不再冻结窗口。
+- **脚本**：`scripts/_platform.py` 提供 `exe / python_cmd / spawn / reap / parse_listening` 与
+  自测（UTF-8/非法字节/reap/端口解析）。`run_llm_match.py` 全部 Popen 强制 UTF-8 解码 +
+  注入 UTF-8 环境变量 + finally 清理全部进程（含宿主）；`run_multi_matches.py` 同样统一
+  `_platform`，`--self-check` 检查二进制路径 + `parse_end_state` 精确终局解析（不做 "none"
+  子串匹配）+ 单局异常隔离（`run_one_isolated` / `summary_lines`）+ rmtree 重试。
+- **CI / 溢出检查**：根 `Cargo.toml` 加 `[profile.release] overflow-checks = true`；
+  `.github/workflows/ci.yml` 恢复 `push`（main，忽略 `docs/**` 与 `**/*.md`）、
+  `concurrency` cancel-in-progress、Python LLM/miner/脚本自测、Linux 新增 Windows job、
+  release 回归 `regression_m0/m1/m2`。
+- **未在 macOS 本机完成的手动项**：Windows 真机三种开局、关窗口无残留进程、中文无方块、
+  双客户端并行开局、`overflow-checks` 全量 `cargo test --release --workspace` 需在 CI/Windows 复跑。
+  `tcp_host` 零端口回报（L7 宿主侧）与 engine 0.31 批次联调待 P1/P2 合并后在 Windows 验证。
+
+
+---
+
+## P6 规则口径、兵种平衡与 FFA 地图（2026-12-16，engine 0.32.0 / MAPGEN_VERSION 4）
+
+- **R1（Q6）**：`first.toml` 新增必填 `build_radius = 8`、`max_queue_per_category = 100`、
+  `production_rate_permille = 4000`；`Ruleset` 同名字段并计入 `ruleset_hash`（域 v9）。
+  引擎建造半径/队列上限/生产速率改读规则表；客户端 `input/ui` 的规则复用留给 P4。
+  官方 AI `BotRules` 从 engine `Ruleset` 注入（main.rs 转换），LLM `commander.load_rules`
+  返回带全局字段的 `Rules`（`rules["build_radius"]`），`hybrid` 读半径并过滤矿格。
+- **R2（Q7）**：R2a `can_place` 矿格禁建（`PlaceError::OnOre`，MCV 部署同口径）；
+  初始 MCV 部署位/mapgen 图均有测试锁住不压矿。R2b 精炼厂除入口格外挡路已实现并按
+  D 层弱 vs 弱 20 seed 对比保留：平均矿车周期（按 summary 积分）109.8→114.3（≤1.1×）、
+  每分钟收入 7207.7→7713.1（≥0.9×）、连续 ≥200 tick 静止采样 0 新增（汇总计数基线 810 /
+  修改后 292，属采样口径含采矿停顿，非严格 phase 统计；原始输出 `out/analysis/baseline_v1/` 与
+  `out/analysis/post_p6/`）。
+- **R3（Q8 方案 A）**：载具 `hp 300→550`；官方 AI 出兵配比按 `hp×damage/cooldown/cost²`
+  推导（向上取整偏步兵），`hybrid.threat_score` 同步同一公式。D 层弱 vs 弱 20 seed：
+  终局 tick 基线均值 6004 → 6131（≥0.7×，节奏未缩短）；载具军费占比 54.2%（30–60% 内）；
+  大师 vs 弱胜率 20/20（=基线 20/20）；1v1 镜像座位胜差 seat1 20 / seat0 0（与基线一致，未恶化）；
+  无超时局。
+- **R4（Q9）**：`Layout::Ring` + `data/maps/ring_128_{3,4,5}p.toml`（净区 16×16、等量矿田、
+  开阔平地）；旧布局输出哈希与升级前一致（`test_center_layout_unchanged`）；
+  `--mode ffa` 与菜单默认 ring，`1vN` 仍 arena。官方 AI 主对手最近建造厂（5% 容差视为
+  等距 + 旋转对称 tie-break）、300 tick 内被攻击反击切换。D 层 FFA 全大师 20/10 seed
+  （`out/analysis/post_p6/`）：4 席 10 seed 胜场 {seat2:7, seat3:2, seat1:1}（max 7 ≤ 均值×2 通过）；
+  3 席 10 seed {seat0:6, seat1:2, seat2:2}（max 6 ≤ 6.67 通过）；**5 席 20 seed
+  {seat4:9, seat3:7, seat2:3, seat1:1, seat0:0}，max 9 > 均值 4×2 = 8，差 1 未达标**。
+  残余：正方格上无法构造 5 重旋转对称，整数化五边形仍有约 1–2 格/路径代价的各向异性，
+  首个 1–2 席位仍占优；已无超时局，需后续决定是否接受或为 5 席另设补偿/非规则布局。
+- **版本**：engine 0.32.0、`MAPGEN_VERSION` 4、`RULESET_DOMAIN` v9、`Cargo.lock` 已更新；
+  protocol 与 LOG_FORMAT 不变。`out/analysis/baseline_v1_*` 与 `out/analysis/post_p6_*` 为原始日志。
+
+---
+
+## P5 官方 AI、LLM Bot 与 Python 示例（2026-12-16）
+
+- **A1**：官方 AI 资金门槛统一走 `free_funds`（余额 − 各生产队列条目未支付部分
+  `cost × (1 − progress/total)`）；Build、矿车、出兵三处门槛已切换。
+- **A2**：删除生产完成 tick 估算（`ready_est`/`EST_MARGIN`），只在 `pending_placement`
+  出现后放置；`BuildStage` 内置阶段游标（阶段重置归零）；候选格预过滤矿格、与现有实体
+  重叠、越界、地图 walk/build 不可建格与己方建造半径。`main.rs` 通过 `with_map_layers`
+  注入地图两层。
+- **A3**：放置失败 40 次后扩大候选环重试（最多 3 圈），仍失败发一次
+  `CancelProduction{Building}` 并重置阶段，不再重复 `Build`。
+- **A4**：出兵首选兵种不可造（建筑被毁/队列忙）时改选另一种；保留 R3 性价比配比公式与
+  「两队列各允许一单」口径。
+- **A5**：多席位推线阈值按敌人数缩放（敌人数 ≥2 时 `base−1`、下限 2，盟友不计入），
+  1v1 阈值不变；保留难度梯度。
+- **A6（Q5 对比后未保留，已整体回退）**：实现并单测了集结点/整队推进/质心选目标/
+  基地回防，并跑了 20 seed × 换座对比（`--speed 20`，6 并发，`out/analysis/a6_*`）：
+  - 基线（A6 前）：弱 vs 弱 seat0:seat1 = 0:20（差 20，4 超时，均 tick 9483）；
+    大师 vs 弱 40/40（mw 20:0 均 4482；wm 0:20 均 23051、19 超时）；新手 vs 弱弱胜 40/40。
+  - A6 全量：弱 vs 弱 seat0:seat1 = 20:0（差 20，0 超时，均 5551）；
+    大师 vs 弱 32/40（mw 19:1；wm 弱 7:13），**大师胜率 80% < 基线 100%，不通过**。
+  - 按 Q5 先回退第 3 点矿车规则：大师 33/40（mw 20:0，wm 弱 7:13），仍不通过；
+    再回退回防：大师 34/40（mw 20:0，wm 弱 6:14），仍不通过；
+    仅保留回防（旧推进逻辑）：大师 40/40，但 wm 超时 20 > 基线 19，仍不通过。
+  - 结论：整队集结/推进把弱 AI 提升到可与大师拼一次性会战，压低了大师胜率；按 Q5
+    验收红线整体回退 A6（推进恢复原「队容变化即重发 Attack」逻辑，无集结/无回防）。
+    A6 附录 7 个单测随功能回退移除（跳过原因即本行）；最终代码行为回到基线。
+- **A7**：`BotRules` 注入数值覆盖建造序成本（`build_order` 不再携带 cost）、扩建/应急
+  造价与耗电（不再硬编码 30/60/600/2000/500）；`main.rs` 的
+  `bot_rules_default_matches_first_toml` + `bot_uses_injected_costs` 锁住默认值与注入。
+- **A12**：`commander.build_ticks/item_table_lines` 读取规则表
+  `production_rate_permille`（`protocol.PRODUCTION_RATE_PERMILLE` 仅作缺省回退），
+  selftest 增加 4000 与 1000 速率断言；A8–A15 其余 Python 改动沿用上一 agent 实现。
+- **A16**：官方 Bot 主循环改用 `flush_commands` → `bot_sdk::Connection::send_batch`
+  （同帧指令一次写出，单测 mock 计数 3→1）；TCP_NODELAY 由 `bot_sdk::connect` 已有实现，
+  Python 侧 `send_commands` 已由上一 agent 完成。
+- **其他**：`crates/engine/src/map.rs::within_build_radius` 的迭代器参数缺 `mut` 导致
+  当前工作树无法编译，已做一行 `mut occupants` 修复（无行为变化）；P4 并行改动的 client
+  测试不在此范围。
+- **验证**：`cargo test --workspace` 全绿（39 official lib + 2 main + 2 integration）；
+  `python3 bots/llm_commander/main.py --selftest`、`python3 bots/examples/python_miner/main.py --selftest`
+  通过；最终弱 vs 弱/大师 vs 弱使用基线原始输出 `out/analysis/a6_base/`，
+  新手 vs 弱最终结果 `out/analysis/p5_final/`（weak 40/40，均 tick 3483/3434，0 超时）。
+  pending 永久残留由 A3 单测与 E5 引擎槽位校验覆盖；summary 日志不含 pending 字段，未从对局日志直接统计。
+
+---
+
+## P1/P2/P4/P7 与最终整合（2026-12-16 代码审查修复批次）
+
+**版本**：engine **0.33.0**、protocol **0.12.0**、世界哈希域 **v15**、`MAPGEN_VERSION` **4**、
+`RULESET_DOMAIN` **v9**、`LOG_FORMAT` 3；`Cargo.lock` 已更新。
+
+### P1 引擎核心（E1–E11）
+- E1 `Entity.order` 只存 `OrderSummary`（指令选择集去重，上限=本席位实体数）；
+  E2/E3 矿车 `Mine` 应用期不再寻路、卡死自愈（`stuck_ticks` 入哈希）、无武器忽略 Attack；
+  E4 多生产建筑被毁保留队列；E5（Q2）待放置占用建筑槽、可 `CancelProduction{Building}` 全额退款；
+  E6 部署清理移动/攻击字段并记录 `orig`；E7 多席位寻路预算按 `tick % pending` 轮转；
+  E8 败因集合入哈希；E9 实体移除统一 `lifecycle::remove_entity`；E10 哈希域 v15 + 静态地形层摘要；
+  E11 drain 空操作与 submit 共享 `NO_OP_RECORD_CAP`。
+
+### P2 宿主网络（H1–H9）
+- 每席位独立指令通道（阻塞背压，单 Bot 刷屏不影响他人）+ 读端断开 `closed` 兜底集合；
+  握手总截止时间、收尾 3s 排空截止、发送线程可限时 join；
+  H5 仅真人席位 SetSpeed 生效；H6 观察队列满淘汰最旧帧；H7 realtime 真人 10ms 宽限窗口；
+  H8 `--ticks` 预分配封顶；H9 `bot_sdk` connect 超时、握手超时、NODELAY、整行 `write_all` + `send_batch`。
+- **整合补充（human-slot）**：宿主新增 `--human-slot <n>`（`run_tcp_host_with_human_slots`），
+  客户端启动器在真人模式下传入 `mode.human_slot()`；local-LLM 旁观模式不传。这样 TCP 对局里
+  真人席位的 SetSpeed 权限与 10ms 宽限窗口才真正生效；未传时所有参赛席位按 Bot 处理（兼容脚本/压测）。
+- 遗留：`--listen 127.0.0.1:0` 主动回报 `LISTENING` 行宿主侧未实现；客户端/脚本已有
+  “开局前选端口 + 早退换端口重试”回退。
+
+### P4 客户端玩法（C1–C10）
+- C1 `HudLayout`/`hud_hit` 统一吞掉 HUD 点击（删除旧 `minimap_rect`）；C2 选择集/编队剔除死亡、
+  框选优先单位、拾取用显示坐标；C3 客户端 TCP 读写分线程 + `bot_sdk::ConnReader/ConnWriter`；
+  C4 基地遭攻击只在己方建筑掉血时播报（节流 5s）；C5 失焦/停滞停止边缘滚屏、物理数字键编队；
+  C6 AI 面板全局行号锚点；C7 客户端放置/入队复用 engine `placement_check` 与
+  `rules.max_queue_per_category`（E5 pending 占槽置灰）；C8 席位常量 `SPECTATOR_SLOT=8`；
+  C9 精灵目录按运行目录解析、逐条目降级；C10 拆分 `main.rs`（`run()` 17 行，新建
+  `hud_input.rs`/`obs_cache.rs`，`UiState` 拆出 `SettingsState`）。
+- 遗留：真机手动验收（C3 0.25×/终局 F10、C5 Windows 失焦与 Ctrl+数字、C9 改名 exe、试玩清单）待用户。
+
+### P7 性能（PF0–PF12，哈希等价）
+- **PF0 金标准**：新增 `crates/engine/tests/regression/golden_hash.rs`（5 场景逐 tick 哈希摘要，
+  release ~5s，连续 3 次一致；临时伤害 +1 灵敏度验证会失败并点名场景）与
+  `regression/perf_bench.rs`（`--ignored` release）。
+- **引擎性能**（release macOS arm64；优化前 → 优化后 3 次中位数）：
+  | 场景 | 指标 | 前 | 后 |
+  |---|---|---|---|
+  | synthetic_250_units_5_seats | step p50/p95/max ms | 0.209/10.245/24.579 | 0.178/10.106/23.853 |
+  | arena_128_5p FFA | step p95 ms | 0.849 | 0.433 |
+  | field_96 1v1 | step p95 ms | 3.996 | 3.792 |
+  | duel_64 weak vs weak | step p95 ms | 0.301 | 0.286 |
+  - PF1+PF2 追击槽位索引 + 8×8 索敌分桶（保留 naive 对拍）；PF3 `can_place_ignoring` 去部署世界克隆；
+    PF4 矿车阻挡集每 tick 一次 + 不可达时一次 BFS（首个候选 A* 快路径，结果对拍等价）；
+    PF5 协议 0.12.0：`Observation.ore_tick`，ore 每 20 tick 全量一次（Q10 默认，不做增量），
+    5 席局观察平均字节数 5091.9 → 932.8（-81.7%）；PF6 `keep_applied_log`/`CommandLog::create`
+    不双份保留（24k tick 峰值 RSS 8.98 → 1.75 MB）；PF7 日志 20 tick flush + Condvar 发送唤醒 +
+    删除 admit 重复计数（flush 调用约 -95%）。
+- **客户端性能**（`client --demo --bench`，1280×720，3 次中位数 CPU 帧耗时）：
+  | 地图 | 前 avg/p95 ms | 后 avg/p95 ms |
+  |---|---|---|
+  | duel_64 | 6.4/6.5 | 0.306/0.360 |
+  | field_96 | 7.9/8.05 | 0.422/0.787 |
+  | ring_128_5p | 7.7/7.9 | 0.601/0.847 |
+  - PF8 地形 16×16 分块 Mesh 缓存（实现为屏幕空间分块 + 相机整数像素平移顶点，缩放/窗口变化
+    重建可见块；因 GPU 浮点/像素化抖动等价性要求偏离计划的纯世界坐标矩阵方案）；PF9 雷达纹理
+    （Nearest，区域像素差 0）；PF10 观察差分只在新帧 + 威胁分桶 + 无每帧分配；PF11 AI 面板入队折行 +
+    只拷可见窗口；PF12 程序化回退几何按 `(模型, yaw8, 阵营)` 缓存。客户端 PF5 矿量缓存已接入。
+  - 等价性：无精灵 6 张截图 `getbbox() is None`；有精灵 5 张一致，`shot_drag` 仅 3 px 为 OS
+    光标位置波动（重复运行可复现，与渲染改动无关）。
+
+### 最终验证
+- `cargo test --workspace`：全部 test result ok，0 failed（含 golden_hash）。
+- `cargo test --release -p engine --test regression_golden_hash`：通过。
+- `cargo clippy --workspace --all-targets`：无编译错误（剩余为仓库既有风格告警）。
+- `cargo build --release --workspace`：通过。
+- `python3 scripts/run_multi_matches.py --seeds 1 2 --jobs 2 --speed 20`：2 局均正常终局。
+- Python：`bots/llm_commander/main.py --selftest`、`bots/examples/python_miner/main.py --selftest`、
+  `scripts/run_multi_matches.py --self-check` 全部 OK。
+- 已知遗留：R4 5 席 FFA 胜场 max=9 > 8 差 1；A6 已按 Q5 回退；Windows 真机手动项待验。
+
+### 2026-12-16 启动失败「等待超时」热修
+- 根因：`launcher.rs` 连接重试循环用 `wait_until(|| false, 150ms, cancel)` 当 sleep，
+  但 `wait_until` 在超时返回 `Err(WaitErr::Timeout)`，调用方把它当致命错误直接报
+  `err_wait_timeout`，宿主刚打印元数据就被放弃（日志只剩头部）。
+- 修复：新增 `connect_retry_wait`（Timeout = 正常等待结束，仅 Cancelled 返回错误）并替换该处；
+  回归单测 `test_connect_retry_wait_timeout_is_not_fatal`。`cargo test -p client` 155 passed；
+  release 客户端已重建。

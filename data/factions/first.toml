@@ -20,6 +20,16 @@
 # - speed = 移动速度（必填，Q10 定点「格/tick」，1024 = 1 格/tick；0 = 不可动/建筑）：
 #   移动积分器消费（engine::move_::step_movement），计入 ruleset_hash。
 
+# 建造半径（格，边到边 Chebyshev）：新建筑与己方建筑足迹的距离上限（R1）。
+# 影响胜负的数值 → 参与 ruleset_hash。
+build_radius = 8
+
+# 同类别单位队列上限（建筑仍是单槽，不受此限）。
+max_queue_per_category = 100
+
+# 基准生产速度（‰，1000 = 1×；4000 = 建造耗时 1/4）。
+production_rate_permille = 4000
+
 # 低电惩罚非零下限（‰）= 250（1/4，设计写死）：断电方生产速度地板，含建筑生产。
 # 影响胜负的数值 → 参与 ruleset_hash（engine::ruleset::Ruleset::hash）。
 low_power_floor_permille = 250
@@ -152,7 +162,7 @@ name = "vehicle"
 build_time = 1
 speed = 205
 footprint = [1, 1]
-hp = 300
+hp = 550
 cost = 700
 power = 0
 category = "vehicle"

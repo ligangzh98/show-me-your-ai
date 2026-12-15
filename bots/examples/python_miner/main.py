@@ -167,6 +167,18 @@ def load_meta(path, slot):
     return meta
 
 
+# PF5：`ore` 每 20 tick 才全量下发一次；空列表帧沿用上次缓存。
+_ORE_CACHE = []
+_ORE_TICK_CACHE = 0
+
+
+def reset_ore_cache():
+    """重置矿量缓存（单测隔离用；线上一个连接进程一份缓存）。"""
+    global _ORE_TICK_CACHE
+    _ORE_CACHE.clear()
+    _ORE_TICK_CACHE = 0
+
+
 def decode_observation(obj, hs):
     """观察帧手写解码 + scale 解码（返回可直接决策的轻量结构）。"""
     if not isinstance(obj, dict):
@@ -221,6 +233,28 @@ def decode_observation(obj, hs):
         strict_int(v, "pending_placement[%d]" % i)
         for i, v in enumerate(obj.get("pending_placement", []) or [])
     ]
+    ore = []
+    for i, cell in enumerate(obj.get("ore", []) or []):
+        ore.append(
+            {
+                "x": strict_int(cell["x"], "ore[%d].x" % i),
+                "y": strict_int(cell["y"], "ore[%d].y" % i),
+                "amount": strict_int(cell["amount"], "ore[%d].amount" % i),
+            }
+        )
+    has_wire_tick = "ore_tick" in obj
+    ore_tick = strict_int(obj["ore_tick"] if has_wire_tick else 0, "obs.ore_tick")
+    global _ORE_TICK_CACHE
+    # 全量帧：ore_tick == tick（矿采光空列表也算全量清空）；兼容旧宿主非空 ore。
+    is_full = bool(ore) or (has_wire_tick and ore_tick == tick)
+    if is_full:
+        _ORE_CACHE[:] = [dict(c) for c in ore]
+        _ORE_TICK_CACHE = ore_tick
+        effective_ore = ore
+        effective_ore_tick = ore_tick
+    else:
+        effective_ore = [dict(c) for c in _ORE_CACHE]
+        effective_ore_tick = ore_tick if has_wire_tick else _ORE_TICK_CACHE
     return {
         "tick": tick,
         "you": you,
@@ -228,6 +262,8 @@ def decode_observation(obj, hs):
         "economy": economy,
         "production": production,
         "pending_placement": pending,
+        "ore": effective_ore,
+        "ore_tick": effective_ore_tick,
     }
 
 
@@ -436,6 +472,24 @@ class MinerBot:
 # ---------------------------------------------------------------------------
 
 
+def configure_socket(sock):
+    """握手完成后：取消连接超时（免得等另一席 >30s 时读超时退出），并开 TCP_NODELAY。"""
+    sock.settimeout(None)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass  # socketpair 等非 TCP 测试桩不支持
+
+
+def send_commands(sock, cmds):
+    """同一帧多条指令合并成一次 sendall；返回发送条数。"""
+    cmds = list(cmds)
+    if not cmds:
+        return 0
+    sock.sendall(b"".join((encode_line(cmd) + "\n").encode("utf-8") for cmd in cmds))
+    return len(cmds)
+
+
 def handshake(sock, slot, meta):
     """握手：按元数据真源**先发**本地握手 → 收宿主回执 → 逐字段核对
     （`verify_handshake`，同 crates/protocol 口径；数值语义随回执再核一遍）。"""
@@ -449,6 +503,7 @@ def handshake(sock, slot, meta):
         raise RuntimeError("宿主未回握手即关闭")
     remote = decode_handshake(decode_line(line))
     verify_handshake(hs, remote)
+    configure_socket(sock)
     print(
         "[python_miner] 握手通过: coord_scale=%d hp_scale=%d money_scale=%d tick_hz=%d"
         % (hs["coord_scale"], hs["hp_scale"], hs["money_scale"], hs["tick_hz"]),
@@ -468,10 +523,13 @@ def run(args):
     seq = 0
     for line in f:
         obs = decode_observation(decode_line(line), hs)
+        cmds = []
         for kind in bot.on_observation(obs):
             seq += 1  # seq 严格递增（指令纪律）
-            cmd = {"player": slot, "seq": seq, "tick": obs["tick"], "kind": kind}
-            sock.sendall((encode_line(cmd) + "\n").encode("utf-8"))
+            cmds.append(
+                {"player": slot, "seq": seq, "tick": obs["tick"], "kind": kind}
+            )
+        send_commands(sock, cmds)
     print("[python_miner] 对端关闭，正常收尾", flush=True)
     return 0
 
@@ -484,6 +542,85 @@ def _addr(s):
 # ---------------------------------------------------------------------------
 # --selftest：编解码 / 握手 / scale 解码自检（不连网；assert 即测试）
 # ---------------------------------------------------------------------------
+
+
+def _st_timeout_cleared_after_handshake():
+    import contextlib
+    import io
+    import threading
+
+    meta = decode_handshake(
+        {
+            "engine_version": "0.2.0",
+            "ruleset_hash": "abc",
+            "map_hash": "def",
+            "coord_scale": 512,
+            "hp_scale": 256,
+            "money_scale": 1,
+            "tick_hz": 20,
+            "teams": [0, 1],
+            "slot": 1,
+            "role": "Player",
+        }
+    )
+    a, b = socket.socketpair()
+    a.settimeout(30)
+
+    def peer():
+        f = b.makefile("r", encoding="utf-8")
+        line = f.readline()
+        assert line
+        b.sendall((encode_line(dict(meta)) + "\n").encode("utf-8"))
+
+    th = threading.Thread(target=peer)
+    th.start()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            hs, f = handshake(a, 1, meta)
+        th.join(1.0)
+        assert hs["slot"] == 1
+        assert a.gettimeout() is None, a.gettimeout()
+        f.close()
+    finally:
+        a.close()
+        b.close()
+
+
+def _st_nodelay_set():
+    srv = socket.create_server(("127.0.0.1", 0))
+    host, port = srv.getsockname()
+    client = socket.create_connection((host, port), timeout=5)
+    conn, _addr = srv.accept()
+    try:
+        configure_socket(client)
+        assert client.gettimeout() is None
+        # Linux 回 1；Darwin 的 TCP_NODELAY getsockopt 回 4，均为已开启（非 0）。
+        assert client.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+    finally:
+        conn.close()
+        client.close()
+        srv.close()
+
+
+def _st_send_commands_single_sendall():
+    class _MockSock:
+        def __init__(self):
+            self.calls = []
+
+        def sendall(self, payload):
+            self.calls.append(payload)
+
+    sock = _MockSock()
+    cmds = [
+        {"player": 1, "seq": i, "tick": 2, "kind": {"Deploy": {"unit": i}}}
+        for i in (1, 2, 3)
+    ]
+    n = send_commands(sock, cmds)
+    assert n == 3, n
+    assert len(sock.calls) == 1, len(sock.calls)
+    lines = sock.calls[0].split(b"\n")
+    assert lines[-1] == b"" and len(lines) - 1 == 3, lines
+    assert [decode_line(x)["seq"] for x in lines[:-1]] == [1, 2, 3]
 
 
 def selftest():
@@ -619,6 +756,70 @@ def selftest():
                 units = kind[key]["units"]
                 assert units and all(u in (5, 9) for u in units), "选择集只放己方单位"
 
+    # ⑨ PF5：ore 每 20 tick 全量一次；空帧沿用缓存；ore_tick 严格整数。
+    reset_ore_cache()
+    full = decode_observation(
+        decode_line(
+            '{"tick":20,"you":1,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0},'
+            '"ore":[{"x":12,"y":44,"amount":5000}],"ore_tick":20}'
+        ),
+        hs,
+    )
+    assert full["ore"] == [{"x": 12, "y": 44, "amount": 5000}], full
+    assert full["ore_tick"] == 20, full
+    empty = decode_observation(
+        decode_line(
+            '{"tick":21,"you":1,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0},'
+            '"ore":[],"ore_tick":20}'
+        ),
+        hs,
+    )
+    assert empty["ore"] == [{"x": 12, "y": 44, "amount": 5000}], "空帧沿用缓存"
+    assert empty["ore_tick"] == 20, "ore_tick 保持最近全量 tick"
+    next_full = decode_observation(
+        decode_line(
+            '{"tick":40,"you":1,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0},'
+            '"ore":[{"x":3,"y":4,"amount":9}],"ore_tick":40}'
+        ),
+        hs,
+    )
+    assert next_full["ore"] == [{"x": 3, "y": 4, "amount": 9}], next_full
+    empty2 = decode_observation(
+        decode_line(
+            '{"tick":41,"you":1,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0},'
+            '"ore":[],"ore_tick":40}'
+        ),
+        hs,
+    )
+    assert empty2["ore"] == [{"x": 3, "y": 4, "amount": 9}], "沿用最新缓存"
+    drained = decode_observation(
+        decode_line(
+            '{"tick":60,"you":1,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0},'
+            '"ore":[],"ore_tick":60}'
+        ),
+        hs,
+    )
+    assert drained["ore"] == [], "全量空帧必须清空旧矿缓存"
+    try:
+        decode_observation(
+            decode_line(
+                '{"tick":42,"you":1,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0},'
+                '"ore":[],"ore_tick":40.0}'
+            ),
+            hs,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ore_tick 浮点必须拒绝")
+    reset_ore_cache()
+
+    for _fn in (
+        _st_timeout_cleared_after_handshake,
+        _st_nodelay_set,
+        _st_send_commands_single_sendall,
+    ):
+        _fn()
     print("selftest OK")
     return 0
 

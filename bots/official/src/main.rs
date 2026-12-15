@@ -14,11 +14,11 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use bot_sdk::{connect, BotError};
+use bot_sdk::{connect, BotError, Connection};
 use engine::{load_data, ENGINE_VERSION};
-use protocol::{Handshake, Role, COORD_SCALE, HP_SCALE, MONEY_SCALE};
+use protocol::{Handshake, PlayerCommand, Role, COORD_SCALE, HP_SCALE, MONEY_SCALE};
 
-use official::{AiLevel, OfficialBot};
+use official::{AiLevel, BotItem, BotRules, OfficialBot};
 
 fn usage() -> &'static str {
     "用法: official --addr <host:port> --slot <u8> --map <map.toml> [--level rookie|weak|medium|master]"
@@ -97,14 +97,17 @@ fn main() -> ExitCode {
     eprintln!("[official] 席位 {slot} 已连接 {addr}（握手逐字段校验通过）");
 
     eprintln!("[official] 难度 {}", level.id());
-    let mut bot = OfficialBot::with_level_and_map(slot, level, map.w, map.h);
+    let bot_rules = bot_rules_from_engine(&rules);
+    let map_w = map.w;
+    let map_h = map.h;
+    let mut bot = OfficialBot::with_level_map_and_rules(slot, level, map_w, map_h, bot_rules)
+        .with_map_layers(map.walk, map.build);
     loop {
         match conn.recv_obs() {
             Ok(Some(obs)) => {
-                for cmd in bot.on_observation(&obs) {
-                    if let Err(e) = conn.send(cmd) {
-                        return fail(&e.to_string());
-                    }
+                let cmds = bot.on_observation(&obs);
+                if let Err(e) = flush_commands(&mut conn, &cmds) {
+                    return fail(&e.to_string());
                 }
             }
             // TCP 阻塞读不返回「暂无帧」（防御分支）。
@@ -129,7 +132,108 @@ fn main() -> ExitCode {
     }
 }
 
+/// 引擎 `Ruleset` → 官方 AI 的纯数据子集（lib 不依赖 engine，转换放 bin）。
+fn bot_rules_from_engine(rules: &engine::Ruleset) -> BotRules {
+    let mut items = std::collections::BTreeMap::new();
+    for (&id, def) in &rules.items {
+        let category = match def.category {
+            engine::ItemCategory::Building => protocol::ProductionCategory::Building,
+            engine::ItemCategory::Infantry => protocol::ProductionCategory::Infantry,
+            engine::ItemCategory::Vehicle => protocol::ProductionCategory::Vehicle,
+        };
+        let (damage, range, cooldown_ticks) = match &def.weapon {
+            Some(w) => (w.damage, w.range, w.cooldown_ticks),
+            None => (0, 0, 0),
+        };
+        items.insert(
+            id,
+            BotItem {
+                cost: def.cost,
+                footprint: (def.footprint.0 as i32, def.footprint.1 as i32),
+                power: def.power,
+                is_unit: category != protocol::ProductionCategory::Building,
+                category,
+                hp: def.hp,
+                damage,
+                range,
+                cooldown_ticks,
+            },
+        );
+    }
+    BotRules {
+        items,
+        build_radius: rules.build_radius as i32,
+        max_queue_per_category: rules.max_queue_per_category,
+        production_rate_permille: rules.production_rate_permille,
+    }
+}
+
+
+/// A16/O16：同帧指令批量写出（一次 `send_batch` → 一次 TCP 写入）。
+/// 抽成 trait 便于单测用 mock 计数写入次数。
+trait CommandWriter {
+    fn write_batch(&mut self, cmds: &[PlayerCommand]) -> Result<(), BotError>;
+}
+
+impl CommandWriter for Connection {
+    fn write_batch(&mut self, cmds: &[PlayerCommand]) -> Result<(), BotError> {
+        self.send_batch(cmds)
+    }
+}
+
+fn flush_commands<W: CommandWriter>(
+    conn: &mut W,
+    cmds: &[PlayerCommand],
+) -> Result<(), BotError> {
+    if cmds.is_empty() {
+        return Ok(());
+    }
+    conn.write_batch(cmds)
+}
+
 fn fail(msg: &str) -> ExitCode {
     eprintln!("official: {msg}");
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_rules_default_matches_first_toml() {
+        let text = include_str!("../../../data/factions/first.toml");
+        let rules = engine::Ruleset::from_toml(text).expect("first.toml");
+        assert_eq!(bot_rules_from_engine(&rules), BotRules::first_faction_default());
+    }
+
+    /// A16：3 条同帧指令只触发一次批量写（mock 写端计数）。
+    #[test]
+    fn flush_commands_batches_single_write() {
+        struct MockWriter {
+            writes: usize,
+            lines: usize,
+        }
+        impl CommandWriter for MockWriter {
+            fn write_batch(&mut self, cmds: &[PlayerCommand]) -> Result<(), BotError> {
+                self.writes += 1;
+                self.lines += cmds.len();
+                Ok(())
+            }
+        }
+        let cmds: Vec<PlayerCommand> = (1..=3u64)
+            .map(|seq| PlayerCommand {
+                player: 0,
+                seq,
+                tick: 10,
+                kind: protocol::CommandKind::Stop { units: vec![] },
+            })
+            .collect();
+        let mut w = MockWriter { writes: 0, lines: 0 };
+        flush_commands(&mut w, &cmds).expect("批量写不应失败");
+        assert_eq!(w.writes, 1, "3 条指令应合并为一次写调用");
+        assert_eq!(w.lines, 3);
+        flush_commands(&mut w, &[]).expect("空批次不应失败");
+        assert_eq!(w.writes, 1, "空批次不写");
+    }
 }

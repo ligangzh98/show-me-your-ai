@@ -35,7 +35,6 @@ use std::fmt;
 use protocol::{CommandKind, EntityId, PlayerCommand, PlayerId, MAX_SEATS};
 
 use crate::economy::power::{settle_power, PowerState};
-use crate::hash::hash_state;
 use crate::intake::{self, NoOpRecord, PendingMap};
 use crate::map::{validate_map, MapData, MapError};
 use crate::move_::MoveCache;
@@ -58,11 +57,19 @@ pub struct EngineConfig {
     pub tick_hz: u32,
     pub cmd_cap_per_tick: u32,
     pub soft_timeout_ticks: u64,
+    /// PF6：是否在内存保留整局 `applied_log`（`true` = 测试/回放校验全量；
+    /// 宿主路径传 `false`，只保留最后一条）。非权威状态，不进哈希。
+    pub keep_applied_log: bool,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        EngineConfig { tick_hz: 20, cmd_cap_per_tick: 256, soft_timeout_ticks: 24_000 }
+        EngineConfig {
+            tick_hz: 20,
+            cmd_cap_per_tick: 256,
+            soft_timeout_ticks: 24_000,
+            keep_applied_log: true,
+        }
     }
 }
 
@@ -113,8 +120,8 @@ pub struct TickRecord {
     /// **离场事件**（设计：「离场事件必须进指令日志/事件流，回放可见」）：
     /// 本 tick 账本内生效的席位断开/崩溃（[`Engine::mark_disconnected`] 上报、
     /// 席位号升序、每席位只记首次）。回放读回重建败因集合 → 终局 `EndState`
-    /// 与原局一致。**不入世界哈希**（日志/事件流数据，世界态由终局裁决语义
-    /// 消费——与「日志游标不入哈希」同族）。
+    /// 与原局一致。E8：败因集合本身经 [`crate::hash::hash_state_with_verdict`]
+    /// 进引擎状态哈希（决策未来演进）；本字段只是当 tick 日志事件。
     pub disconnected: Vec<PlayerId>,
 }
 
@@ -175,8 +182,9 @@ pub struct Engine {
     teams: TeamAssignment,
     /// 多席位移动路径缓存（**派生状态**，不入世界哈希；1v1 不用）。
     move_cache: MoveCache,
-    /// 已出局席位（席位 → (出局 tick, 该席个人结果)）。**派生状态**：由世界 +
-    /// 败因集合 + 队伍每 tick 重算，不入 `WorldState`/状态哈希；观察/终局/指令闸门消费。
+    /// 已出局席位（席位 → (出局 tick, 该席个人结果)）。E8 起经
+    /// [`crate::hash::hash_state_with_verdict`] 纳入引擎状态哈希（决定 ≥3 席时
+    /// 指令是否生效）；不落 `WorldState`；观察/终局/指令闸门消费。
     eliminated: BTreeMap<PlayerId, (u64, PlayerResult)>,
 }
 
@@ -389,10 +397,23 @@ impl Engine {
         let tick = self.world.tick;
         let (applied, mut no_ops) =
             intake::drain(&mut self.pending, &mut self.seq_watermark, tick, self.cfg.cmd_cap_per_tick);
-        // 空操作归档序（与代码一致）：先应用期 cap 护栏丢弃（规范序），再追加
-        // submit 期丢弃（各自规范序）——两类互不重叠，整体仍是有界日志占位。
+        // 空操作归档序（与代码一致）：先 drain 期 cap 护栏丢弃（规范序），再追加
+        // submit 期丢弃（各自规范序）。E11（审查 B17）：两类**共享**每 tick 上限
+        // NO_OP_RECORD_CAP，超出部分停止记录并累计 no_ops_truncated。
+        let cap = intake::NO_OP_RECORD_CAP;
+        if no_ops.len() > cap {
+            let extra = (no_ops.len() - cap) as u64;
+            no_ops.truncate(cap);
+            self.no_ops_truncated = self.no_ops_truncated.saturating_add(extra);
+        }
         let mut submit_no_ops = std::mem::take(&mut self.pending_no_ops);
         submit_no_ops.sort_by_key(|n| (n.player, n.seq));
+        let remaining = cap.saturating_sub(no_ops.len());
+        if submit_no_ops.len() > remaining {
+            let extra = (submit_no_ops.len() - remaining) as u64;
+            submit_no_ops.truncate(remaining);
+            self.no_ops_truncated = self.no_ops_truncated.saturating_add(extra);
+        }
         no_ops.append(&mut submit_no_ops);
         // 旧 tick 的提交尝试计数已不可能再被提交：清理防跨 tick 无界增长。
         intake::prune_attempts(&mut self.admit_attempts, tick.saturating_add(1));
@@ -413,7 +434,14 @@ impl Engine {
                 cmd,
             );
         }
-        self.applied_log.push(TickRecord { tick, applied, no_ops, disconnected });
+        let record = TickRecord { tick, applied, no_ops, disconnected };
+        if self.cfg.keep_applied_log {
+            self.applied_log.push(record);
+        } else {
+            // 宿主路径只保留最后一条（整局账本由落盘日志承担，不再内存双份）。
+            self.applied_log.clear();
+            self.applied_log.push(record);
+        }
 
         // ② 模拟步进（Task 15 起含战斗；移动 Task 14、施工驱动 Task 13、生产
         //    Task 12、矿车 Task 10 已接）：tick_combat 战斗结算（射程判定/冷却
@@ -479,9 +507,16 @@ impl Engine {
         }
     }
 
-    /// 权威状态哈希（blake3，覆盖全部权威字段）。
+    /// 权威状态哈希（blake3，覆盖全部权威字段 + E8 败因集合消歧）。
     pub fn state_hash(&self) -> [u8; 32] {
-        hash_state(&self.world)
+        crate::hash::hash_state_with_verdict(
+            &self.world,
+            &crate::hash::VerdictView {
+                resigned: &self.resigned,
+                disconnected: &self.disconnected,
+                eliminated: &self.eliminated,
+            },
+        )
     }
 
     /// 注入逻辑时钟（毫秒）。测试专用钩子（宿主同用）：引擎自身绝不读墙钟。
@@ -494,9 +529,15 @@ impl Engine {
         &self.world
     }
 
-    /// 逐 tick 指令应用记录（Task 5 日志复用）。
+    /// 逐 tick 指令应用记录（Task 5 日志复用）。`keep_applied_log == false`
+    /// （宿主配置）时只含最后一条。
     pub fn applied_log(&self) -> &[TickRecord] {
         &self.applied_log
+    }
+
+    /// 最近一个 tick 的账本记录（宿主每 tick 落盘用）。
+    pub fn last_tick_record(&self) -> Option<&TickRecord> {
+        self.applied_log.last()
     }
 
     /// 因空操作记录上限（[`crate::intake::NO_OP_RECORD_CAP`]）被截断的**累计**
@@ -532,6 +573,8 @@ impl Engine {
     /// 事件入下一 tick 的 [`TickRecord::disconnected`]（随 `append_tick` 落盘，
     /// **回放可见**——「离场事件必须进指令日志/事件流」）。同一席位重复上报
     /// 幂等（set 守卫，只记首次）。上报本身不是评估点。
+    /// E8：`disconnected` 集合经 [`crate::hash::hash_state_with_verdict`] 进引擎
+    /// 状态哈希（决定未来演进），不再只是非权威日志数据。
     /// ⚠️ 实时局离场落哪个 tick 由墙钟/调度决定（by design：可复现只承诺
     /// 「日志 → 回放」层，落 tick 后以日志为准）——单测只测回放路径。
     pub fn mark_disconnected(&mut self, player: PlayerId) {
@@ -597,17 +640,23 @@ fn apply_command(
         | CommandKind::Attack { .. }
         | CommandKind::Stop { .. }
         | CommandKind::Mine { .. }) => {
-            let units: Vec<EntityId> = match k {
+            // E1（审查 B1）：保序去重 + 归属过滤：长度上界 = 本席位实体数，
+            // Bot 无法用重复 id 放大分配/哈希开销。
+            let raw: &[EntityId] = match k {
                 CommandKind::Move { units, .. }
                 | CommandKind::Attack { units, .. }
                 | CommandKind::Stop { units }
-                | CommandKind::Mine { units, .. } => units.clone(),
+                | CommandKind::Mine { units, .. } => units,
                 _ => unreachable!("本臂只匹配单位类指令"),
             };
+            let mut seen = BTreeSet::new();
+            let units: Vec<EntityId> = raw
+                .iter()
+                .copied()
+                .filter(|id| seen.insert(*id) && owns(world, *id))
+                .collect();
+            let summary = crate::state::OrderSummary::from_command(k);
             for id in units {
-                if !owns(world, id) {
-                    continue; // 归属过滤：越权/不存在 → 静默跳过
-                }
                 // 队伍纪律：攻击指令指向同队目标 → 静默无效（双保险，自动索敌也排除队友）。
                 if let CommandKind::Attack { target, .. } = k {
                     if let Some(t) = world.entities.get(target) {
@@ -615,6 +664,18 @@ fn apply_command(
                         if t.owner != player && teams.same_team(player, t.owner) {
                             continue;
                         }
+                    }
+                }
+                // E3（审查 B3）：无武器单位（如矿车）忽略 Attack——不改 order、
+                // 不清移动目标、不进入交战；与红警一致（框选含矿车右键敌人，矿车不动）。
+                if let CommandKind::Attack { .. } = k {
+                    let armed = world
+                        .entities
+                        .get(&id)
+                        .and_then(|e| rules.items.get(&e.kind))
+                        .is_some_and(|d| d.weapon.is_some());
+                    if !armed {
+                        continue;
                     }
                 }
                 // 干预边界（方案 A）：Move/Stop 接管、Mine 恢复/指定矿区。
@@ -657,9 +718,8 @@ fn apply_command(
                         }
                         _ => unreachable!("本臂只匹配单位类指令"),
                     }
-                    // 当前指令（权威字段入哈希；Task 14/15 的移动/交战驱动以
-                    // move_target/attack_target 为唯一权威，order 只记原文）。
-                    e.order = Some(k.clone());
+                    // 当前指令摘要（权威字段入哈希；E1 起只存 OrderSummary，不存选择集）。
+                    e.order = summary.clone();
                 }
             }
         }

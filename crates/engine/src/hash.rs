@@ -7,9 +7,10 @@
 //!   item/进度/总量及 FIFO 序都入哈希）、实体（含移动积分器余数、**移动目标**
 //!   [`Entity::move_target`]、**攻击目标/攻击冷却** [`Entity::attack_target`] /
 //!   [`Entity::attack_cooldown`]、**部署状态**
-//!   [`DeployState`]、**矿车态** [`MinerState`]（含目标矿格/目标精炼厂））、地图（`w`/`h` 可走层尺寸、含**矿脉储量**
-//!   [`MapState::ore_amounts`]）、**完成未放置建筑** [`WorldState::pending_placement`]
-//!   （完成序即写入序）与**实体 id 分配水位** [`WorldState::next_entity_id`]）。
+//!   [`DeployState`]、**矿车态** [`MinerState`]（含目标矿格/目标精炼厂/自愈计数））、地图（`w`/`h` 可走层尺寸、`cells` 的
+//!   blake3 摘要、含**矿脉储量** [`MapState::ore_amounts`]）、**完成未放置建筑**
+//!   [`WorldState::pending_placement`]（完成序即写入序）与**实体 id 分配水位**
+//!   [`WorldState::next_entity_id`]），以及引擎级 [`hash_state_with_verdict`] 的败因集合。
 //!   **不含日志游标**——`hash_state` 只接受 `&WorldState`，而 [`WorldState`]
 //!   结构上没有该字段。
 //! - 规范化编码（手写定长大端）：**同状态必同字节、跨运行/跨平台必同字节**。
@@ -22,13 +23,23 @@
 //! - **纪律（写死）**：日志格式（[`crate::log`]）或哈希域（本文件编码）变更
 //!   必须**同步升 [`crate::log::LOG_FORMAT`] 与 crate 版本**——格式/哈希契约的
 //!   显式门禁，不依赖 `engine_version` 的隐式纪律。
+//! - **移动缓存契约（E8 / 审查 D1）**：状态哈希保证「从 tick 0 按日志回放」一致；
+//!   `MoveCache` 是派生加速结构，不保证「从中途快照恢复」一致。将来做快照/续局，
+//!   必须把 `MoveCache` 一并序列化或在恢复时禁用缓存重放。
+//! - **败因集合（E8 / 审查 D1）**：`Engine::state_hash` 额外经
+//!   [`hash_state_with_verdict`] 把 `resigned` / `disconnected` / `eliminated`
+//!   写入哈希（它们决定未来演进）；只关心世界的调用方仍可用 [`hash_state`]。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use protocol::{CommandKind, EntityId, Fixed, GridPos, PlayerId};
+use protocol::{EntityId, Fixed, GridPos, PlayerId};
 
 use crate::ruleset::ItemCategory;
-use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, PlayerState, QueueEntry, WorldState};
+use crate::state::{
+    DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, OrderSummary, PlayerState,
+    QueueEntry, WorldState,
+};
+use crate::verdict::{PlayerResult, Reason, Verdict};
 
 /// 域分隔前缀：标识编码结构与版本（`DeployState` 增 `from_item` 载荷 → v2；
 /// 增 `Entity.miner` 矿车态与 `MapState.ore_amounts` 矿脉储量 → v3；
@@ -42,14 +53,66 @@ use crate::state::{DeployState, Entity, MapState, MinerPhase, MinerState, MoveIn
 /// `Entity.attack_cooldown` 攻击冷却（Task 15 战斗字段布局变更）→ v8；
 /// 矿车真实行程：`MinerPhase` 阶段载荷改为无 `ticks_left`、`MinerState` 增
 /// `target_refinery`（矿车字段布局变更）→ v9。
-const DOMAIN: &[u8] = b"ra2-world-state-v14";
+/// v15：Entity.order 改 OrderSummary（E1）、MinerState.stuck_ticks（E3）、
+/// DeployState.orig（E6）、败因集合入世界（E8）、map.cells 改摘要（E10）。
+pub const DOMAIN: &[u8] = b"ra2-world-state-v15";
 
-/// 权威状态哈希（blake3，32 字节）。
+/// 败因集合视图（E8 / 审查 D1）：`Engine` 持有的决定未来演进的败因状态。
+/// 世界级 [`hash_state`] 只哈希 `WorldState`；引擎级 [`hash_state_with_verdict`]
+/// 额外把本视图纳入哈希。
+pub struct VerdictView<'a> {
+    pub resigned: &'a BTreeSet<PlayerId>,
+    pub disconnected: &'a BTreeSet<PlayerId>,
+    pub eliminated: &'a BTreeMap<PlayerId, (u64, PlayerResult)>,
+}
+
+/// 权威状态哈希（blake3，32 字节；只覆盖 [`WorldState`]，不含败因集合）。
 pub fn hash_state(state: &WorldState) -> [u8; 32] {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(DOMAIN);
     put_world(&mut out, state);
     *blake3::hash(&out).as_bytes()
+}
+
+/// 引擎权威状态哈希：`WorldState` + 败因集合（E8：败因决定未来演进，必须入哈希）。
+/// 编码顺序：先 `put_world`，再三个集合（`put_u64(len)` + 升序元素；
+/// `eliminated` 值编码 `(tick: u64, verdict: u8, reason: u8)`）。
+pub fn hash_state_with_verdict(state: &WorldState, verdict: &VerdictView<'_>) -> [u8; 32] {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(DOMAIN);
+    put_world(&mut out, state);
+    put_player_set(&mut out, verdict.resigned);
+    put_player_set(&mut out, verdict.disconnected);
+    put_u64(&mut out, verdict.eliminated.len() as u64);
+    for (&seat, &(tick, result)) in verdict.eliminated {
+        put_u8(&mut out, seat);
+        put_u64(&mut out, tick);
+        put_u8(
+            &mut out,
+            match result.verdict {
+                Verdict::Win => 0,
+                Verdict::Lose => 1,
+                Verdict::Draw => 2,
+            },
+        );
+        put_u8(
+            &mut out,
+            match result.reason {
+                Reason::Rout => 0,
+                Reason::Timeout => 1,
+                Reason::Resign => 2,
+                Reason::Disconnect => 3,
+            },
+        );
+    }
+    *blake3::hash(&out).as_bytes()
+}
+
+fn put_player_set(out: &mut Vec<u8>, set: &BTreeSet<PlayerId>) {
+    put_u64(out, set.len() as u64);
+    for &seat in set {
+        put_u8(out, seat);
+    }
 }
 
 // ---- 规范化编码：定长大端 + 个数前缀；全部确定性，无哈希表迭代 ----
@@ -83,102 +146,22 @@ fn put_grid_pos(out: &mut Vec<u8>, g: &GridPos) {
     put_i32(out, g.y);
 }
 
-/// 实体寻址选择集：`u64` 个数前缀 + 逐 id（顺序本身是权威语义，原样入编码）。
-fn put_entity_ids(out: &mut Vec<u8>, ids: &[EntityId]) {
-    put_u64(out, ids.len() as u64);
-    for &id in ids {
-        put_u64(out, id);
-    }
-}
-
-fn put_command(out: &mut Vec<u8>, c: &CommandKind) {
-    match c {
-        CommandKind::Move { units, to } => {
-            put_u8(out, 0);
-            put_entity_ids(out, units);
+/// E1：`Entity.order` 改存 `OrderSummary`（只记做什么，不记同批选择集）。
+fn put_opt_order(out: &mut Vec<u8>, o: &Option<OrderSummary>) {
+    match o {
+        None => put_u8(out, 0),
+        Some(OrderSummary::Move { to }) => {
+            put_u8(out, 1);
             put_grid_pos(out, to);
         }
-        CommandKind::Attack { units, target } => {
-            put_u8(out, 1);
-            put_entity_ids(out, units);
+        Some(OrderSummary::Attack { target }) => {
+            put_u8(out, 2);
             put_u64(out, *target);
         }
-        CommandKind::Stop { units } => {
-            put_u8(out, 2);
-            put_entity_ids(out, units);
-        }
-        CommandKind::Deploy { unit } => {
-            put_u8(out, 3);
-            put_u64(out, *unit);
-        }
-        CommandKind::CancelDeploy { unit } => {
+        Some(OrderSummary::Stop) => put_u8(out, 3),
+        Some(OrderSummary::Mine { target }) => {
             put_u8(out, 4);
-            put_u64(out, *unit);
-        }
-        CommandKind::Build { item } => {
-            put_u8(out, 5);
-            put_u32(out, *item);
-        }
-        CommandKind::Place { item, at } => {
-            put_u8(out, 6);
-            put_u32(out, *item);
-            put_grid_pos(out, at);
-        }
-        CommandKind::Train { item } => {
-            put_u8(out, 7);
-            put_u32(out, *item);
-        }
-        CommandKind::SetRally { at } => {
-            put_u8(out, 8);
-            put_grid_pos(out, at);
-        }
-        CommandKind::Mine { units, target } => {
-            put_u8(out, 9);
-            put_entity_ids(out, units);
-            match target {
-                None => put_u8(out, 0),
-                Some(g) => {
-                    put_u8(out, 1);
-                    put_grid_pos(out, g);
-                }
-            }
-        }
-        CommandKind::CancelProduction { category } => {
-            put_u8(out, 11);
-            put_u8(out, match category {
-                protocol::ProductionCategory::Building => 0,
-                protocol::ProductionCategory::Infantry => 1,
-                protocol::ProductionCategory::Vehicle => 2,
-            });
-        }
-        // 宿主节拍倍速（无世界效果，但仍入日志/哈希域：指令序列本身是权威输入）
-        CommandKind::SetSpeed { permille } => {
-            put_u8(out, 12);
-            put_u64(out, *permille);
-        }
-        CommandKind::SetPrimaryProducer { building } => {
-            put_u8(out, 15);
-            put_u64(out, *building);
-        }
-        CommandKind::Repair { building, on } => {
-            put_u8(out, 13);
-            put_u64(out, *building);
-            put_u8(out, u8::from(*on));
-        }
-        CommandKind::Sell { building } => {
-            put_u8(out, 14);
-            put_u64(out, *building);
-        }
-        CommandKind::Resign => put_u8(out, 10),
-    }
-}
-
-fn put_opt_command(out: &mut Vec<u8>, c: &Option<CommandKind>) {
-    match c {
-        None => put_u8(out, 0),
-        Some(k) => {
-            put_u8(out, 1);
-            put_command(out, k);
+            put_opt_grid_pos(out, target);
         }
     }
 }
@@ -207,10 +190,12 @@ fn put_deploy_state(out: &mut Vec<u8>, d: &Option<DeployState>) {
     match d {
         None => put_u8(out, 0),
         Some(DeployState::McvMobile) => put_u8(out, 1),
-        Some(DeployState::BuildingUnderConstruction { progress, from_item }) => {
+        Some(DeployState::BuildingUnderConstruction { progress, from_item, orig }) => {
             put_u8(out, 2);
             put_u32(out, *progress);
             put_u32(out, *from_item);
+            // E6：部署前原坐标（取消还原用）
+            put_grid_pos(out, orig);
         }
         Some(DeployState::BuildingComplete { from_item }) => {
             put_u8(out, 3);
@@ -244,6 +229,8 @@ fn put_miner(out: &mut Vec<u8>, m: &Option<MinerState>) {
                     MinerPhase::TravelingToRefinery => 3,
                 },
             );
+            // E3：矿车行程自愈计数（权威字段）
+            put_u8(out, s.stuck_ticks);
         }
     }
 }
@@ -297,7 +284,7 @@ fn put_entity(out: &mut Vec<u8>, e: &Entity) {
     put_fixed(out, e.pos_y);
     put_i64(out, e.hp);
     put_move_int(out, &e.move_int);
-    put_opt_command(out, &e.order);
+    put_opt_order(out, &e.order);
     put_opt_grid_pos(out, &e.move_target);
     put_opt_entity_id(out, &e.attack_target);
     put_u64(out, e.attack_cooldown);
@@ -324,7 +311,8 @@ fn put_map(out: &mut Vec<u8>, m: &MapState) {
     put_u32(out, m.w);
     put_u32(out, m.h);
     put_u64(out, m.cells.len() as u64);
-    out.extend_from_slice(&m.cells);
+    // E10：静态可走层只写摘要（构造时算好），不再每 tick 写 16KB cells。
+    out.extend_from_slice(&m.cells_digest);
     // BTreeMap 迭代即自然键序（(x, y) 字典序）
     put_u64(out, m.ore_amounts.len() as u64);
     for (&(x, y), &amount) in &m.ore_amounts {

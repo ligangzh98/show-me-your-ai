@@ -131,7 +131,7 @@ fn world(tick: u64, entities: Vec<Entity>, funds: (i64, i64)) -> WorldState {
         ]),
         queues: BTreeMap::new(),
         entities: ents,
-        map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        map: MapState::new(0, 0, Vec::new(), BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 0,

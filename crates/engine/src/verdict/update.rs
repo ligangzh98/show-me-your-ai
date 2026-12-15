@@ -128,13 +128,14 @@ pub fn update(
     }
 }
 
-/// 出局席位销毁：按 `EntityId` 升序走既有击毁路径（`on_building_destroyed` → 移除
-/// → 清理全表引用），再清空该席队列 / 待放置 / 主生产建筑。仅在“对局继续”时调用。
+/// 出局席位销毁：按 `EntityId` 升序走唯一移除入口
+/// [`crate::lifecycle::remove_entity`]，再清空该席队列 / 待放置 / 主生产建筑。
+/// 仅在“对局继续”时调用。
 pub fn destroy_seat(world: &mut WorldState, rules: &Ruleset, seat: PlayerId) {
     let ids: Vec<EntityId> =
         world.entities.values().filter(|e| e.owner == seat).map(|e| e.id).collect();
     for id in ids {
-        let _ = crate::combat::apply_damage(world, rules, id, i64::MAX);
+        crate::lifecycle::remove_entity(world, rules, id);
     }
     world.queues.retain(|(player, _), _| *player != seat);
     world.pending_placement.retain(|(player, _)| *player != seat);

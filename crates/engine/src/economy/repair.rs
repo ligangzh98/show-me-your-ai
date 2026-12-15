@@ -17,7 +17,6 @@
 use protocol::EntityId;
 
 use crate::deploy::CmdError;
-use crate::economy::production::on_building_destroyed;
 use crate::ruleset::{ItemCategory, Ruleset};
 use crate::state::WorldState;
 
@@ -81,21 +80,8 @@ pub fn apply_sell(
     let hp = e.hp.clamp(0, max_hp);
     let refund = ((i128::from(cost) * i128::from(hp)) / i128::from(max_hp) / 2) as i64;
 
-    // 生产建筑被出售：取消该类别队列并退「已付」（复用被毁口径）。
-    on_building_destroyed(world, building, rules);
-    world.entities.remove(&building);
-    // 全场对它的攻击/追击引用清理（与死亡处置同口径：显式追击清 move_target；
-    // 移动中还击的自动目标保留独立移动指令）。
-    for e in world.entities.values_mut() {
-        if e.attack_target == Some(building) {
-            e.attack_target = None;
-            if !e.auto_attack {
-                e.move_target = None;
-                e.move_int.path_param = 0;
-            }
-            e.auto_attack = false;
-        }
-    }
+    // E9（审查 D5）：出售移除统一走 lifecycle::remove_entity（含生产钩子与全表引用清理）。
+    crate::lifecycle::remove_entity(world, rules, building);
     if let Some(p) = world.players.get_mut(&player) {
         p.funds = p.funds.saturating_add(refund);
     }

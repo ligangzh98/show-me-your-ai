@@ -24,7 +24,7 @@ use protocol::{EntityView, Observation, PlayerId, PlayerResultView, ReasonView, 
 use crate::art;
 use crate::l10n;
 use crate::terrain;
-use crate::input::{menu_rows, placement_ok, screen_to_grid, UiState};
+use crate::input::{menu_rows, placement_ok_with_ore, screen_to_grid, UiState};
 
 /// 一帧画面所需的全部只读数据。
 pub struct Scene<'a> {
@@ -58,6 +58,8 @@ pub struct Scene<'a> {
     pub lang: crate::l10n::Lang,
     /// CJK 字体（无则用内置 ASCII 字体）。
     pub font: Option<&'a Font>,
+    /// PF8：地面 16×16 分块网格缓存（按矿量/缩放失效）。
+    pub ground: &'a std::cell::RefCell<GroundCache>,
 }
 
 fn owner_color(owner: PlayerId, me: PlayerId, spectator: bool) -> Color {
@@ -160,7 +162,7 @@ fn white_texture() -> Texture2D {
             tex.set_filter(FilterMode::Nearest);
             *slot = Some(tex);
         }
-        slot.as_ref().expect("刚初始化").clone()
+        slot.as_ref().expect("initialized").clone()
     })
 }
 
@@ -281,26 +283,269 @@ fn visible_ground_bounds(
     )
 }
 
-/// Marching-squares 等值线：矿田/水域/岩地的**不规则边界**，让区域清晰而不回到圆泡泡。
-fn draw_feature_contours(
-    vertices: &[Vertex],
-    covers: &[[f32; 3]],
-    nx: i32,
-    ny: i32,
+// ---- PF8：地面 16×16 分块网格缓存 ----------------------------------------
+
+/// 分块边长（格）。
+const CHUNK_CELLS: u32 = 16;
+// 地形网格细分数由可见包围盒面积按原公式每帧求出（缓存键含分辨率）。
+
+/// 分块缓存：地形网格（世界等轴坐标）/ 等值线 / 地表点缀三组 Mesh。
+struct GroundChunk {
+    terrain: Mesh,
+    contour: Mesh,
+    decor: Mesh,
+}
+
+/// 地面分块缓存。
+///
+/// 顶点存为当前相机下的**屏幕像素坐标**（与旧逐帧构建完全同一套 `IsoCam::project`
+/// 运算，保证像素等价）。相机平移在等轴整数像素布局下等价于整体整数像素平移，
+/// 因此只就地平移已缓存顶点；缩放/窗口尺寸变化才重建分块。
+pub struct GroundCache {
+    w: u32,
+    h: u32,
+    map_id: (usize, usize, usize),
+    zoom_k: f32,
+    subdiv: i32,
+    screen: (f32, f32),
+    pan_x: i32,
+    pan_y: i32,
+    last_ore: Vec<u32>,
+    chunks: std::collections::HashMap<(u32, u32), GroundChunk>,
+}
+
+impl GroundCache {
+    pub fn new() -> Self {
+        GroundCache {
+            w: 0,
+            h: 0,
+            map_id: (0, 0, 0),
+            zoom_k: 0.0,
+            subdiv: 0,
+            screen: (0.0, 0.0),
+            pan_x: 0,
+            pan_y: 0,
+            last_ore: Vec::new(),
+            chunks: std::collections::HashMap::new(),
+        }
+    }
+
+    /// 同步地图/缩放/相机/矿量：矿量变化只标脏变化格所在的分块。
+    fn sync(
+        &mut self,
+        map: &MapData,
+        ore: &[u32],
+        iso: &art::IsoCam,
+        screen: (f32, f32),
+        subdiv: i32,
+    ) {
+        let zoom_k = iso.zoom / 64.0;
+        let pan_x = ((iso.cx - iso.cy) * art::HW * zoom_k).floor() as i32;
+        let pan_y = ((iso.cx + iso.cy) * art::HH * zoom_k).floor() as i32;
+        let map_id = (
+            map.walk.as_ptr() as usize,
+            map.build.as_ptr() as usize,
+            map.ore.as_ptr() as usize,
+        );
+        if self.w != map.w
+            || self.h != map.h
+            || self.map_id != map_id
+            || self.zoom_k != zoom_k
+            || self.subdiv != subdiv
+            || self.screen != screen
+        {
+            self.w = map.w;
+            self.h = map.h;
+            self.map_id = map_id;
+            self.zoom_k = zoom_k;
+            self.subdiv = subdiv;
+            self.screen = screen;
+            self.pan_x = pan_x;
+            self.pan_y = pan_y;
+            self.last_ore.clear();
+            self.last_ore.extend_from_slice(ore);
+            self.chunks.clear();
+            return;
+        }
+        if self.last_ore.len() != ore.len() {
+            self.last_ore.clear();
+            self.last_ore.extend_from_slice(ore);
+            self.chunks.clear();
+        } else {
+            for idx in 0..ore.len() {
+                if ore[idx] != self.last_ore[idx] {
+                    self.last_ore[idx] = ore[idx];
+                    let x = idx as u32 % map.w;
+                    let y = idx as u32 / map.w;
+                    self.chunks.remove(&(x / CHUNK_CELLS, y / CHUNK_CELLS));
+                }
+            }
+        }
+        // 相机平移 = 整数像素整体位移：原地平移所有已缓存分块顶点。
+        let dx = (self.pan_x - pan_x) as f32;
+        let dy = (self.pan_y - pan_y) as f32;
+        if dx != 0.0 || dy != 0.0 {
+            let shift = |m: &mut Mesh| {
+                for v in &mut m.vertices {
+                    v.position.x += dx;
+                    v.position.y += dy;
+                }
+            };
+            for chunk in self.chunks.values_mut() {
+                shift(&mut chunk.terrain);
+                shift(&mut chunk.contour);
+                shift(&mut chunk.decor);
+            }
+            self.pan_x = pan_x;
+            self.pan_y = pan_y;
+        }
+    }
+}
+
+fn chunk_mesh(verts: Vec<Vertex>, indices: Vec<u16>) -> Mesh {
+    Mesh { vertices: verts, indices, texture: Some(white_texture()) }
+}
+
+fn push_vertex(verts: &mut Vec<Vertex>, x: f32, y: f32, rgba: [u8; 4]) {
+    verts.push(Vertex {
+        position: Vec3::new(x, y, 0.0),
+        uv: Vec2::ZERO,
+        color: rgba,
+        normal: Vec4::ZERO,
+    });
+}
+
+/// 与 macroquad `draw_rectangle` 同拓扑的四边形。
+fn append_rect(verts: &mut Vec<Vertex>, indices: &mut Vec<u16>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
+    if verts.len() + 4 > u16::MAX as usize {
+        return;
+    }
+    let base = verts.len() as u16;
+    push_vertex(verts, x, y, rgba);
+    push_vertex(verts, x + w, y, rgba);
+    push_vertex(verts, x + w, y + h, rgba);
+    push_vertex(verts, x, y + h, rgba);
+    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// 与 macroquad `draw_line` 同几何/拓扑的线段四边形。
+fn append_line(
+    verts: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    thickness: f32,
+    rgba: [u8; 4],
 ) {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let nx = -dy;
+    let ny = dx;
+    let tlen = (nx * nx + ny * ny).sqrt() / (thickness * 0.5);
+    if tlen < f32::EPSILON || verts.len() + 4 > u16::MAX as usize {
+        return;
+    }
+    let tx = nx / tlen;
+    let ty = ny / tlen;
+    let base = verts.len() as u16;
+    push_vertex(verts, x1 + tx, y1 + ty, rgba);
+    push_vertex(verts, x1 - tx, y1 - ty, rgba);
+    push_vertex(verts, x2 + tx, y2 + ty, rgba);
+    push_vertex(verts, x2 - tx, y2 - ty, rgba);
+    indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+}
+
+/// 与 macroquad `draw_circle`（`draw_poly` 20 边）同几何/拓扑的圆多边形。
+fn append_circle(
+    verts: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    x: f32,
+    y: f32,
+    r: f32,
+    rgba: [u8; 4],
+) {
+    let sides = 20u8;
+    if verts.len() + sides as usize + 2 > u16::MAX as usize {
+        return;
+    }
+    let base = verts.len() as u16;
+    push_vertex(verts, x, y, rgba);
+    for i in 0..=sides {
+        let rx = (i as f32 / sides as f32 * std::f32::consts::PI * 2.0 + 0.0f32).cos();
+        let ry = (i as f32 / sides as f32 * std::f32::consts::PI * 2.0 + 0.0f32).sin();
+        push_vertex(verts, x + r * rx, y + r * ry, rgba);
+        if i != sides {
+            indices.extend_from_slice(&[base, base + i as u16 + 1, base + i as u16 + 2]);
+        }
+    }
+}
+
+fn build_chunk(
+    map: &MapData,
+    ore: &[u32],
+    ccx: u32,
+    ccy: u32,
+    iso: &art::IsoCam,
+    screen: (f32, f32),
+    subdiv: i32,
+) -> GroundChunk {
+    let cx0 = ccx * CHUNK_CELLS;
+    let cy0 = ccy * CHUNK_CELLS;
+    let cx1 = (cx0 + CHUNK_CELLS).min(map.w);
+    let cy1 = (cy0 + CHUNK_CELLS).min(map.h);
+    if cx0 >= map.w || cy0 >= map.h {
+        return GroundChunk {
+            terrain: chunk_mesh(Vec::new(), Vec::new()),
+            contour: chunk_mesh(Vec::new(), Vec::new()),
+            decor: chunk_mesh(Vec::new(), Vec::new()),
+        };
+    }
+    let step = 1.0 / subdiv as f32;
+    let nx = ((cx1 - cx0) as i32) * subdiv + 1;
+    let ny = ((cy1 - cy0) as i32) * subdiv + 1;
+    let mut vertices: Vec<Vertex> = Vec::with_capacity((nx * ny) as usize);
+    let mut covers: Vec<[f32; 3]> = Vec::with_capacity((nx * ny) as usize);
+    let mut spos: Vec<(f32, f32)> = Vec::with_capacity((nx * ny) as usize);
+    for j in 0..ny {
+        for i in 0..nx {
+            let gx = cx0 as f32 + i as f32 * step;
+            let gy = cy0 as f32 + j as f32 * step;
+            let (px, py) = iso.project(screen, gx, gy, 0.0);
+            covers.push(feature_coverage(gx, gy, map, ore));
+            spos.push((px, py));
+            push_vertex(&mut vertices, px, py, to_rgba(terrain_color(gx, gy, map, ore)));
+        }
+    }
+    let mut indices: Vec<u16> = Vec::with_capacity((nx * ny * 6) as usize);
+    for j in 0..(ny - 1) {
+        for i in 0..(nx - 1) {
+            let a = (j * nx + i) as u16;
+            let b = a + 1;
+            let c = ((j + 1) * nx + i) as u16;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+    }
+    let terrain = chunk_mesh(vertices, indices);
+
+    // 等值线（与旧 draw_feature_contours 相同的屏幕坐标与线宽）。
+    let mut cverts: Vec<Vertex> = Vec::new();
+    let mut cidx: Vec<u16> = Vec::new();
     let styles = [
-        (0usize, 0.5, art::c(art::ORE[0])), // ore: 深赭色细边
-        (1usize, 0.5, art::c(art::WATER[0])), // water: 深蓝细边
-        (2usize, 0.5, art::c(art::ROCK[0])), // rock: 深灰细边
+        (0usize, 0.5, art::c(art::ORE[0])),
+        (1usize, 0.5, art::c(art::WATER[0])),
+        (2usize, 0.5, art::c(art::ROCK[0])),
     ];
     for (layer, threshold, color) in styles {
+        let rgba: [u8; 4] = color.into();
         for y in 0..ny - 1 {
             for x in 0..nx - 1 {
                 let a = (y * nx + x) as usize;
                 let b = a + 1;
                 let c = ((y + 1) * nx + x) as usize;
                 let d = c + 1;
-                // 顺时针四边：a-b, b-d, d-c, c-a
                 let edges = [(a, b), (b, d), (d, c), (c, a)];
                 let mut hits = [(0.0f32, 0.0f32); 4];
                 let mut count = 0usize;
@@ -311,40 +556,141 @@ fn draw_feature_contours(
                         || (v1 < threshold && v0 >= threshold)
                     {
                         let t = ((threshold - v0) / (v1 - v0)).clamp(0.0, 1.0);
-                        let p0 = vertices[i0].position;
-                        let p1 = vertices[i1].position;
+                        let p0 = spos[i0];
+                        let p1 = spos[i1];
                         hits[count] = (
-                            p0.x + (p1.x - p0.x) * t,
-                            p0.y + (p1.y - p0.y) * t,
+                            p0.0 + (p1.0 - p0.0) * t,
+                            p0.1 + (p1.1 - p0.1) * t,
                         );
                         count += 1;
                     }
                 }
                 if count == 2 {
-                    draw_line(hits[0].0, hits[0].1, hits[1].0, hits[1].1, 1.15, color);
+                    append_line(&mut cverts, &mut cidx, hits[0].0, hits[0].1, hits[1].0, hits[1].1, 1.15, rgba);
                 } else if count == 4 {
-                    // 歧义 saddle case：固定枚举配对，保持跨帧确定。
-                    draw_line(hits[0].0, hits[0].1, hits[1].0, hits[1].1, 1.15, color);
-                    draw_line(hits[2].0, hits[2].1, hits[3].0, hits[3].1, 1.15, color);
+                    append_line(&mut cverts, &mut cidx, hits[0].0, hits[0].1, hits[1].0, hits[1].1, 1.15, rgba);
+                    append_line(&mut cverts, &mut cidx, hits[2].0, hits[2].1, hits[3].0, hits[3].1, 1.15, rgba);
                 }
             }
         }
     }
+    let contour = chunk_mesh(cverts, cidx);
+
+    // 地表点缀（矿粒 / 颗粒 / 草簇 / 碎石 / 短脊线）——逐调用复刻旧屏幕坐标。
+    let mut dverts: Vec<Vertex> = Vec::new();
+    let mut didx: Vec<u16> = Vec::new();
+    for cy in cy0..cy1 {
+        for cx in cx0..cx1 {
+            let idx = (cy * map.w + cx) as usize;
+            let remain = ore.get(idx).copied().unwrap_or(0);
+            let gx = cx as f32;
+            let gy = cy as f32;
+            if remain > 0 {
+                let init = map.ore.get(idx).copied().unwrap_or(remain).max(1);
+                let frac = (remain as f32 / init as f32).clamp(0.0, 1.0);
+                let p0 = iso.project(screen, gx, gy, 0.0);
+                if frac > 0.0 && hash01(cx as i32, cy as i32, 500) < 0.45 * frac {
+                    let hx = hash01(cx as i32, cy as i32, 501);
+                    let hy = hash01(cy as i32, cx as i32, 502);
+                    let rgba: [u8; 4] = art::c(art::ORE[0]).into();
+                    append_circle(
+                        &mut dverts,
+                        &mut didx,
+                        p0.0 + (hx - 0.5) * 12.0,
+                        p0.1 + (hy - 0.5) * 7.0,
+                        0.8,
+                        rgba,
+                    );
+                }
+                continue;
+            }
+            let (p0x, p0y) = iso.project(screen, gx, gy, 0.0);
+            let p0 = (p0x.round(), p0y.round());
+            let n = value_noise(gx * 0.055, gy * 0.055, 7) * 0.75
+                + value_noise(gx * 0.13, gy * 0.13, 19) * 0.25;
+            for kk in 0..3i32 {
+                let hx = hash01(cx as i32, cy as i32, 200 + kk as u32);
+                let hy = hash01(cy as i32, cx as i32, 300 + kk as u32);
+                let (sx, sy) = ((hx - 0.5) * 14.0, (hy - 0.5) * 8.0);
+                let base = terrain_color(gx + hx * 0.8, gy + hy * 0.8, map, ore);
+                let m = 0.90 + 0.18 * hash01(cx as i32, cy as i32, 400 + kk as u32);
+                let col = Color::new(base.r * m, base.g * m, base.b * m, 1.0);
+                let rgba: [u8; 4] = col.into();
+                append_rect(
+                    &mut dverts,
+                    &mut didx,
+                    (p0.0 + sx).round(),
+                    (p0.1 + sy).round(),
+                    1.0,
+                    1.0,
+                    rgba,
+                );
+            }
+            let h = hash01(cx as i32, cy as i32, 71);
+            let (ox, oy) = (
+                (h - 0.5) * 10.0,
+                (hash01(cy as i32, cx as i32, 97) - 0.5) * 6.0,
+            );
+            if n < 0.40 {
+                if h < 0.34 {
+                    let rgba: [u8; 4] = art::c(art::GRASS[5]).into();
+                    append_line(
+                        &mut dverts,
+                        &mut didx,
+                        (p0.0 + ox).round(),
+                        (p0.1 + oy).round(),
+                        (p0.0 + ox + 1.6).round(),
+                        (p0.1 + oy - 2.2).round(),
+                        1.0,
+                        rgba,
+                    );
+                }
+            } else if n < 0.58 {
+                if h < 0.22 {
+                    let rgba: [u8; 4] = art::c(art::DIRT[3]).into();
+                    append_circle(&mut dverts, &mut didx, p0.0 + ox, p0.1 + oy, 0.9, rgba);
+                } else if h > 0.90 {
+                    let rgba: [u8; 4] = art::c(art::SAND[0]).into();
+                    append_line(
+                        &mut dverts,
+                        &mut didx,
+                        p0.0 + ox,
+                        p0.1 + oy,
+                        p0.0 + ox + 2.0,
+                        p0.1 + oy - 1.6,
+                        1.0,
+                        rgba,
+                    );
+                }
+            } else if h < 0.40 {
+                let rgba: [u8; 4] = art::c(art::HILL[0]).into();
+                append_line(
+                    &mut dverts,
+                    &mut didx,
+                    p0.0 + ox,
+                    p0.1 + oy,
+                    p0.0 + ox + 4.0,
+                    p0.1 + oy - 1.2,
+                    1.2,
+                    rgba,
+                );
+            }
+        }
+    }
+    let decor = chunk_mesh(dverts, didx);
+    GroundChunk { terrain, contour, decor }
 }
 
-/// 地面：**连续地形网格**（顶点色渐变，采样步长随缩放自适应）。
+/// 地面：**连续地形网格**（顶点色渐变）+ 地物/点缀。
 ///
-/// 之前逐格填色即使不画网格线，相邻菱形的色差仍会形成「马赛克/锯齿」观感。
-/// 这里改成在可见区域铺一层**顶点着色三角网格**：颜色在顶点上按
-/// 浮点坐标采样、由 GPU 插值——格子边界不再是颜色断点，地形是真正的连续渐变。
-/// 其上再叠水域/岩地/矿脉（这些本来就该是明确的格子特征）。
+/// PF8：地形按 16×16 格分块缓存为 Mesh；每帧只画可见分块，不重算顶点颜色/地物。
+
 fn draw_ground(scene: &Scene) {
-    let Scene { map, ui, ore, .. } = scene;
+    let Scene { map, ui, ore, ground, .. } = scene;
     let (sw, sh) = (screen_width(), screen_height());
     let iso = ui.camera.iso();
     let (cx0, cy0, cx1, cy1) =
         visible_ground_bounds(ui.camera.view_world_rect((sw, sh)), map);
-    let mh = map.h as i32;
 
     // 地图外 = 近黑虚空（不是水）：视口贴边时不会和水域混淆成"湖"。
     // 虚空用默认材质画，避免被地形量化拉成某个地形色。
@@ -356,121 +702,43 @@ fn draw_ground(scene: &Scene) {
         gl_use_material(m);
     }
 
-    // ---- 连续地形网格（半格步长；顶点共享 → 无接缝） ----
-    {
-        // 近景最高 1/4 格采样；远景按屏幕可视面积降到 1/3、1/2 或 1 格，
-        // 保证单个 mesh 在 u16 顶点索引 + macroquad index buffer 容量内，且低缩放不漏地形。
-        let area = ((cx1 - cx0).max(1) * (cy1 - cy0).max(1)) as f32;
-        let subdivisions = ((40_000.0 / area).sqrt().floor() as i32).clamp(1, 4);
-        let step = 1.0 / subdivisions as f32;
-        let (x0, y0) = (cx0 as f32, cy0 as f32);
-        let nx = (((cx1 - cx0) as f32) / step).ceil() as i32 + 1;
-        let ny = (((cy1 - cy0) as f32) / step).ceil() as i32 + 1;
-        if (nx as usize) * (ny as usize) <= 65_000 {
-            let mut vertices: Vec<Vertex> = Vec::with_capacity((nx * ny) as usize);
-            let mut covers: Vec<[f32; 3]> = Vec::with_capacity((nx * ny) as usize);
-            for j in 0..ny {
-                for i in 0..nx {
-                    let (gx, gy) = (x0 + i as f32 * step, y0 + j as f32 * step);
-                    let (px, py) = iso.project((sw, sh), gx, gy, 0.0);
-                    covers.push(feature_coverage(gx, gy, map, ore));
-                    vertices.push(Vertex {
-                        position: Vec3::new(px, py, 0.0),
-                        uv: Vec2::ZERO,
-                        color: to_rgba(terrain_color(gx, gy, map, ore)),
-                        normal: Vec4::ZERO,
-                    });
-                }
-            }
-            let mut indices: Vec<u16> = Vec::with_capacity((nx * ny * 6) as usize);
-            for j in 0..(ny - 1) {
-                for i in 0..(nx - 1) {
-                    let a = (j * nx + i) as u16;
-                    let b = a + 1;
-                    let c = ((j + 1) * nx + i) as u16;
-                    let d = c + 1;
-                    indices.extend_from_slice(&[a, b, d, a, d, c]);
-                }
-            }
-            draw_mesh(&Mesh { vertices: vertices.clone(), indices, texture: Some(white_texture()) });
-            draw_feature_contours(&vertices, &covers, nx, ny);
-        }
-    }
-
-    // ---- 格子特征：水域 / 岩地 / 矿脉（以及地表点缀） ----
-    // 注意 y 轴必须使用 `cy0..cy1`。之前误写成 `cx0..cx1`，导致视野横向移动时
-    // 地物层按 x 范围裁切 y：矿区/水域会忽隐忽现，肉眼看起来就像不断涨缩。
-    for cy in cy0..cy1 {
-        for cx in cx0..cx1 {
-            if cy >= mh {
-                continue;
-            }
-            let idx = (cy as u32 * map.w + cx as u32) as usize;
-            let remain = ore.get(idx).copied().unwrap_or(0);
-            if remain > 0 {
-                let init = map.ore.get(idx).copied().unwrap_or(remain).max(1);
-                let frac = (remain as f32 / init as f32).clamp(0.0, 1.0);
-                // 矿田颗粒是极小的地表纹理；区域底色/轮廓已融入连续地形网格。
-                let (gx, gy) = (cx as f32, cy as f32);
-                let p0 = iso.project((sw, sh), gx, gy, 0.0);
-                if frac > 0.0 && hash01(cx, cy, 500) < 0.45 * frac {
-                    let hx = hash01(cx, cy, 501);
-                    let hy = hash01(cy, cx, 502);
-                    draw_circle(
-                        p0.0 + (hx - 0.5) * 12.0,
-                        p0.1 + (hy - 0.5) * 7.0,
-                        0.8,
-                        art::c(art::ORE[0]),
-                    );
-                }
-            } else {
-                let (gx, gy) = (cx as f32, cy as f32);
-                let (p0x, p0y) = iso.project((sw, sh), gx, gy, 0.0);
-                let p0 = ((p0x).round(), (p0y).round());
-                let n = value_noise(gx * 0.055, gy * 0.055, 7) * 0.75
-                    + value_noise(gx * 0.13, gy * 0.13, 19) * 0.25;
-                // 细颗粒纹理：每格 3 颗 1px 颗粒（世界锚定；由哈希决定位置/明暗），
-                // 给平滑色块加「沙砾/草皮」质感，但不会形成格子边。
-                for k in 0..3i32 {
-                    let hx = hash01(cx, cy, 200 + k as u32);
-                    let hy = hash01(cy, cx, 300 + k as u32);
-                    let (sx, sy) = ((hx - 0.5) * 14.0, (hy - 0.5) * 8.0);
-                    let base =
-                        terrain_color(cx as f32 + hx * 0.8, cy as f32 + hy * 0.8, map, ore);
-                    let m = 0.90 + 0.18 * hash01(cx, cy, 400 + k as u32);
-                    draw_rectangle(
-                        (p0.0 + sx).round(),
-                        (p0.1 + sy).round(),
-                        1.0,
-                        1.0,
-                        Color::new(base.r * m, base.g * m, base.b * m, 1.0),
-                    );
-                }
-                // 地表点缀：草簇 / 碎石干草 / 短脊线（稀疏，按格哈希）
-                let h = hash01(cx, cy, 71);
-                let (ox, oy) = ((h - 0.5) * 10.0, ((hash01(cy, cx, 97)) - 0.5) * 6.0);
-                if n < 0.40 {
-                    if h < 0.34 {
-                        draw_line(
-                            (p0.0 + ox).round(), (p0.1 + oy).round(),
-                            (p0.0 + ox + 1.6).round(), (p0.1 + oy - 2.2).round(),
-                            1.0, art::c(art::GRASS[5]),
-                        );
-                    }
-                } else if n < 0.58 {
-                    if h < 0.22 {
-                        draw_circle(p0.0 + ox, p0.1 + oy, 0.9, art::c(art::DIRT[3]));
-                    } else if h > 0.90 {
-                        draw_line(p0.0 + ox, p0.1 + oy, p0.0 + ox + 2.0, p0.1 + oy - 1.6, 1.0,
-                            art::c(art::SAND[0]));
-                    }
-                } else if h < 0.40 {
-                    draw_line(p0.0 + ox, p0.1 + oy, p0.0 + ox + 4.0, p0.1 + oy - 1.2, 1.2,
-                        art::c(art::HILL[0]));
-                }
+    let area = ((cx1 - cx0).max(1) * (cy1 - cy0).max(1)) as f32;
+    let subdiv = ((40_000.0 / area).sqrt().floor() as i32).clamp(1, 4);
+    let mut g = ground.borrow_mut();
+    g.sync(map, ore, &iso, (sw, sh), subdiv);
+    let chunk_x0 = (cx0.max(0) as u32) / CHUNK_CELLS;
+    let chunk_y0 = (cy0.max(0) as u32) / CHUNK_CELLS;
+    let chunk_x1 = ((cx1.max(1) as u32).saturating_sub(1)) / CHUNK_CELLS;
+    let chunk_y1 = ((cy1.max(1) as u32).saturating_sub(1)) / CHUNK_CELLS;
+    let mut visible_chunks: Vec<(u32, u32)> = Vec::new();
+    for ccy in chunk_y0..=chunk_y1 {
+        for ccx in chunk_x0..=chunk_x1 {
+            visible_chunks.push((ccx, ccy));
+            if !g.chunks.contains_key(&(ccx, ccy)) {
+                let chunk = build_chunk(map, ore, ccx, ccy, &iso, (sw, sh), subdiv);
+                g.chunks.insert((ccx, ccy), chunk);
             }
         }
     }
+    // 1) 所有可见分块的地形网格
+    for key in &visible_chunks {
+        if let Some(c) = g.chunks.get(key) {
+            draw_mesh(&c.terrain);
+        }
+    }
+    // 2) 等值线
+    for key in &visible_chunks {
+        if let Some(c) = g.chunks.get(key) {
+            draw_mesh(&c.contour);
+        }
+    }
+    // 3) 地表点缀
+    for key in &visible_chunks {
+        if let Some(c) = g.chunks.get(key) {
+            draw_mesh(&c.decor);
+        }
+    }
+    drop(g);
 
     // 海岸线：地图四周描一圈浅色边界，明确「这里是地图边界」。
     {
@@ -608,12 +876,6 @@ fn draw_entities(scene: &Scene) {
         let ry = (it.fw + it.fh) * 0.5 * 8.0 * (ui.camera.zoom / 64.0);
         draw_ellipse(cx, cy, rx, ry, 0.0, Color::new(0.03, 0.04, 0.05, 0.35));
 
-        let yaw = if it.is_unit {
-            let dir = facings.peek(it.id);
-            dir as f32 * std::f32::consts::FRAC_PI_4
-        } else {
-            0.0
-        };
         // 有烘焙精灵就贴图，否则退回程序化几何（同一套投影与锚点）。
         let k = ui.camera.zoom / 64.0;
         let frame = if it.moving {
@@ -631,24 +893,43 @@ fn draw_entities(scene: &Scene) {
             _ => false,
         };
         if !drawn {
-            let mesh = if it.is_unit {
-                let def = rules.items.get(&it.kind);
-                if def.map(|d| d.mine_ore.is_some()).unwrap_or(false) {
-                    art::harvester(0)
+            // PF12：程序化回退几何按 (模型, 朝向, 阵营) 缓存已排序面列表。
+            let def = rules.items.get(&it.kind);
+            let (model_id, yaw8) = if it.is_unit {
+                let id = if def.map(|d| d.mine_ore.is_some()).unwrap_or(false) {
+                    art::MODEL_HARVESTER
                 } else if def.map(|d| d.can_deploy).unwrap_or(false) {
-                    art::harvester(0) // MCV：复用矿车底盘（车头感）
+                    art::MODEL_HARVESTER // MCV：复用矿车底盘（车头感）
                 } else if def
                     .map(|d| d.category == engine::ruleset::ItemCategory::Infantry)
                     .unwrap_or(false)
                 {
-                    art::infantry(0)
+                    art::MODEL_INFANTRY
                 } else {
-                    art::tank(0)
-                }
+                    art::MODEL_TANK
+                };
+                (id, facings.peek(it.id))
             } else {
-                art::building_for(it.kind, rules)
+                (it.kind, 0u8)
             };
-            art::draw_mesh(&iso, (sw, sh), &mesh, (it.gx, it.gy), it.owner, 1.0, None, yaw);
+            art::draw_model(
+                &iso,
+                (sw, sh),
+                model_id,
+                || if it.is_unit {
+                    match model_id {
+                        art::MODEL_HARVESTER => art::harvester(0),
+                        art::MODEL_INFANTRY => art::infantry(0),
+                        _ => art::tank(0),
+                    }
+                } else {
+                    art::building_for(it.kind, rules)
+                },
+                (it.gx, it.gy),
+                it.owner,
+                1.0,
+                yaw8,
+            );
         }
 
         // 血条（屏幕空间，画在体块上方）
@@ -721,11 +1002,7 @@ fn draw_entities(scene: &Scene) {
                 Color::new(0.55, 0.45, 0.15, 0.9),
             );
             let pct = (frac * 100.0).round() as i64;
-            let label = if scene.lang.zh() {
-                format!("施工中 {pct}%")
-            } else {
-                format!("BUILDING {pct}%")
-            };
+            let label = l10n::fmt_lang(scene.lang, "constructing_pct", &[&pct.to_string()]);
             let dim = l10n::measure(scene.font, &label, 12.0);
             draw_rectangle(
                 bx - dim.width / 2.0 - 4.0,
@@ -768,13 +1045,16 @@ fn draw_entities(scene: &Scene) {
         fx >= gx && fx < gx + it.fw && fy >= gy && fy < gy + it.fh
     }) {
         if let Some(def) = rules.items.get(&it.kind) {
-            let text = format!(
-                "{}  {} {}/{}  席位 {}",
-                l10n::item_name(scene.lang, def),
-                l10n::ui(scene.lang, "hp"),
-                it.hp,
-                def.hp.max(1),
-                it.owner
+            let text = l10n::fmt_lang(
+                scene.lang,
+                "render_hover_tip",
+                &[
+                    l10n::item_name(scene.lang, def),
+                    l10n::ui(scene.lang, "hp"),
+                    &it.hp.to_string(),
+                    &def.hp.max(1).to_string(),
+                    &it.owner.to_string(),
+                ],
             );
             let dim = l10n::measure(scene.font, &text, 16.0);
             let (tx, ty) = (ui.cursor.0 + 16.0, ui.cursor.1 + 22.0);
@@ -792,8 +1072,9 @@ fn draw_ghost(scene: &Scene) {
     let (sw, sh) = (screen_width(), screen_height());
     let iso = ui.camera.iso();
     let at = screen_to_grid(&ui.camera, (sw, sh), ui.cursor.0, ui.cursor.1);
-    let ents: Vec<EntityView> = obs.map(|o| o.entities.clone()).unwrap_or_default();
-    let ok = placement_ok(map, rules, &ents, ui.slot, item, &at);
+    // PF12：直接借用观察面的实体切片（不每帧 clone 全部实体）。
+    let ents: &[EntityView] = obs.map(|o| o.entities.as_slice()).unwrap_or(&[]);
+    let ok = placement_ok_with_ore(map, rules, ents, ui.slot, item, &at, scene.ore);
     let (fw, fh) = (def.footprint.0 as f32, def.footprint.1 as f32);
     let corner = |dx: f32, dy: f32| {
         iso.project((sw, sh), at.x as f32 + dx, at.y as f32 + dy, 0.0)

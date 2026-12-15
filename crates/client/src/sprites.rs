@@ -32,18 +32,39 @@ pub struct Sprites {
 }
 
 impl Sprites {
-    /// 从磁盘加载；任何一个文件缺失/损坏都返回 `None`（整体退回程序化美术）。
+    /// 从磁盘逐条目加载：某个条目的文件缺失/损坏只跳过该条目（打印一次警告），
+    /// 其余条目照常可用——缺失条目在 `draw` 返回 `false` 走程序化几何回退。
+    /// 全部条目都缺失时返回 `None`。
     pub fn load() -> Option<Self> {
         let dir = art_dir();
         let mut sets = BTreeMap::new();
         for meta in sprites_meta::SPRITES {
             let mut texs = Vec::with_capacity(FACTIONS);
+            let mut ok = true;
             for i in 0..FACTIONS {
-                texs.push(load_texture(&dir.join(meta.key).join(format!("f{i}.png")))?);
+                match load_texture(&dir.join(meta.key).join(format!("f{i}.png"))) {
+                    Some(t) => texs.push(t),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
             }
-            sets.insert(meta.key, texs);
+            if ok {
+                sets.insert(meta.key, texs);
+            } else {
+                eprintln!(
+                    "[client] 精灵条目 {} 加载失败（{}），跳过 → 程序化几何",
+                    meta.key,
+                    dir.display()
+                );
+            }
         }
-        Some(Self { sets })
+        if sets.is_empty() {
+            None
+        } else {
+            Some(Self { sets })
+        }
     }
 
     /// 已加载条目数（启动日志用）。
@@ -78,11 +99,12 @@ impl Sprites {
         let dest = Some(vec2(cw * k, ch * k));
         let col = if m.dirs > 1 { dir % m.dirs } else { 0 };
         let row_main = if m.frames > 1 { frame % m.frames } else { 0 };
-        let mut rows = vec![(row_main, col)];
+        // PF10：固定 2 槽数组，避免每实体每帧分配 Vec。
+        let mut rows: [Option<(u8, u8)>; 2] = [Some((row_main, col)), None];
         if m.turret {
-            rows.push((m.frames, turret_dir % m.dirs));
+            rows[1] = Some((m.frames, turret_dir % m.dirs));
         }
-        for (row, c) in rows {
+        for (row, c) in rows.into_iter().flatten() {
             draw_texture_ex(
                 tex,
                 x,
@@ -132,12 +154,40 @@ impl Sprites {
     }
 }
 
-/// 资产根目录：`SHOWME_ART_DIR` 覆盖，否则用编译期定位的仓库内路径。
-fn art_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("SHOWME_ART_DIR") {
+/// 资产根目录优先级（纯函数便于单测）：
+/// 1. 环境变量 `SHOWME_ART_DIR`；
+/// 2. 当前工作目录下的 `assets/sprites`（`ensure_project_root` 之后调用）；
+/// 3. 编译期定位的仓库内路径（开发兜底）。
+pub fn art_dir_for(env: Option<&str>, cwd: &Path, manifest: &Path) -> PathBuf {
+    if let Some(d) = env.filter(|s| !s.is_empty()) {
         return PathBuf::from(d);
     }
-    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/sprites"))
+    let cwd_assets = cwd.join("assets").join("sprites");
+    if cwd_assets.is_dir() {
+        return cwd_assets;
+    }
+    manifest.to_path_buf()
+}
+
+/// 运行时资产根目录。
+fn art_dir() -> PathBuf {
+    let env = std::env::var("SHOWME_ART_DIR").ok();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let manifest = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/sprites"));
+    art_dir_for(env.as_deref(), &cwd, &manifest)
+}
+
+/// 扫描目录得到**完整可用**的精灵条目 key 列表（每个阵营帧 f0..f7 都在磁盘上）。
+/// 不创建纹理（无需 macroquad 上下文），供加载与单测使用。
+#[allow(dead_code)]
+pub fn scan_sprite_entries(dir: &Path) -> Vec<&'static str> {
+    sprites_meta::SPRITES
+        .iter()
+        .filter(|meta| {
+            (0..FACTIONS).all(|i| dir.join(meta.key).join(format!("f{i}.png")).is_file())
+        })
+        .map(|meta| meta.key)
+        .collect()
 }
 
 fn load_texture(path: &Path) -> Option<Texture2D> {
@@ -146,4 +196,62 @@ fn load_texture(path: &Path) -> Option<Texture2D> {
     // 像素风：必须最近邻，否则缩放会糊成一片。
     tex.set_filter(FilterMode::Nearest);
     Some(tex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "showme_sprites_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create tmp dir");
+        dir
+    }
+
+    #[test]
+    fn test_art_dir_env_override() {
+        let p = art_dir_for(Some("X"), Path::new("/cwd"), Path::new("/manifest"));
+        assert_eq!(p, PathBuf::from("X"));
+    }
+
+    #[test]
+    fn test_art_dir_prefers_cwd_assets() {
+        let cwd = unique_tmp("cwd_assets");
+        let assets = cwd.join("assets").join("sprites");
+        std::fs::create_dir_all(&assets).expect("mkdir assets");
+        let p = art_dir_for(None, &cwd, Path::new("/manifest"));
+        assert_eq!(p, assets);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn test_art_dir_falls_back_to_manifest() {
+        let cwd = unique_tmp("cwd_empty");
+        let manifest = Path::new("/repo/assets/sprites");
+        let p = art_dir_for(None, &cwd, manifest);
+        assert_eq!(p, manifest);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn test_scan_sprite_entries_partial() {
+        let dir = unique_tmp("partial");
+        let pp = dir.join("power_plant");
+        std::fs::create_dir_all(&pp).expect("mkdir power_plant");
+        for i in 0..FACTIONS {
+            std::fs::write(pp.join(format!("f{i}.png")), b"not-a-real-png").expect("write png");
+        }
+        let got = scan_sprite_entries(&dir);
+        assert_eq!(got, vec!["power_plant"]);
+        assert!(sprites_meta::SPRITES.iter().any(|m| m.key != "power_plant"));
+        assert!(!got.contains(&"tank"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

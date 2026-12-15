@@ -85,16 +85,17 @@ fn draw_icon(
             }
         }
     }
-    let mesh = if def.map(|d| d.category != ItemCategory::Building).unwrap_or(false) {
+    let is_unit = def.map(|d| d.category != ItemCategory::Building).unwrap_or(false);
+    let model_id = if is_unit {
         if def.map(|d| d.mine_ore.is_some()).unwrap_or(false) {
-            art::harvester(0)
+            art::MODEL_HARVESTER
         } else if def.map(|d| d.category == ItemCategory::Infantry).unwrap_or(false) {
-            art::infantry(0)
+            art::MODEL_INFANTRY
         } else {
-            art::tank(0)
+            art::MODEL_TANK
         }
     } else {
-        art::building_for(kind, rules)
+        kind
     };
     let cam = art::IsoCam {
         cx: 1.5,
@@ -102,7 +103,26 @@ fn draw_icon(
         zoom: size * 0.235,
         off: (x + size / 2.0 - screen_width() / 2.0, y + size * 0.36 - screen_height() / 2.0),
     };
-    art::draw_mesh(&cam, (screen_width(), screen_height()), &mesh, (0.0, 0.0), seat, 1.0, None, 0.0);
+    art::draw_model(
+        &cam,
+        (screen_width(), screen_height()),
+        model_id,
+        || {
+            if is_unit {
+                match model_id {
+                    art::MODEL_HARVESTER => art::harvester(0),
+                    art::MODEL_INFANTRY => art::infantry(0),
+                    _ => art::tank(0),
+                }
+            } else {
+                art::building_for(kind, rules)
+            }
+        },
+        (0.0, 0.0),
+        seat,
+        1.0,
+        0,
+    );
 }
 
 fn category_of(def: &engine::ruleset::ItemDef) -> usize {
@@ -120,40 +140,45 @@ fn category_of(def: &engine::ruleset::ItemDef) -> usize {
 /// - `supply < 1.25 × demand`：**电力紧张**（黄，条形满）
 /// - 其余：**电力充足**（绿，条形满 + 需求刻度）
 pub fn power_status(supply: i64, demand: i64, zh: bool) -> (f32, u32, &'static str) {
-    let (frac, col, zh_txt, en_txt) = if demand <= 0 {
-        (1.0, 0x5a6470, "无负载", "IDLE")
+    let lang = Lang::from_zh(zh);
+    let (frac, col, key) = if demand <= 0 {
+        (1.0, 0x5a6470, "power_idle")
     } else if supply < demand {
         (
             (supply.max(0) as f32 / demand as f32).clamp(0.0, 1.0),
             0xd84a4a,
-            "缺电",
-            "LOW POWER",
+            "power_low",
         )
     } else if i128::from(supply) * 4 < i128::from(demand) * 5 {
-        (1.0, 0xd8b23a, "电力紧张", "TIGHT")
+        (1.0, 0xd8b23a, "power_tight")
     } else {
-        (1.0, 0x78c878, "电力充足", "OK")
+        (1.0, 0x78c878, "power_ok")
     };
-    (frac, col, if zh { zh_txt } else { en_txt })
+    (frac, col, l10n::ui(lang, key))
 }
 
 /// 该条目现在能不能下单（渲染层预判；引擎仍权威）。
 /// 返回 `(可下单, 不可下单原因)`。
+///
+/// **与 `engine::economy::production::apply_enqueue` 同口径，改一处必须改另一处**
+/// （P4 C7 已知债务：生产前置暂无共享纯函数导出；队列上限读
+/// `rules.max_queue_per_category`，建筑单槽含待放置见 E5）。
 pub fn can_enqueue(
+    lang: Lang,
     obs: Option<&Observation>,
     rules: &Ruleset,
     slot: PlayerId,
     kind: u32,
 ) -> (bool, &'static str) {
     let Some(def) = rules.items.get(&kind) else {
-        return (false, "未知条目");
+        return (false, l10n::ui(lang, "unknown_item"));
     };
     if def.build_method().is_some() {
-        return (false, "不可生产");
+        return (false, l10n::ui(lang, "cannot_produce"));
     }
     let obs = match obs {
         Some(o) => o,
-        None => return (false, "等待观察"),
+        None => return (false, l10n::ui(lang, "waiting_obs")),
     };
     // 欠款入队（引擎 0.30.0 起）：不再按手头资金置灰——按进度一点一点扣。
     // 生产前置：建筑要建造厂；步兵要兵营；载具要车厂（含矿车）。
@@ -183,29 +208,30 @@ pub fn can_enqueue(
     });
     if !has_producer {
         if building_conyard {
-            return (false, "建造厂施工中");
+            return (false, l10n::ui(lang, "conyard_under_construction"));
         }
-        return (false, "缺少生产建筑");
+        return (false, l10n::ui(lang, "missing_producer"));
     }
     // 建筑单槽：已有在建/待放置就不可再下单。
+    // P1 E5：**任意待放置建筑**都占用建筑槽（不只同 kind），与引擎一致。
     if def.category == ItemCategory::Building {
         let busy = obs
             .production
             .iter()
             .any(|q| q.category == ProductionCategory::Building)
-            || obs.pending_placement.iter().any(|i| *i == kind);
+            || !obs.pending_placement.is_empty();
         if busy {
-            return (false, "已在建造");
+            return (false, l10n::ui(lang, "already_building"));
         }
     } else {
-        // 同类别队列上限 100（与引擎 MAX_QUEUE_PER_CATEGORY 一致）。
+        // 同类别队列上限读规则表（P6 R1：`max_queue_per_category`，默认 100）。
         let want = match def.category {
             ItemCategory::Infantry => ProductionCategory::Infantry,
             _ => ProductionCategory::Vehicle,
         };
         let queued = obs.production.iter().filter(|q| q.category == want).count();
-        if queued >= 100 {
-            return (false, "队列已满");
+        if queued >= rules.max_queue_per_category {
+            return (false, l10n::ui(lang, "queue_full"));
         }
     }
     (true, "")
@@ -242,6 +268,89 @@ pub fn pick_spectator_economy(
     ))
 }
 
+/// 雷达地形纹理缓存（PF9）：1 像素 = 1 格，仅矿量/地图变化时更新像素。
+struct RadarCache {
+    w: u32,
+    h: u32,
+    /// 地图数据身份（切换地图时重建纹理）。
+    map_id: (usize, usize, usize),
+    img: Image,
+    tex: Texture2D,
+    last_ore: Vec<u32>,
+}
+
+thread_local! {
+    static RADAR_CACHE: std::cell::RefCell<Option<RadarCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn radar_cell_color(map: &MapData, ore: &[u32], idx: usize) -> Color {
+    if ore.get(idx).copied().unwrap_or(0) > 0 {
+        c(art::ORE[1])
+    } else if map.walk[idx] == 0 {
+        c(art::ROCK[1])
+    } else if map.build[idx] == 0 {
+        c(art::WATER[1])
+    } else {
+        c(art::GRASS[3])
+    }
+}
+
+/// 取（必要时新建/更新）雷达地形纹理。
+fn radar_texture(map: &MapData, ore: &[u32]) -> Texture2D {
+    RADAR_CACHE.with(|slot| {
+        let map_id = (
+            map.walk.as_ptr() as usize,
+            map.build.as_ptr() as usize,
+            map.ore.as_ptr() as usize,
+        );
+        let mut borrow = slot.borrow_mut();
+        let need_new = borrow.as_ref().map_or(true, |rc| {
+            rc.w != map.w || rc.h != map.h || rc.map_id != map_id
+        });
+        if need_new {
+            let mut img = Image::gen_image_color(map.w as u16, map.h as u16, Color::new(0.0, 0.0, 0.0, 1.0));
+            let mut last_ore = Vec::with_capacity(ore.len());
+            for gy in 0..map.h {
+                for gx in 0..map.w {
+                    let idx = (gy * map.w + gx) as usize;
+                    let rem = ore.get(idx).copied().unwrap_or(0);
+                    last_ore.push(rem);
+                    img.set_pixel(gx, gy, radar_cell_color(map, ore, idx));
+                }
+            }
+            let tex = Texture2D::from_image(&img);
+            tex.set_filter(FilterMode::Nearest);
+            *borrow = Some(RadarCache {
+                w: map.w,
+                h: map.h,
+                map_id,
+                img,
+                tex,
+                last_ore,
+            });
+            return borrow.as_ref().unwrap().tex.clone();
+        }
+        let rc = borrow.as_mut().unwrap();
+        let mut dirty = false;
+        for gy in 0..map.h {
+            for gx in 0..map.w {
+                let idx = (gy * map.w + gx) as usize;
+                let rem = ore.get(idx).copied().unwrap_or(0);
+                if rc.last_ore.get(idx).copied().unwrap_or(0) != rem {
+                    rc.last_ore[idx] = rem;
+                    rc.img.set_pixel(gx, gy, radar_cell_color(map, ore, idx));
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            rc.tex.update(&rc.img);
+        }
+        rc.tex.clone()
+    })
+}
+
 /// 画右侧竖栏。
 pub fn draw_sidebar(
     obs: Option<&Observation>,
@@ -271,20 +380,63 @@ pub fn draw_sidebar(
     draw_rectangle(rx, ry, RADAR, RADAR, c(0x121a14));
     let kx = RADAR / map.w as f32;
     let ky = RADAR / map.h as f32;
-    for gy in 0..map.h {
-        for gx in 0..map.w {
-            let idx = (gy * map.w + gx) as usize;
-            let col = if ore.get(idx).copied().unwrap_or(0) > 0 {
-                c(art::ORE[1])
-            } else if map.walk[idx] == 0 {
-                c(art::ROCK[1])
-            } else if map.build[idx] == 0 {
-                c(art::WATER[1])
-            } else {
-                c(art::GRASS[3])
-            };
-            draw_rectangle(rx + gx as f32 * kx, ry + gy as f32 * ky, kx + 0.6, ky + 0.6, col);
-        }
+    let radar_tex = radar_texture(map, ore);
+    // 极小源坐标偏移：让像素中心恰好落在纹素边界时按「右侧/下侧格」取值
+    // （与旧逐格矩形后画覆盖前画的归属一致）。
+    draw_texture_ex(
+        &radar_tex,
+        rx,
+        ry,
+        WHITE,
+        DrawTextureParams {
+            dest_size: Some(Vec2::new(RADAR, RADAR)),
+            source: Some(Rect::new(0.001, -0.001, map.w as f32, map.h as f32)),
+            ..Default::default()
+        },
+    );
+    // 旧实现每格矩形宽高为 `k + 0.6`，最右列/最下行会溢出雷达框 1px；
+    // 为保持像素等价，用同纹理的边缘 1 列/行补出这 1px 溢出条。
+    let last_col = Rect::new((map.w.saturating_sub(1)) as f32, 0.0, 1.0, map.h as f32);
+    let last_row = Rect::new(0.0, (map.h.saturating_sub(1)) as f32, map.w as f32, 1.0);
+    draw_texture_ex(
+        &radar_tex,
+        rx + RADAR,
+        ry,
+        WHITE,
+        DrawTextureParams {
+            dest_size: Some(Vec2::new(1.0, RADAR)),
+            source: Some(last_col),
+            ..Default::default()
+        },
+    );
+    draw_texture_ex(
+        &radar_tex,
+        rx,
+        ry + RADAR,
+        WHITE,
+        DrawTextureParams {
+            dest_size: Some(Vec2::new(RADAR, 1.0)),
+            source: Some(last_row),
+            ..Default::default()
+        },
+    );
+    if map.w > 0 && map.h > 0 {
+        draw_texture_ex(
+            &radar_tex,
+            rx + RADAR,
+            ry + RADAR,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(Vec2::new(1.0, 1.0)),
+                source: Some(Rect::new(
+                    (map.w - 1) as f32,
+                    (map.h - 1) as f32,
+                    1.0,
+                    1.0,
+                )),
+                ..Default::default()
+            },
+        );
     }
     let (vx0, vy0, vx1, vy1) = cam.view_world_rect((sw, sh));
     draw_rectangle_lines(
@@ -342,7 +494,7 @@ pub fn draw_sidebar(
         }
         let cx = gx0 + col * (CELL + GAP);
         let cy = gy0 + row * (CELL + GAP);
-        let (enabled, _why) = can_enqueue(obs, rules, viewer, *kind);
+        let (enabled, _why) = can_enqueue(lang, obs, rules, viewer, *kind);
         panel(cx, cy, CELL, CELL, if enabled { 0x232a31 } else { 0x141a1e }, true);
         draw_icon(*kind, rules, viewer, cx, cy, CELL, sprites);
         if !enabled && !pending.contains(kind) {
@@ -388,7 +540,7 @@ pub fn draw_sidebar(
             if enabled || ready { c(TEXT) } else { c(0x5a6470) },
         );
         if ready {
-            let label = if lang.zh() { "可放置" } else { "READY" };
+            let label = l10n::ui(lang, "ready_to_place");
             let lm = l10n::measure(font, label, 11.0);
             l10n::text(font, label, cx + CELL - lm.width - 3.0, cy + CELL - 18.0, 11.0, c(0x5ac86e));
         } else {
@@ -406,7 +558,7 @@ pub fn draw_sidebar(
     if shown == 0 {
         l10n::text(
             font,
-            if lang.zh() { "本类暂无条目" } else { "nothing in this tab yet" },
+            l10n::ui(lang, "tab_empty"),
             gx0 + 4.0,
             gy0 + 24.0,
             14.0,
@@ -429,11 +581,7 @@ pub fn draw_sidebar(
     let seat_tag = if spectator {
         economy_seat
             .map(|s| {
-                if lang.zh() {
-                    format!("（席位 {s}）")
-                } else {
-                    format!(" (SEAT {s})")
-                }
+                l10n::fmt_lang(lang, "seat_tag", &[&s.to_string()])
             })
             .unwrap_or_default()
     } else {
@@ -495,13 +643,24 @@ pub fn draw_sidebar(
     }
 }
 
-/// 选中面板里的「维修 / 出售」按钮矩形（仅建筑显示）。
-pub fn selection_action_rects() -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
-    let sh = screen_height();
-    let py = sh - 194.0; // 与 draw_selection_panel 的 py 保持一致
+/// 选中面板里的「维修 / 出售」按钮矩形（按给定屏幕尺寸；仅建筑显示）。
+pub fn selection_action_rects_for(
+    screen: (f32, f32),
+) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+    let py = screen.1 - 194.0; // 与 draw_selection_panel 的 py 保持一致
     let repair = (12.0 + 8.0, py + 100.0, 132.0, 28.0);
     let sell = (12.0 + 148.0, py + 100.0, 132.0, 28.0);
     (repair, sell)
+}
+
+/// 选中面板里的「维修 / 出售」按钮矩形（仅建筑显示）。
+pub fn selection_action_rects() -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+    selection_action_rects_for((screen_width(), screen_height()))
+}
+
+/// 左下选中面板矩形（与绘制/命中共用）。
+pub fn selection_panel_rect(screen: (f32, f32)) -> (f32, f32, f32, f32) {
+    (12.0, screen.1 - 194.0, 292.0, 132.0)
 }
 
 /// 左下选中面板。
@@ -516,9 +675,8 @@ pub fn draw_selection_panel(
     if selection.is_empty() {
         return;
     }
-    let sh = screen_height();
-    let (px, py) = (12.0, sh - 194.0);
-    panel(px, py, 292.0, 132.0, PANEL, false);
+    let (px, py, pw, ph) = selection_panel_rect((screen_width(), screen_height()));
+    panel(px, py, pw, ph, PANEL, false);
     let Some(obs) = obs else { return };
     let Some(e) = obs.entities.iter().find(|e| e.id == selection[0]) else {
         return;
@@ -547,13 +705,7 @@ pub fn draw_selection_panel(
             rr.0, rr.1, rr.2, rr.3, 1.5,
             Color::new(0.35, 0.78, 0.45, 0.9),
         );
-        let rlabel = if repairing {
-            if lang.zh() { "取消维修" } else { "STOP REPAIR" }
-        } else if lang.zh() {
-            "维修"
-        } else {
-            "REPAIR"
-        };
+        let rlabel = l10n::ui(lang, if repairing { "stop_repair" } else { "repair" });
         let rd = l10n::measure(font, rlabel, 14.0);
         l10n::text(font, rlabel, rr.0 + (rr.2 - rd.width) / 2.0, rr.1 + 19.0, 14.0,
             c(if repairing { 0x8ae09a } else { TEXT }));
@@ -562,7 +714,7 @@ pub fn draw_selection_panel(
             sr.0, sr.1, sr.2, sr.3, 1.5,
             Color::new(0.78, 0.35, 0.32, 0.9),
         );
-        let slabel = if lang.zh() { "出售" } else { "SELL" };
+        let slabel = l10n::ui(lang, "sell");
         let sd = l10n::measure(font, slabel, 14.0);
         l10n::text(font, slabel, sr.0 + (sr.2 - sd.width) / 2.0, sr.1 + 19.0, 14.0,
             Color::new(0.95, 0.62, 0.55, 0.98));
@@ -578,7 +730,7 @@ pub fn draw_selection_panel(
         let pct = (frac * 100.0).round() as i64;
         l10n::text(
             font,
-            &format!("{} {}%", if lang.zh() { "施工中" } else { "BUILDING" }, pct),
+            &l10n::fmt_lang(lang, "constructing_pct", &[&pct.to_string()]),
             px + 94.0,
             py + 58.0,
             12.0,
@@ -611,12 +763,122 @@ pub const AI_PANEL_COLS: usize = 48;
 /// 行高。
 pub const AI_PANEL_LINE_H: f32 = 16.0;
 
-/// 追加一行 AI 摘要（超过上限丢最旧）。
+/// 缓冲区旁维护的单调递增淘汰计数（全局行号 = 缓冲内行号 + `ai_dropped`）。
+///
+/// 兼容 P3 `launcher::pump_ai_stdout` 直接传 `&mut VecDeque<String>` 的现有签名：
+/// 以缓冲区地址为键登记淘汰行数/折行行数；新缓冲区从空开始写入时自动归零。
+#[derive(Debug, Default, Clone, Copy)]
+struct AiDropEntry {
+    dropped_lines: u64,
+    dropped_rows: u64,
+    last_len: usize,
+}
+
+fn ai_registry() -> &'static std::sync::Mutex<std::collections::BTreeMap<usize, AiDropEntry>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<usize, AiDropEntry>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn ai_key(buf: &std::collections::VecDeque<String>) -> usize {
+    buf as *const std::collections::VecDeque<String> as usize
+}
+
+/// 追加一行 AI 摘要（超过上限丢最旧），并累计被淘汰行的全局行号偏移。
+///
+/// PF11：入队时即按 [`AI_PANEL_COLS`] 折成显示行存入缓冲；缓冲按**显示行**限容。
 pub fn push_ai_line(buf: &mut std::collections::VecDeque<String>, line: String) {
-    if buf.len() >= AI_PANEL_CAP {
-        buf.pop_front();
+    push_ai_line_cols(buf, line, AI_PANEL_COLS);
+}
+
+/// 按指定列宽折行并入队（供宽度变化/单测使用）。
+pub fn push_ai_line_cols(
+    buf: &mut std::collections::VecDeque<String>,
+    line: String,
+    cols: usize,
+) {
+    let was_empty = buf.is_empty();
+    let wrapped = wrap_for_panel(&line, cols);
+    let key = ai_key(buf);
+    let mut reg = ai_registry().lock().expect("ai registry");
+    let e = reg.entry(key).or_default();
+    if was_empty && e.last_len != 0 {
+        *e = AiDropEntry::default();
     }
-    buf.push_back(line);
+    let mut dropped_now = 0u64;
+    for row in wrapped {
+        if buf.len() >= AI_PANEL_CAP {
+            buf.pop_front();
+            dropped_now += 1;
+        }
+        buf.push_back(row);
+    }
+    if dropped_now > 0 {
+        e.dropped_lines += dropped_now;
+        e.dropped_rows += dropped_now;
+    }
+    e.last_len = buf.len();
+}
+
+/// PF11：面板列宽变化时，把已折好的显示行按新列宽整体重折一次。
+#[allow(dead_code)]
+pub fn rewrap_ai_rows(buf: &mut std::collections::VecDeque<String>, cols: usize) {
+    let old: Vec<String> = buf.drain(..).collect();
+    let key = ai_key(buf);
+    let mut reg = ai_registry().lock().expect("ai registry");
+    let e = reg.entry(key).or_default();
+    let mut dropped_now = 0u64;
+    for row in old {
+        for piece in wrap_for_panel(&row, cols) {
+            if buf.len() >= AI_PANEL_CAP {
+                buf.pop_front();
+                dropped_now += 1;
+            }
+            buf.push_back(piece);
+        }
+    }
+    if dropped_now > 0 {
+        e.dropped_lines += dropped_now;
+        e.dropped_rows += dropped_now;
+    }
+    e.last_len = buf.len();
+}
+
+/// 该缓冲区已被淘汰的**折行行数**（全局锚点偏移）。空缓冲自动清零。
+pub fn ai_dropped_rows(buf: &std::collections::VecDeque<String>) -> u64 {
+    let key = ai_key(buf);
+    let mut reg = ai_registry().lock().expect("ai registry");
+    let e = reg.entry(key).or_default();
+    if buf.is_empty() && e.last_len != 0 {
+        *e = AiDropEntry::default();
+    }
+    e.dropped_rows
+}
+
+/// 全局视图底部行号 → 缓冲内局部行号（`None` = 跟随最新）。
+/// 锚点对应的行已被淘汰时钳到最旧一行（`visible` 起步），不漂移不错位。
+pub fn ai_local_view(
+    end_global: Option<usize>,
+    dropped_rows: u64,
+    local_rows: usize,
+    visible: usize,
+) -> Option<usize> {
+    match end_global {
+        None => None,
+        Some(g) => {
+            let rel = g.saturating_sub(dropped_rows as usize);
+            if rel >= local_rows {
+                None
+            } else {
+                Some(rel.max(visible.min(local_rows)))
+            }
+        }
+    }
+}
+
+/// 缓冲内局部视图底部行号 → 全局行号（`None` 保持跟随最新）。
+pub fn ai_global_view(local: Option<usize>, dropped_rows: u64) -> Option<usize> {
+    local.map(|l| l + dropped_rows as usize)
 }
 
 /// 左侧决策栏高度占屏幕的比例（2/5；不占满整屏，下面留给地图）。
@@ -675,11 +937,23 @@ pub fn wrap_for_panel(s: &str, cols: usize) -> Vec<String> {
 }
 
 /// 所有历史行折行后的行数（滚动钳制用）。
+/// PF11：缓冲已是折好的显示行，直接取长度（不再每帧重折全部历史）。
 pub fn ai_panel_row_count(lines: &std::collections::VecDeque<String>) -> usize {
-    lines
-        .iter()
-        .map(|l| wrap_for_panel(l, AI_PANEL_COLS).len())
-        .sum()
+    lines.len()
+}
+
+/// PF11：给定局部视图底部行号，钳制出可见窗口 `(start, end, clamped_local)`。
+pub fn ai_visible_window(
+    local_rows: usize,
+    view_end: Option<usize>,
+    visible: usize,
+) -> (usize, usize, Option<usize>) {
+    let end = match view_end {
+        None => local_rows,
+        Some(e) => e.min(local_rows).max(visible.min(local_rows)),
+    };
+    let clamped = if end >= local_rows { None } else { Some(end) };
+    (end.saturating_sub(visible), end, clamped)
 }
 
 /// 滚轮 → 新的视图底部行号（`None` = 跟随最新）。
@@ -735,6 +1009,7 @@ pub fn ai_view_page(
 }
 
 /// 面板状态（隐藏 / 正常 / 掉线）。
+#[allow(dead_code)]
 pub enum AiPanelState<'a> {
     Hidden,
     Live(&'a std::collections::VecDeque<String>),
@@ -770,6 +1045,7 @@ pub fn panel_dead(dead: Option<&str>, finished: bool) -> Option<&str> {
 }
 
 /// 由「开关 + 缓冲 + 掉线原因」推导面板状态（纯函数，便于单测）。
+#[allow(dead_code)]
 pub fn ai_panel_state<'a>(
     lines: &'a std::collections::VecDeque<String>,
     dead: Option<&'a str>,
@@ -787,6 +1063,10 @@ pub fn ai_panel_state<'a>(
 /// 画左侧 AI 决策栏；返回钳制后的滚动位置（调用方存回去）。
 ///
 /// `scroll_from_bottom` = 0 跟随最新；> 0 表示往上翻了多少行（历史）。
+///
+/// PF11 兼容包装：传整块缓冲（历史行会在调用内折行）。帧循环改走
+/// [`draw_ai_panel_window`]，在锁内只拷可见窗口。
+#[allow(dead_code)]
 pub fn draw_ai_panel(
     state: AiPanelState<'_>,
     status: Option<&str>,
@@ -799,6 +1079,39 @@ pub fn draw_ai_panel(
         AiPanelState::Live(l) => (l, None),
         AiPanelState::Dead { lines, reason } => (lines, Some(reason)),
     };
+    let visible = ai_panel_visible_rows(screen_height(), ai_panel_status_rows(status));
+    let rows: Vec<String> = lines
+        .iter()
+        .flat_map(|l| wrap_for_panel(l, AI_PANEL_COLS))
+        .collect();
+    let local_total = rows.len();
+    let (start, end, clamped) = ai_visible_window(local_total, view_end, visible);
+    let window: Vec<String> = rows[start..end].to_vec();
+    draw_ai_panel_window(
+        &window,
+        local_total,
+        clamped,
+        end,
+        dead,
+        status,
+        lang,
+        font,
+    );
+    clamped
+}
+
+/// PF11：绘制已折好、且调用方已拷出的可见窗口（不再重折历史行）。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_ai_panel_window(
+    window: &[String],
+    total_rows: usize,
+    clamped: Option<usize>,
+    end_row: usize,
+    dead: Option<&str>,
+    status: Option<&str>,
+    lang: Lang,
+    font: Option<&Font>,
+) {
     let sh = screen_height();
     let (x, y, w, h) = ai_panel_rect(sh);
     // 半透明底：能透出后面的地图，又压得住文字（不抢视野）。
@@ -821,17 +1134,8 @@ pub fn draw_ai_panel(
         sy += 6.0;
     }
 
-    let rows: Vec<String> = lines
-        .iter()
-        .flat_map(|l| wrap_for_panel(l, AI_PANEL_COLS))
-        .collect();
     let visible = ai_panel_visible_rows(sh, status_rows.len());
-    let len = rows.len();
-    let end = match view_end {
-        None => len,
-        Some(e) => e.min(len).max(visible.min(len)),
-    };
-    let clamped = if end >= len { None } else { Some(end) };
+    let len = total_rows;
 
     let (tag, tag_col) = if clamped.is_none() {
         (l10n::ui(lang, "ai_panel_latest"), 0x8ae09a)
@@ -848,9 +1152,8 @@ pub fn draw_ai_panel(
         c(tag_col),
     );
 
-    let start = end.saturating_sub(visible);
     let mut ty = sy;
-    if rows.is_empty() {
+    if len == 0 {
         l10n::text(
             font,
             l10n::ui(lang, "ai_panel_empty"),
@@ -860,32 +1163,31 @@ pub fn draw_ai_panel(
             c(TEXT_DIM),
         );
     }
-    for row in &rows[start..end] {
+    for row in window {
         l10n::text(font, row, x + 10.0, ty, 12.0, c(TEXT_DIM));
         ty += AI_PANEL_LINE_H;
     }
 
-    if rows.len() > visible {
+    if len > visible {
         let hint = l10n::ui(lang, "ai_panel_scroll_hint");
         l10n::text(font, hint, x + 10.0, y + h - 8.0, 11.0, c(0x5a6470));
         // 细滚动条（右缘）：滑块位置 = 当前视图在历史中的比例。
         let track_y = y + 30.0 + status_rows.len() as f32 * AI_PANEL_LINE_H;
         let track_h = h - 58.0;
-        let frac = (end as f32 / rows.len() as f32).clamp(0.0, 1.0);
-        let thumb_h = (track_h * visible as f32 / rows.len() as f32).max(12.0);
+        let frac = (end_row as f32 / len as f32).clamp(0.0, 1.0);
+        let thumb_h = (track_h * visible as f32 / len as f32).max(12.0);
         let thumb_y = track_y + (track_h - thumb_h) * frac;
         draw_rectangle(x + w - 6.0, track_y, 3.0, track_h, Color::new(1.0, 1.0, 1.0, 0.06));
         draw_rectangle(x + w - 6.0, thumb_y, 3.0, thumb_h, Color::new(0.85, 0.70, 0.23, 0.55));
     }
     if let Some(reason) = dead {
         let txt = wrap_for_panel(
-            &format!("{}（{}）", l10n::ui(lang, "ai_dead"), reason),
+            &l10n::fmt_lang(lang, "check_error_suffix", &[l10n::ui(lang, "ai_dead"), reason]),
             AI_PANEL_COLS,
         )
         .join(" ");
         l10n::text(font, &txt, x + 10.0, y + h - 24.0, 12.0, c(0xe06a6a));
     }
-    clamped
 }
 
 /// 底部消息条（EVA 文本）。
@@ -894,8 +1196,7 @@ pub fn draw_message_bar(text: &str, lang: Lang, font: Option<&Font>) {
     let sh = screen_height();
     let w = sw - SIDEBAR_W - 24.0;
     panel(12.0, sh - 42.0, w, 30.0, 0x0e1114, true);
-    let shown = l10n::translate_status(lang, text);
-    let shown = if shown.is_empty() { l10n::ui(lang, "ready") } else { &shown };
+    let shown = if text.is_empty() { l10n::ui(lang, "ready") } else { text };
     l10n::text(font, shown, 20.0, sh - 21.0, 15.0, c(0xa8d8b0));
 }
 
@@ -935,13 +1236,13 @@ fn hovered_cell(ui: &crate::input::UiState) -> protocol::GridPos {
     crate::input::screen_to_grid(&ui.camera, (screen_width(), screen_height()), mx, my)
 }
 
-/// 指针下这一格**还有矿**（观察面稀疏列表）。
-fn hover_ore(obs: Option<&Observation>, ui: &crate::input::UiState) -> bool {
-    let Some(obs) = obs else { return false };
+/// 指针下这一格**还有矿**（当前矿量缓存 = 观察面全量帧 + 空帧沿用）。
+fn hover_ore(map: &MapData, ore: &[u32], ui: &crate::input::UiState) -> bool {
     let at = hovered_cell(ui);
-    obs.ore
-        .iter()
-        .any(|c| c.x as i32 == at.x && c.y as i32 == at.y && c.amount > 0)
+    if at.x < 0 || at.y < 0 || at.x as u32 >= map.w || at.y as u32 >= map.h {
+        return false;
+    }
+    ore.get(at.y as usize * map.w as usize + at.x as usize).copied().unwrap_or(0) > 0
 }
 
 /// 当前选择集里有矿车（`MineOre` 能力）。
@@ -957,10 +1258,78 @@ fn selection_has_miner(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::i
     })
 }
 
-/// 指针是否在 UI（侧栏 / 设置面板）上——那时显示普通箭头。
+/// HUD 面板集合（命中判定唯一口径；与绘制共用布局常量）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudLayout {
+    /// 左下选中面板（有选中时显示；纯函数默认按显示处理）。
+    pub selection_panel: bool,
+    /// 左侧 AI 决策栏（仅本地 AI 模式 `Some`）。
+    pub ai_panel: Option<(f32, f32, f32, f32)>,
+    /// 设置面板打开（模态）。
+    pub settings_open: bool,
+    /// 地图宽/高（供 HUD 雷达点击换算）。
+    pub map_w: u32,
+    pub map_h: u32,
+    /// 屏幕尺寸（纯函数布局用；与 `hud_hit` 的 screen 参数一致）。
+    pub screen: (f32, f32),
+    /// PF10：当前页签图标矩形（每帧只算一次，点击判定多次复用）。
+    pub icon_rects: Vec<(u32, (f32, f32, f32, f32))>,
+}
+
+impl Default for HudLayout {
+    fn default() -> Self {
+        HudLayout {
+            selection_panel: true,
+            ai_panel: None,
+            settings_open: false,
+            map_w: 64,
+            map_h: 64,
+            screen: (1280.0, 720.0),
+            icon_rects: Vec::new(),
+        }
+    }
+}
+
+fn rect_contains(r: (f32, f32, f32, f32), mouse: (f32, f32)) -> bool {
+    mouse.0 >= r.0 && mouse.0 < r.0 + r.2 && mouse.1 >= r.1 && mouse.1 < r.1 + r.3
+}
+
+/// 指针是否在任一 HUD 面板上（侧栏、选中面板、AI 面板、设置面板）。
+pub fn hud_hit(screen: (f32, f32), mouse: (f32, f32), layout: &HudLayout) -> bool {
+    let sidebar = (screen.0 - SIDEBAR_W, 0.0, SIDEBAR_W, screen.1);
+    if rect_contains(sidebar, mouse) {
+        return true;
+    }
+    if layout.selection_panel && rect_contains(selection_panel_rect(screen), mouse) {
+        return true;
+    }
+    if let Some(r) = layout.ai_panel {
+        if rect_contains(r, mouse) {
+            return true;
+        }
+    }
+    if layout.settings_open && rect_contains(settings_panel_rect_for(screen), mouse) {
+        return true;
+    }
+    false
+}
+
+/// 指针是否在 UI（侧栏 / 选中面板 / 设置面板 / AI 面板）上——那时显示普通箭头。
 fn over_ui(ui: &crate::input::UiState) -> bool {
-    let (mx, _my) = mouse_position();
-    ui.settings_open || mx >= screen_width() - SIDEBAR_W
+    if ui.settings_open {
+        return true;
+    }
+    let screen = (screen_width(), screen_height());
+    let layout = HudLayout {
+        selection_panel: !ui.selection.is_empty(),
+        ai_panel: None,
+        settings_open: false,
+        map_w: 64,
+        map_h: 64,
+        screen,
+        icon_rects: Vec::new(),
+    };
+    hud_hit(screen, mouse_position(), &layout)
 }
 
 /// 箭头光标多边形（相对箭尖，y 向下）：经典指针 + 尾部缺口。
@@ -1020,7 +1389,13 @@ fn draw_reticle(x: f32, y: f32, ring: Color) {
 /// RA 风格**自绘光标**（系统光标已由 `show_mouse(false)` 隐藏）：
 /// 空/选择 = 白箭头；有选择点地 = **绿色靶心**（移动）；悬停敌方 = **红色靶心**
 /// （攻击）；放置模式 = 黄色箭头（放置）。
-pub fn draw_custom_cursor(obs: Option<&Observation>, rules: &Ruleset, ui: &crate::input::UiState) {
+pub fn draw_custom_cursor(
+    obs: Option<&Observation>,
+    rules: &Ruleset,
+    map: &MapData,
+    ore: &[u32],
+    ui: &crate::input::UiState,
+) {
     let (mx, my) = mouse_position();
     if mx <= 0.5 && my <= 0.5 {
         return;
@@ -1031,7 +1406,7 @@ pub fn draw_custom_cursor(obs: Option<&Observation>, rules: &Ruleset, ui: &crate
     let attack = enemy && !ui.spectator && !placing && !ui.selection.is_empty() && !ui_hover;
     let move_ready = !ui.spectator && !placing && !ui.selection.is_empty() && !ui_hover;
     // 矿车 + 指向有矿的格 → 「去这里采矿」（琥珀色靶心）
-    let mine = move_ready && !enemy && selection_has_miner(obs, rules, ui) && hover_ore(obs, ui);
+    let mine = move_ready && !enemy && selection_has_miner(obs, rules, ui) && hover_ore(map, ore, ui);
     if attack {
         draw_reticle(mx, my, Color::new(0.94, 0.22, 0.22, 0.98));
     } else if mine {
@@ -1055,31 +1430,46 @@ pub fn draw_custom_cursor(obs: Option<&Observation>, rules: &Ruleset, ui: &crate
 /// 可选的游戏倍速（千分比）：0.5× / 1× / 1.5× / 2× / 3×。
 pub const SPEED_STEPS: [u64; 5] = [500, 1000, 1500, 2000, 3000];
 
-/// 侧栏底部「设置」按钮矩形。
-pub fn settings_button_rect() -> (f32, f32, f32, f32) {
-    let (sw, sh) = (screen_width(), screen_height());
+/// 侧栏底部「设置」按钮矩形（按给定屏幕尺寸）。
+pub fn settings_button_rect_for(screen: (f32, f32)) -> (f32, f32, f32, f32) {
+    let (sw, sh) = screen;
     (sw - SIDEBAR_W + 12.0, sh - 46.0, SIDEBAR_W - 24.0, 28.0)
 }
 
-/// 设置面板矩形（居中于游戏区，不压侧栏）。
-pub fn settings_panel_rect() -> (f32, f32, f32, f32) {
-    let (sw, sh) = (screen_width(), screen_height());
+/// 侧栏底部「设置」按钮矩形。
+pub fn settings_button_rect() -> (f32, f32, f32, f32) {
+    settings_button_rect_for((screen_width(), screen_height()))
+}
+
+/// 设置面板矩形（按给定屏幕尺寸；纯函数便于命中判定单测）。
+pub fn settings_panel_rect_for(screen: (f32, f32)) -> (f32, f32, f32, f32) {
+    let (sw, sh) = screen;
     let (w, h) = (400.0f32, 340.0f32);
     ((sw - SIDEBAR_W - w) / 2.0, (sh - h) / 2.0, w, h)
 }
 
-/// 设置面板页签：`(页号, 矩形)`（0 = 游戏 / 1 = 音频）。
-pub fn settings_tab_rects() -> [(usize, (f32, f32, f32, f32)); 2] {
-    let (px, py, _pw, _ph) = settings_panel_rect();
+/// 设置面板矩形（居中于游戏区，不压侧栏）。
+pub fn settings_panel_rect() -> (f32, f32, f32, f32) {
+    settings_panel_rect_for((screen_width(), screen_height()))
+}
+
+/// 设置面板页签（按给定屏幕尺寸）：`(页号, 矩形)`（0 = 游戏 / 1 = 音频）。
+pub fn settings_tab_rects_for(screen: (f32, f32)) -> [(usize, (f32, f32, f32, f32)); 2] {
+    let (px, py, _pw, _ph) = settings_panel_rect_for(screen);
     [
         (0, (px + 16.0, py + 12.0, 88.0, 28.0)),
         (1, (px + 110.0, py + 12.0, 88.0, 28.0)),
     ]
 }
 
-/// 倍速按钮矩形（与绘制共用同一套布局）。
-pub fn speed_button_rects() -> [(u64, (f32, f32, f32, f32)); 5] {
-    let (px, py, pw, _ph) = settings_panel_rect();
+/// 设置面板页签：`(页号, 矩形)`（0 = 游戏 / 1 = 音频）。
+pub fn settings_tab_rects() -> [(usize, (f32, f32, f32, f32)); 2] {
+    settings_tab_rects_for((screen_width(), screen_height()))
+}
+
+/// 倍速按钮矩形（按给定屏幕尺寸；与绘制共用同一套布局）。
+pub fn speed_button_rects_for(screen: (f32, f32)) -> [(u64, (f32, f32, f32, f32)); 5] {
+    let (px, py, pw, _ph) = settings_panel_rect_for(screen);
     let bw = (pw - 32.0 - 4.0 * 8.0) / 5.0;
     let mut out = [(0u64, (0.0, 0.0, 0.0, 0.0)); 5];
     for (i, p) in SPEED_STEPS.iter().enumerate() {
@@ -1087,6 +1477,11 @@ pub fn speed_button_rects() -> [(u64, (f32, f32, f32, f32)); 5] {
         out[i] = (*p, (bx, py + 92.0, bw, 40.0));
     }
     out
+}
+
+/// 倍速按钮矩形（与绘制共用同一套布局）。
+pub fn speed_button_rects() -> [(u64, (f32, f32, f32, f32)); 5] {
+    speed_button_rects_for((screen_width(), screen_height()))
 }
 
 fn speed_label(permille: u64) -> String {
@@ -1101,22 +1496,19 @@ fn speed_label(permille: u64) -> String {
 pub const ZOOM_STEPS: [f32; 4] = [32.0, 48.0, 64.0, 80.0];
 
 fn zoom_label(i: usize, zh: bool) -> &'static str {
-    match (i, zh) {
-        (0, true) => "远",
-        (0, false) => "FAR",
-        (1, true) => "标准",
-        (1, false) => "STD",
-        (2, true) => "近",
-        (2, false) => "NEAR",
-        (3, true) => "很近",
-        (3, false) => "CLOSE",
-        _ => "",
+    let lang = Lang::from_zh(zh);
+    match i {
+        0 => l10n::ui(lang, "zoom_far"),
+        1 => l10n::ui(lang, "zoom_std"),
+        2 => l10n::ui(lang, "zoom_near"),
+        3 => l10n::ui(lang, "zoom_close"),
+        _ => l10n::ui(lang, "zoom_close"),
     }
 }
 
-/// 缩放按钮矩形（与绘制共用）。
-pub fn zoom_button_rects() -> [(f32, (f32, f32, f32, f32)); 4] {
-    let (px, py, _pw, _ph) = settings_panel_rect();
+/// 缩放按钮矩形（按给定屏幕尺寸；与绘制共用）。
+pub fn zoom_button_rects_for(screen: (f32, f32)) -> [(f32, (f32, f32, f32, f32)); 4] {
+    let (px, py, _pw, _ph) = settings_panel_rect_for(screen);
     let mut out = [(0.0f32, (0.0, 0.0, 0.0, 0.0)); 4];
     for (i, z) in ZOOM_STEPS.iter().enumerate() {
         out[i] = (*z, (px + 16.0 + i as f32 * 92.0, py + 176.0, 84.0, 40.0));
@@ -1124,15 +1516,25 @@ pub fn zoom_button_rects() -> [(f32, (f32, f32, f32, f32)); 4] {
     out
 }
 
-/// 设置面板里的「退出游戏」按钮矩形（二次确认才真的退）。
-pub fn quit_button_rect() -> (f32, f32, f32, f32) {
-    let (px, py, _pw, _ph) = settings_panel_rect();
+/// 缩放按钮矩形（与绘制共用）。
+pub fn zoom_button_rects() -> [(f32, (f32, f32, f32, f32)); 4] {
+    zoom_button_rects_for((screen_width(), screen_height()))
+}
+
+/// 设置面板里的「退出游戏」按钮矩形（按给定屏幕尺寸；二次确认才真的退）。
+pub fn quit_button_rect_for(screen: (f32, f32)) -> (f32, f32, f32, f32) {
+    let (px, py, _pw, _ph) = settings_panel_rect_for(screen);
     (px + 16.0, py + 262.0, 240.0, 36.0)
 }
 
-/// 音频页三个开关：`(序号, 矩形)`（0 总音效 / 1 建造音 / 2 EVA 播报）。
-pub fn audio_toggle_rects() -> [(usize, (f32, f32, f32, f32)); 3] {
-    let (px, py, _pw, _ph) = settings_panel_rect();
+/// 设置面板里的「退出游戏」按钮矩形（二次确认才真的退）。
+pub fn quit_button_rect() -> (f32, f32, f32, f32) {
+    quit_button_rect_for((screen_width(), screen_height()))
+}
+
+/// 音频页三个开关（按给定屏幕尺寸）：`(序号, 矩形)`（0 总音效 / 1 建造音 / 2 EVA 播报）。
+pub fn audio_toggle_rects_for(screen: (f32, f32)) -> [(usize, (f32, f32, f32, f32)); 3] {
+    let (px, py, _pw, _ph) = settings_panel_rect_for(screen);
     let x = px + 268.0;
     [
         (0, (x, py + 64.0, 116.0, 30.0)),
@@ -1141,11 +1543,16 @@ pub fn audio_toggle_rects() -> [(usize, (f32, f32, f32, f32)); 3] {
     ]
 }
 
+/// 音频页三个开关：`(序号, 矩形)`（0 总音效 / 1 建造音 / 2 EVA 播报）。
+pub fn audio_toggle_rects() -> [(usize, (f32, f32, f32, f32)); 3] {
+    audio_toggle_rects_for((screen_width(), screen_height()))
+}
+
 /// 侧栏底部「设置 / 游戏速度」按钮。
 pub fn draw_settings_button(open: bool, lang: Lang, font: Option<&Font>) {
     let (x, y, w, h) = settings_button_rect();
     panel(x, y, w, h, if open { 0x2a323c } else { PANEL }, !open);
-    let label = if lang.zh() { "设置 · 游戏速度  [F2]" } else { "SETTINGS · GAME SPEED [F2]" };
+    let label = l10n::ui(lang, "settings_button");
     let dim = l10n::measure(font, label, 13.0);
     l10n::text(
         font,
@@ -1174,13 +1581,7 @@ fn toggle_button(
         0x1b2126
     };
     panel(r.0, r.1, r.2, r.3, fill, !on);
-    let label = if on {
-        if lang.zh() { "开" } else { "ON" }
-    } else if lang.zh() {
-        "关"
-    } else {
-        "OFF"
-    };
+    let label = l10n::ui(lang, if on { "on" } else { "off" });
     let dim = l10n::measure(font, label, 15.0);
     l10n::text(
         font,
@@ -1216,13 +1617,7 @@ pub fn draw_settings_panel(ui: &crate::input::UiState, lang: Lang, font: Option<
     for (i, (px_, py_, pw_, ph_)) in settings_tab_rects().iter().map(|(i, r)| (*i, *r)).collect::<Vec<_>>() {
         let active = ui.settings_page == i;
         panel(px_, py_, pw_, ph_, if active { 0x2a323c } else { 0x14181c }, !active);
-        let label = if i == 0 {
-            if lang.zh() { "游戏" } else { "GAME" }
-        } else if lang.zh() {
-            "音频"
-        } else {
-            "AUDIO"
-        };
+        let label = l10n::ui(lang, if i == 0 { "tab_game" } else { "tab_audio" });
         let dim = l10n::measure(font, label, 15.0);
         l10n::text(
             font,
@@ -1241,7 +1636,7 @@ pub fn draw_settings_panel(ui: &crate::input::UiState, lang: Lang, font: Option<
         // ---- 游戏页 ----
         l10n::text(
             font,
-            if lang.zh() { "游戏速度" } else { "GAME SPEED" },
+            l10n::ui(lang, "game_speed"),
             px + 16.0,
             py + 62.0,
             15.0,
@@ -1275,7 +1670,7 @@ pub fn draw_settings_panel(ui: &crate::input::UiState, lang: Lang, font: Option<
         // 缩放行（滚轮缩放已关闭，统一在这里调）
         l10n::text(
             font,
-            if lang.zh() { "缩放" } else { "ZOOM" },
+            l10n::ui(lang, "zoom"),
             px + 16.0,
             py + 150.0,
             15.0,
@@ -1306,11 +1701,7 @@ pub fn draw_settings_panel(ui: &crate::input::UiState, lang: Lang, font: Option<
                 draw_rectangle_lines(bx, by, bw, bh, 2.0, c(0x5ac86e));
             }
         }
-        let hint = if lang.zh() {
-            "更快 = 生产 / 移动 / 战斗整体按倍数推进（全场同一倍速）"
-        } else {
-            "Faster = production / movement / combat all advance faster"
-        };
+        let hint = l10n::ui(lang, "speed_hint_ui");
         l10n::text(font, hint, px + 16.0, py + 240.0, 12.5, c(TEXT_DIM));
 
         // 退出游戏（二次确认，防误触）
@@ -1324,13 +1715,7 @@ pub fn draw_settings_panel(ui: &crate::input::UiState, lang: Lang, font: Option<
             if ui.quit_armed { 2.0 } else { 1.0 },
             Color::new(0.75, 0.35, 0.35, 0.95),
         );
-        let qlabel = if ui.quit_armed {
-            if lang.zh() { "再次点击确认退出" } else { "CLICK AGAIN TO QUIT" }
-        } else if lang.zh() {
-            "退出游戏"
-        } else {
-            "QUIT GAME"
-        };
+        let qlabel = l10n::ui(lang, if ui.quit_armed { "quit_confirm" } else { "quit_game" });
         let qdim = l10n::measure(font, qlabel, 16.0);
         l10n::text(
             font,
@@ -1343,12 +1728,9 @@ pub fn draw_settings_panel(ui: &crate::input::UiState, lang: Lang, font: Option<
     } else {
         // ---- 音频页 ----
         let rows = [
-            (if lang.zh() { "总音效" } else { "MASTER SFX" }, ui.audio_master),
-            (
-                if lang.zh() { "建造音效（默认关）" } else { "BUILD SFX (default off)" },
-                ui.audio_build,
-            ),
-            (if lang.zh() { "EVA 播报" } else { "EVA VOICE" }, ui.audio_eva),
+            (l10n::ui(lang, "master_sfx"), ui.audio_master),
+            (l10n::ui(lang, "build_sfx"), ui.audio_build),
+            (l10n::ui(lang, "eva_voice"), ui.audio_eva),
         ];
         for (i, (label, on)) in rows.iter().enumerate() {
             let y = py + 64.0 + i as f32 * 52.0;
@@ -1357,26 +1739,18 @@ pub fn draw_settings_panel(ui: &crate::input::UiState, lang: Lang, font: Option<
                 toggle_button(font, r, *on, lang, mx, my);
             }
         }
-        let hint = if lang.zh() {
-            "改动立即生效；建造音默认关闭（生产推进时不再播提示音）"
-        } else {
-            "changes apply immediately; build sound is off by default"
-        };
+        let hint = l10n::ui(lang, "audio_hint");
         l10n::text(font, hint, px + 16.0, py + 232.0, 12.5, c(TEXT_DIM));
     }
 
-    let close = if lang.zh() {
-        "点击框外 / F2 / Esc 关闭"
-    } else {
-        "click outside / F2 / Esc to close"
-    };
+    let close = l10n::ui(lang, "settings_close_hint");
     l10n::text(font, close, px + 16.0, py + ph - 14.0, 12.5, c(TEXT_DIM));
 }
 
 // ---- 命中测试（输入层用；与绘制共用同一套布局常量）----------------------
 
-pub fn tab_rects() -> [(f32, f32, f32, f32); 3] {
-    let x = screen_width() - SIDEBAR_W;
+pub fn tab_rects_for(screen: (f32, f32)) -> [(f32, f32, f32, f32); 3] {
+    let x = screen.0 - SIDEBAR_W;
     let ty = 12.0 + RADAR + 12.0;
     let tw = (SIDEBAR_W - 16.0) / 3.0;
     [
@@ -1386,13 +1760,27 @@ pub fn tab_rects() -> [(f32, f32, f32, f32); 3] {
     ]
 }
 
-pub fn radar_rect() -> (f32, f32, f32, f32) {
-    let x = screen_width() - SIDEBAR_W;
+#[allow(dead_code)]
+pub fn tab_rects() -> [(f32, f32, f32, f32); 3] {
+    tab_rects_for((screen_width(), screen_height()))
+}
+
+pub fn radar_rect_for(screen: (f32, f32)) -> (f32, f32, f32, f32) {
+    let x = screen.0 - SIDEBAR_W;
     (x + (SIDEBAR_W - RADAR) / 2.0, 12.0, RADAR, RADAR)
 }
 
-pub fn icon_rects(rules: &Ruleset, active_tab: usize) -> Vec<(u32, (f32, f32, f32, f32))> {
-    let x = screen_width() - SIDEBAR_W;
+#[allow(dead_code)]
+pub fn radar_rect() -> (f32, f32, f32, f32) {
+    radar_rect_for((screen_width(), screen_height()))
+}
+
+pub fn icon_rects_for(
+    screen: (f32, f32),
+    rules: &Ruleset,
+    active_tab: usize,
+) -> Vec<(u32, (f32, f32, f32, f32))> {
+    let x = screen.0 - SIDEBAR_W;
     let gy0 = 12.0 + RADAR + 12.0 + 32.0;
     let mut out = Vec::new();
     let mut idx = 0usize;
@@ -1409,6 +1797,11 @@ pub fn icon_rects(rules: &Ruleset, active_tab: usize) -> Vec<(u32, (f32, f32, f3
         idx += 1;
     }
     out
+}
+
+#[allow(dead_code)]
+pub fn icon_rects(rules: &Ruleset, active_tab: usize) -> Vec<(u32, (f32, f32, f32, f32))> {
+    icon_rects_for((screen_width(), screen_height()), rules, active_tab)
 }
 
 #[cfg(test)]
@@ -1457,6 +1850,28 @@ mod tests {
         assert_eq!(b.len(), AI_PANEL_CAP);
         assert_eq!(b.front().unwrap(), "10");
         assert_eq!(b.back().unwrap(), &(AI_PANEL_CAP + 9).to_string());
+    }
+
+    #[test]
+    fn test_push_ai_line_wraps_on_enqueue() {
+        let mut b = std::collections::VecDeque::new();
+        push_ai_line(&mut b, "x".repeat(AI_PANEL_COLS * 2 + 5));
+        assert_eq!(b.len(), 3, "入队即折成 3 条显示行");
+        assert_eq!(ai_panel_row_count(&b), 3);
+        assert!(b.iter().all(|r| r.chars().count() <= AI_PANEL_COLS));
+    }
+
+    #[test]
+    fn test_ai_panel_rewrap_on_width_change() {
+        let mut b = std::collections::VecDeque::new();
+        push_ai_line(&mut b, "a".repeat(60));
+        assert_eq!(ai_panel_row_count(&b), 2, "48 + 12 两行");
+        rewrap_ai_rows(&mut b, 16);
+        assert_eq!(ai_panel_row_count(&b), 4, "60 字符按 16 列重折为 4 行");
+        assert!(b.iter().all(|r| r.chars().count() <= 16));
+        assert_eq!(b.front().unwrap().len(), 16);
+        // 宽度变化不影响已淘汰计数之外的正常推进
+        assert_eq!(ai_dropped_rows(&b), 0);
     }
 
     #[test]
@@ -1634,6 +2049,7 @@ mod tests {
             production: vec![],
             pending_placement: vec![],
             ore: vec![],
+            ore_tick: 0,
             spectator_economy: None,
             end_state: None,
             delta: None,
@@ -1689,23 +2105,23 @@ mod tests {
         let r = rules();
         let building = obs(vec![conyard(Some(ConstructionView { progress: 3, total: 100 }))]);
         assert_eq!(
-            can_enqueue(Some(&building), &r, 0, BARRACKS),
+            can_enqueue(Lang::Zh, Some(&building), &r, 0, BARRACKS),
             (false, "建造厂施工中"),
             "施工中的建造厂不能作为生产前置"
         );
         assert_eq!(
-            can_enqueue(Some(&building), &r, 0, POWER),
+            can_enqueue(Lang::Zh, Some(&building), &r, 0, POWER),
             (false, "建造厂施工中")
         );
 
         let ready = obs(vec![conyard(None)]);
-        assert_eq!(can_enqueue(Some(&ready), &r, 0, BARRACKS), (true, ""));
-        assert_eq!(can_enqueue(Some(&ready), &r, 0, POWER), (true, ""));
+        assert_eq!(can_enqueue(Lang::Zh, Some(&ready), &r, 0, BARRACKS), (true, ""));
+        assert_eq!(can_enqueue(Lang::Zh, Some(&ready), &r, 0, POWER), (true, ""));
 
         // 无建造厂 → 仍是「缺少生产建筑」（与施工中区分开）
         let none = obs(vec![]);
         assert_eq!(
-            can_enqueue(Some(&none), &r, 0, BARRACKS),
+            can_enqueue(Lang::Zh, Some(&none), &r, 0, BARRACKS),
             (false, "缺少生产建筑")
         );
     }
@@ -1716,8 +2132,8 @@ mod tests {
         let r = rules();
         let mut o = obs(vec![conyard(None), unit(BARRACKS)]);
         o.economy.funds = 0;
-        assert_eq!(can_enqueue(Some(&o), &r, 0, BARRACKS), (true, ""), "0 元也能造建筑");
-        assert_eq!(can_enqueue(Some(&o), &r, 0, INFANTRY), (true, ""), "0 元也能训步兵");
+        assert_eq!(can_enqueue(Lang::Zh, Some(&o), &r, 0, BARRACKS), (true, ""), "0 元也能造建筑");
+        assert_eq!(can_enqueue(Lang::Zh, Some(&o), &r, 0, INFANTRY), (true, ""), "0 元也能训步兵");
         o.production = (0..100)
             .map(|_| protocol::QueueItemView {
                 item: INFANTRY,
@@ -1727,10 +2143,160 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            can_enqueue(Some(&o), &r, 0, INFANTRY),
+            can_enqueue(Lang::Zh, Some(&o), &r, 0, INFANTRY),
             (false, "队列已满"),
             "同类别 100 条封顶"
         );
-        assert_eq!(can_enqueue(Some(&o), &r, 0, BARRACKS), (true, ""), "建筑不受单位队列上限影响");
+        assert_eq!(can_enqueue(Lang::Zh, Some(&o), &r, 0, BARRACKS), (true, ""), "建筑不受单位队列上限影响");
+    }
+
+
+    // ---- P4 C1：HUD 命中唯一判定 ----
+
+    #[test]
+    fn test_hud_hit_covers_sidebar() {
+        let screen = (1280.0, 720.0);
+        let l = HudLayout::default();
+        assert!(hud_hit(screen, (1280.0 - 100.0, 600.0), &l));
+        assert!(hud_hit(screen, (1280.0 - 10.0, 700.0), &l));
+    }
+
+    #[test]
+    fn test_hud_hit_covers_selection_panel() {
+        let screen = (1280.0, 720.0);
+        let l = HudLayout::default();
+        assert!(hud_hit(screen, (100.0, 650.0), &l));
+    }
+
+    #[test]
+    fn test_hud_hit_world_center_false() {
+        let screen = (1280.0, 720.0);
+        let l = HudLayout::default();
+        assert!(!hud_hit(screen, (640.0, 360.0), &l));
+    }
+
+    #[test]
+    fn test_hud_hit_ai_panel_only_in_llm_mode() {
+        let screen = (1280.0, 720.0);
+        let pt = (20.0, 20.0);
+        let none = HudLayout { ai_panel: None, ..Default::default() };
+        let some = HudLayout { ai_panel: Some(ai_panel_rect(720.0)), ..Default::default() };
+        assert!(!hud_hit(screen, pt, &none));
+        assert!(hud_hit(screen, pt, &some));
+    }
+
+    // ---- P4 C6：AI 面板锚点全局行号 ----
+
+    #[test]
+    fn test_ai_panel_anchor_stable_after_eviction() {
+        let mut b = std::collections::VecDeque::new();
+        for i in 0..600 {
+            push_ai_line(&mut b, format!("{i}"));
+        }
+        let visible = 10usize;
+        let dropped = ai_dropped_rows(&b);
+        assert_eq!(b.len(), AI_PANEL_CAP);
+        assert_eq!(dropped, 88, "600 行只留 512 行 → 淘汰 88 行");
+        // 视图钉在全局第 300 行（首行 = 300）：底部全局行号 = 300 + visible。
+        let end_global = Some(300 + visible);
+        for i in 600..610 {
+            push_ai_line(&mut b, format!("{i}"));
+        }
+        let dropped2 = ai_dropped_rows(&b);
+        assert_eq!(dropped2, 98);
+        let local_rows2 = ai_panel_row_count(&b);
+        let local_end = ai_local_view(end_global, dropped2, local_rows2, visible).expect("仍钉在历史");
+        let rows: Vec<String> = b
+            .iter()
+            .flat_map(|l| wrap_for_panel(l, AI_PANEL_COLS))
+            .collect();
+        let start = local_end - visible;
+        assert_eq!(rows[start], "300", "新消息到来后视图首行仍是不漂移的全局第 300 行");
+    }
+
+    #[test]
+    fn test_ai_panel_anchor_clamps_when_evicted() {
+        let mut b = std::collections::VecDeque::new();
+        for i in 0..600 {
+            push_ai_line(&mut b, format!("{i}"));
+        }
+        let visible = 10usize;
+        let dropped = ai_dropped_rows(&b);
+        let local_rows = ai_panel_row_count(&b);
+        // 钉在已被淘汰的全局第 50 行（底部全局行号 = 60）。
+        let local_end = ai_local_view(Some(60), dropped, local_rows, visible).expect("钳到最旧");
+        let rows: Vec<&String> = b.iter().collect();
+        let start = local_end - visible;
+        assert_eq!(rows[start], "88", "被淘汰锚点钳到当前最旧一行");
+    }
+
+    #[test]
+    fn test_ai_panel_follow_mode_unchanged() {
+        let mut b = std::collections::VecDeque::new();
+        for i in 0..20 {
+            push_ai_line(&mut b, format!("{i}"));
+        }
+        let visible = 10usize;
+        let dropped = ai_dropped_rows(&b);
+        let local_rows = ai_panel_row_count(&b);
+        assert_eq!(ai_local_view(None, dropped, local_rows, visible), None);
+        let rows: Vec<&String> = b.iter().collect();
+        assert_eq!(rows[local_rows - visible], "10", "跟随最新显示最后一屏");
+        push_ai_line(&mut b, "20".to_string());
+        assert_eq!(ai_local_view(None, ai_dropped_rows(&b), ai_panel_row_count(&b), visible), None);
+        assert_eq!(ai_global_view(None, 5), None);
+    }
+
+    // ---- P4 C7 / P1 E5：入队判定与引擎同口径 ----
+
+    #[test]
+    fn test_can_enqueue_matches_engine_queue_cap() {
+        let r = rules();
+        let cap = engine::MAX_QUEUE_PER_CATEGORY;
+        assert_eq!(cap, r.max_queue_per_category);
+        let mut o = obs(vec![conyard(None), unit(BARRACKS)]);
+        let mk = |n: usize| -> Vec<protocol::QueueItemView> {
+            (0..n)
+                .map(|_| protocol::QueueItemView {
+                    item: INFANTRY,
+                    category: ProductionCategory::Infantry,
+                    progress: 0,
+                    total: 1,
+                })
+                .collect()
+        };
+        o.production = mk(cap - 1);
+        assert_eq!(can_enqueue(Lang::Zh, Some(&o), &r, 0, INFANTRY), (true, ""), "cap-1 仍可点");
+        o.production = mk(cap);
+        assert_eq!(
+            can_enqueue(Lang::Zh, Some(&o), &r, 0, INFANTRY),
+            (false, "队列已满"),
+            "达到规则表上限时置灰"
+        );
+        // 读取规则表字段而非写死 100。
+        let mut r2 = rules();
+        r2.max_queue_per_category = 2;
+        o.production = mk(2);
+        assert_eq!(
+            can_enqueue(Lang::Zh, Some(&o), &r2, 0, INFANTRY),
+            (false, "队列已满")
+        );
+        o.production = mk(1);
+        assert_eq!(can_enqueue(Lang::Zh, Some(&o), &r2, 0, INFANTRY), (true, ""));
+    }
+
+    #[test]
+    fn test_can_enqueue_building_disabled_while_pending() {
+        let r = rules();
+        let mut o = obs(vec![conyard(None)]);
+        // 待放置的兵营占住建筑槽 → 其他建筑（哪怕不同 kind）也置灰。
+        o.pending_placement = vec![BARRACKS];
+        assert_eq!(
+            can_enqueue(Lang::Zh, Some(&o), &r, 0, POWER),
+            (false, "已在建造"),
+            "任意 pending 建筑都占用建筑单槽（P1 E5）"
+        );
+        o.pending_placement = vec![];
+        assert_eq!(can_enqueue(Lang::Zh, Some(&o), &r, 0, POWER), (true, ""));
     }
 }

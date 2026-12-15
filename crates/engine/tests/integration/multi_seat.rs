@@ -1,11 +1,13 @@
 //! 多席位引擎接线：逐席淘汰、指令闸门、观察面字段。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use engine::hash::{hash_state_with_verdict, VerdictView};
 use engine::{
-    CommandKind, DeployState, Engine, EngineConfig, Entity, EntityId, Fixed, GridPos, ItemCategory,
-    ItemId, MapData, MoveIntegrator, PlayerCommand, PlayerId, PlayerState, Role, RngState, Ruleset,
-    Session, TeamAssignment, WorldState, COORD_SCALE,
+    hash_state, CommandKind, DeployState, Engine, EngineConfig, Entity, EntityId, Fixed, GridPos,
+    ItemCategory, ItemId, MapData, MoveIntegrator, PlayerCommand, PlayerId, PlayerResult,
+    PlayerState, Reason, Role, RngState, Ruleset, Session, TeamAssignment, Verdict, WorldState,
+    COORD_SCALE,
 };
 
 const FIRST_TOML: &str = include_str!("../../../../data/factions/first.toml");
@@ -55,7 +57,7 @@ fn world(seats: u8, entities: Vec<Entity>) -> WorldState {
         players: (0..seats).map(|p| (p, PlayerState { funds: 10_000 })).collect(),
         queues: BTreeMap::new(),
         entities: entities.into_iter().map(|e| (e.id, e)).collect(),
-        map: engine::MapState { w: 32, h: 32, cells: vec![1; 32 * 32], ore_amounts: BTreeMap::new() },
+        map: engine::MapState::new(32, 32, vec![1; 32 * 32], BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 100,
@@ -163,7 +165,7 @@ fn test_perf_five_seats_250_units() {
     }
     let mut w = world(seats, entities);
     // 128×128 开阔图（比 32×32 更接近 5 席真实寻路成本）。
-    w.map = engine::MapState { w: 128, h: 128, cells: vec![1; 128 * 128], ore_amounts: BTreeMap::new() };
+    w.map = engine::MapState::new(128, 128, vec![1; 128 * 128], BTreeMap::new());
     let map = {
         let n = 128 * 128;
         MapData { w: 128, h: 128, walk: vec![1; n], build: vec![1; n], ore: vec![0; n], ore_regen_per_tick: 0, initial: Vec::new() }
@@ -225,6 +227,97 @@ fn test_perf_five_seats_250_units() {
     let p95 = samples[(samples.len() * 95) / 100];
     println!("perf 5x250: p50={:.2}ms p95={p95:.2}ms max={:.2}ms", samples[samples.len() / 2], samples[samples.len() - 1]);
     assert!(p95 < 25.0, "5 席 250 单位 p95 必须 < 25ms，实际 {p95:.2}ms");
+}
+
+// ===========================================================================
+// E8（审查 D1）：败因集合入状态哈希
+// ===========================================================================
+
+/// 相同 5 席世界：A 席位 0 提交 Resign，B 不提交 → 哈希不同。
+#[test]
+fn test_hash_covers_resigned_set() {
+    let make = || engine(world(5, vec![mcv(1, 0), mcv(2, 1), mcv(3, 2), mcv(4, 3), mcv(5, 4)]), TeamAssignment::ffa(5));
+    let mut a = make();
+    let mut b = make();
+    let s0 = Session::human_player(0);
+    a.attach_session(s0.clone());
+    a.submit(&s0, PlayerCommand { player: 0, seq: 1, tick: 0, kind: CommandKind::Resign })
+        .expect("Resign 应入队");
+    a.step();
+    b.step();
+    assert_ne!(a.state_hash(), b.state_hash(), "resigned 集合必须影响哈希");
+    // 隔离验证：同一世界只改 resigned 集合，哈希必变。
+    let empty_set = BTreeSet::new();
+    let empty_map = BTreeMap::new();
+    let resigned: BTreeSet<PlayerId> = BTreeSet::from([0]);
+    let v_a = VerdictView { resigned: &resigned, disconnected: &empty_set, eliminated: &empty_map };
+    let v_b = VerdictView { resigned: &empty_set, disconnected: &empty_set, eliminated: &empty_map };
+    assert_ne!(
+        hash_state_with_verdict(b.world(), &v_a),
+        hash_state_with_verdict(b.world(), &v_b),
+        "仅 resigned 集合不同 → 哈希必须不同"
+    );
+}
+
+/// 相同 5 席世界：A mark_disconnected(0)，B 不标记 → 哈希不同。
+#[test]
+fn test_hash_covers_disconnected_set() {
+    let make = || engine(world(5, vec![mcv(1, 0), mcv(2, 1), mcv(3, 2), mcv(4, 3), mcv(5, 4)]), TeamAssignment::ffa(5));
+    let mut a = make();
+    let mut b = make();
+    a.mark_disconnected(0);
+    a.step();
+    b.step();
+    assert_ne!(a.state_hash(), b.state_hash(), "disconnected 集合必须影响哈希");
+    let empty_set = BTreeSet::new();
+    let empty_map = BTreeMap::new();
+    let disconnected: BTreeSet<PlayerId> = BTreeSet::from([0]);
+    let v_a = VerdictView { resigned: &empty_set, disconnected: &disconnected, eliminated: &empty_map };
+    let v_b = VerdictView { resigned: &empty_set, disconnected: &empty_set, eliminated: &empty_map };
+    assert_ne!(
+        hash_state_with_verdict(b.world(), &v_a),
+        hash_state_with_verdict(b.world(), &v_b),
+        "仅 disconnected 集合不同 → 哈希必须不同"
+    );
+}
+
+/// A 中席位 0 只剩步兵（下一 tick 出局）；step 后哈希不同且 eliminated 含 0。
+#[test]
+fn test_hash_covers_eliminated_map() {
+    let mut a = engine(
+        world(5, vec![infantry(1, 0), mcv(2, 1), mcv(3, 2), mcv(4, 3), mcv(5, 4)]),
+        TeamAssignment::ffa(5),
+    );
+    let mut b = engine(world(5, vec![mcv(1, 0), mcv(2, 1), mcv(3, 2), mcv(4, 3), mcv(5, 4)]), TeamAssignment::ffa(5));
+    a.step();
+    b.step();
+    assert!(a.eliminated().contains_key(&0), "席位 0 应出局");
+    assert_ne!(a.state_hash(), b.state_hash(), "eliminated 集合必须影响哈希");
+    let empty_set = BTreeSet::new();
+    let mut eliminated = BTreeMap::new();
+    eliminated.insert(0, (0u64, PlayerResult { verdict: Verdict::Lose, reason: Reason::Rout }));
+    let v_a = VerdictView { resigned: &empty_set, disconnected: &empty_set, eliminated: &eliminated };
+    let empty_map = BTreeMap::new();
+    let v_b = VerdictView { resigned: &empty_set, disconnected: &empty_set, eliminated: &empty_map };
+    assert_ne!(
+        hash_state_with_verdict(b.world(), &v_a),
+        hash_state_with_verdict(b.world(), &v_b),
+        "仅 eliminated 不同 → 哈希必须不同"
+    );
+}
+
+/// 无败因的相同引擎逐 tick 哈希相同；世界级 hash_state 仍可用且一致。
+#[test]
+fn test_engine_hash_is_reproducible_without_verdicts() {
+    let make = || engine(world(5, vec![mcv(1, 0), mcv(2, 1), mcv(3, 2), mcv(4, 3), mcv(5, 4)]), TeamAssignment::ffa(5));
+    let mut a = make();
+    let mut b = make();
+    for t in 0..5 {
+        a.step();
+        b.step();
+        assert_eq!(a.state_hash(), b.state_hash(), "tick {t} 引擎哈希一致");
+        assert_eq!(hash_state(a.world()), hash_state(b.world()), "tick {t} 世界级哈希仍可用且一致");
+    }
 }
 
 /// 5 席 FFA 在软超时到达时必须出终局（不是跑到 --ticks 无 end_state）。

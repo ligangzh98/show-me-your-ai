@@ -247,8 +247,11 @@ pub fn run_headless(
     rules: Ruleset,
     teams: TeamAssignment,
 ) -> Result<RunSummary, HostError> {
-    let mut engine = Engine::new_with_teams(cfg, seed, map.clone(), rules.clone(), teams.clone())
-        .map_err(HostError::Init)?;
+    // PF6：宿主路径不保留整局账本（只留最后一条；全量由落盘日志承担）。
+    let host_cfg = EngineConfig { keep_applied_log: false, ..cfg };
+    let mut engine =
+        Engine::new_with_teams(host_cfg, seed, map.clone(), rules.clone(), teams.clone())
+            .map_err(HostError::Init)?;
     let meta = game_meta(seed, &cfg, &map, &rules, &teams);
     let mut log =
         CommandLog::create(log_path, &meta).map_err(|e| HostError::Log(LogError::Io(e)))?;
@@ -288,7 +291,7 @@ pub fn run_headless(
         for (session, _) in &seats {
             let _ = push_frame(&engine, session);
         }
-        let rec = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
+        let rec = engine.last_tick_record().expect("step() 必归档一条 TickRecord");
         log.append_tick(rec).map_err(|e| HostError::Log(LogError::Io(e)))?;
         hashes.push(engine.state_hash());
         // 终局即提前收束（与 TCP 宿主同口径；日志/哈希只记实际跑过的 tick）。
@@ -296,6 +299,8 @@ pub fn run_headless(
             break;
         }
     }
+    // PF7：终局/收尾必 flush（即使未满 20 tick 批量窗口）。
+    log.flush().map_err(|e| HostError::Log(LogError::Io(e)))?;
     // 终局帧：最后一条观察携带 `EndState`（强制入队，避免背压丢帧）。
     if engine.end_state().is_some() {
         for (session, _) in &seats {

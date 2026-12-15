@@ -17,17 +17,21 @@
 
 mod art;
 mod audio;
+mod hud_input;
 mod input;
+mod launcher;
 mod l10n;
 mod menu;
+mod obs_cache;
+mod platform;
 mod render;
 mod sprites;
 mod sprites_meta;
 mod terrain;
 mod ui;
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -43,13 +47,13 @@ use engine::{
     ENGINE_VERSION,
 };
 use protocol::{
-    EndStateView, Handshake, Observation, OutcomeView, PlayerCommand, PlayerId, ReasonView, Role,
-    VerdictView, COORD_SCALE, HP_SCALE, MONEY_SCALE,
+    EndStateView, EntityView, Handshake, Observation, OutcomeView, PlayerCommand, PlayerId,
+    ReasonView, Role, VerdictView, COORD_SCALE, HP_SCALE, MONEY_SCALE,
 };
 
 mod llm;
 
-use input::{Camera, Ev, Facings, UiState, View};
+use input::{Camera, Ev, UiState, View};
 use render::Scene;
 
 /// 终局帧线格式 → 引擎 `EndState`（渲染层只读展示；客户端零模拟逻辑）。
@@ -81,49 +85,48 @@ fn end_from_wire(wire: &EndStateView) -> EndState {
     EndState { outcome, detail }
 }
 
-/// 「敌军来袭」的判定半径（格）：敌方作战单位进入己方任意实体这么近才播报。
-const THREAT_RADIUS: f32 = 8.0;
-
 /// 客户端配置（命令行）。
-struct Cfg {
+pub(crate) struct Cfg {
     /// TCP 宿主地址（`None` = `--embedded` 内嵌宿主）。
-    connect_addr: Option<String>,
+    pub(crate) connect_addr: Option<String>,
     /// 显式 `--embedded`（内嵌宿主）。
-    embedded: bool,
+    pub(crate) embedded: bool,
     /// 启动器菜单模式（无参数时的默认行为）。
-    menu: bool,
+    pub(crate) menu: bool,
     /// `--quick`：跳过菜单，用默认配置直接开局（第一张地图 / 官方 AI / 随机种子 / 1×）。
-    quick: bool,
+    pub(crate) quick: bool,
     /// 初始游戏速度（千分比）：启动器把它同时传给宿主 `--speed` 与 UI 显示。
-    initial_speed_permille: u64,
+    pub(crate) initial_speed_permille: u64,
     /// 地图 TOML（同数据根 `factions/first.toml` 装规则表）。
-    map: PathBuf,
+    pub(crate) map: PathBuf,
     /// 席位。
-    slot: PlayerId,
+    pub(crate) slot: PlayerId,
     /// 队伍映射（比赛配置；空 = 按地图席位数 FFA）。
-    teams: TeamAssignment,
+    pub(crate) teams: TeamAssignment,
     /// 旁观（只读）。
-    spectator: bool,
+    pub(crate) spectator: bool,
     /// 内嵌宿主种子。
-    seed: u64,
+    pub(crate) seed: u64,
     /// 内嵌宿主 echo 对手席位数。
-    echo_bots: u8,
+    pub(crate) echo_bots: u8,
     /// 冒烟自检脚本。
-    demo: bool,
+    pub(crate) demo: bool,
     /// 冒烟截图目录（`--shot-dir`：关键画面状态渲染到 RT 存 BMP；缺省关闭）。
-    shot_dir: Option<PathBuf>,
-    /// 精灵校验图目录（`--sprite-sheet`：把烘焙精灵画成一张接触表后退出）。
-    sprite_sheet: Option<PathBuf>,
+    pub(crate) shot_dir: Option<PathBuf>,
+    /// 冒烟基准模式（`--demo --bench`：固定时间线跑满 10 秒后打印帧时间统计）。
+    pub(crate) bench: bool,
+    /// 精灵校验图目录（`--sprite-sheet`：把烘焙精灵画成接触表后退出）。
+    pub(crate) sprite_sheet: Option<PathBuf>,
     /// 本地 AI 代打的本局参数（`None` = 我自己玩）。
-    llm: Option<menu::LlmLaunch>,
+    pub(crate) llm: Option<menu::LlmLaunch>,
     /// 旁观时侧栏显示哪一席的经济（本地 AI 模式 = AI 席位；`None` = 列表第一席）。
-    economy_seat: Option<PlayerId>,
+    pub(crate) economy_seat: Option<PlayerId>,
 }
 
 fn usage() -> &'static str {
     "用法: client                       # 无参数 = 启动器菜单（选地图/对手/种子/速度，一键开局）\n\
      \tclient [--connect <host:port> | --embedded] [--map <map.toml>] [--slot <u8>]\n\
-     \t[--spectate] [--teams 0,1,1,1,1] [--seed <u64>] [--echo-bots <n>] [--demo] [--shot-dir <dir>]\n\
+     \t[--spectate] [--teams 0,1,1,1,1] [--seed <u64>] [--echo-bots <n>] [--demo] [--shot-dir <dir>] [--bench]\n\
      \t[--sprite-sheet <dir>]\n\
      \t--connect 走 TCP 连宿主；--embedded 内嵌宿主（调试用）；--quick 跳过菜单直接开局。\n\
      \t键位: 左键拖拽=框选 左键点地=移动/攻击 右键=取消选中 B=建造菜单 D=部署 Esc=取消/设置 F10=投降\n\
@@ -146,6 +149,7 @@ fn parse_args() -> Result<Cfg, String> {
         echo_bots: 1,
         demo: false,
         shot_dir: None,
+        bench: false,
         sprite_sheet: None,
         llm: None,
         economy_seat: None,
@@ -175,6 +179,10 @@ fn parse_args() -> Result<Cfg, String> {
             }
             "--demo" => {
                 cfg.demo = true;
+                i += 1;
+            }
+            "--bench" => {
+                cfg.bench = true;
                 i += 1;
             }
             "--quick" => {
@@ -210,9 +218,9 @@ fn parse_args() -> Result<Cfg, String> {
             other => return Err(format!("未知旗标或缺参数值: {other}")),
         }
     }
-    // 旁观缺省席位 8（避免与参赛席位 0/1 撞号）。
+    // 旁观缺省席位（避免与参赛席位 0/1 撞号）。
     if cfg.spectator && !slot_set {
-        cfg.slot = 8;
+        cfg.slot = menu::SPECTATOR_SLOT;
     }
     // 无参数（既没 --connect 也没 --embedded/--demo）= 启动器菜单。
     cfg.menu = cfg.connect_addr.is_none() && !cfg.embedded && !cfg.demo && cfg.sprite_sheet.is_none();
@@ -220,22 +228,22 @@ fn parse_args() -> Result<Cfg, String> {
 }
 
 /// 客户端网络面：观察帧（最新帧覆盖）、终局、断线标记、指令通道。
-struct Net {
+pub(crate) struct Net {
     /// 本地 AI Bot 的 stdout 摘要（最近若干行）。
-    ai_lines: Arc<Mutex<std::collections::VecDeque<String>>>,
+    pub(crate) ai_lines: Arc<Mutex<std::collections::VecDeque<String>>>,
     /// Bot 掉线原因（`Some` = 已掉线）。
-    ai_dead: Arc<Mutex<Option<String>>>,
+    pub(crate) ai_dead: Arc<Mutex<Option<String>>>,
     /// Bot 每轮发来的「当前建造/生产状态」（`[Q] …` 行）。
-    ai_status: Arc<Mutex<Option<String>>>,
-    obs: Arc<Mutex<Option<Observation>>>,
-    end: Arc<Mutex<Option<EndState>>>,
-    closed: Arc<AtomicBool>,
-    cmd_tx: Sender<PlayerCommand>,
-    /// 启动器拉起的子进程（宿主 / 对手 Bot）：留着句柄，失败时能杀掉。
-    children: Vec<Child>,
+    pub(crate) ai_status: Arc<Mutex<Option<String>>>,
+    pub(crate) obs: Arc<Mutex<Option<Observation>>>,
+    pub(crate) end: Arc<Mutex<Option<EndState>>>,
+    pub(crate) closed: Arc<AtomicBool>,
+    pub(crate) cmd_tx: Sender<PlayerCommand>,
+    /// 启动器拉起的子进程守卫（宿主 / 对手 Bot）：Drop 时统一回收。
+    pub(crate) guard: launcher::ChildGuard,
 }
 
-fn trace(msg: &str) {
+pub(crate) fn trace(msg: &str) {
     println!("[client] {msg}");
 }
 
@@ -311,6 +319,7 @@ fn ensure_project_root() {
 
 fn main() -> ExitCode {
     ensure_project_root();
+    launcher::install_panic_hook();
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => {
@@ -320,7 +329,7 @@ fn main() -> ExitCode {
     };
     let mut conf = Conf {
         window_title: if cfg.menu {
-            "RA2-like RTS — 启动器".to_string()
+            l10n::t("window_launcher").to_string()
         } else {
             format!("RA2-like RTS — thin client (seat {})", cfg.slot)
         },
@@ -343,6 +352,7 @@ async fn app(mut cfg: Cfg) {
     macroquad::window::gl_set_drawcall_buffer_capacity(65_536, 262_144);
     let cjk_font = l10n::load_cjk_font().await;
     let lang = l10n::Lang::pick(cjk_font.is_some());
+    l10n::set_lang(lang);
 
     // 资产校验模式：把烘焙精灵画成接触表存 BMP 后退出（不需要连接宿主）。
     if let Some(dir) = &cfg.sprite_sheet {
@@ -364,7 +374,7 @@ async fn app(mut cfg: Cfg) {
                     None => return,
                 },
             };
-            match prepare_game(launch) {
+            match run_launch_screen(launch, cjk_font.as_ref(), lang).await {
                 Ok((cfg, map, rules, net)) => {
                     run(cfg, map, rules, net, cjk_font, lang).await;
                     return;
@@ -439,390 +449,56 @@ async fn app(mut cfg: Cfg) {
     run(cfg, map, rules, net, cjk_font, lang).await;
 }
 
-/// 同目录（或 `target/release`）里找可执行文件：`cargo run` 与直接跑二进制都成立。
-fn resolve_bin(name: &str) -> Option<std::path::PathBuf> {
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    if let Some(dir) = exe_dir {
-        let p = dir.join(name);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    for cand in [format!("target/release/{name}"), format!("target/debug/{name}")] {
-        let p = std::path::PathBuf::from(&cand);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn kill_children(children: &mut [Child]) {
-    for c in children.iter_mut() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-}
-
-/// 启动器开局：拉 `tcp_host` + 对手 Bot（子进程），再作为本席位连上去。
-///
-/// 席位分两种：**我自己玩** = 真人席位（1v1 是 1，5 席是 0）；
-/// **本地 AI 代打** = 客户端改为旁观席位 8，替身 Bot 坐真人席位。
-/// 失败时把子进程全部杀掉并把错误文本交回菜单（用户改配置重试），绝不半开一局。
-fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), String> {
-    let (map, rules) = load_data(&launch.map)
-        .map_err(|e| format!("装载数据表失败: {e}（--map 需要 <root>/maps/<name>.toml）"))?;
-    let addr = format!("127.0.0.1:{}", launch.port);
-    let map_arg = launch
-        .map
-        .to_str()
-        .ok_or_else(|| "地图路径非 UTF-8".to_string())?
-        .to_string();
-    let log_arg = launch
-        .log_path
-        .to_str()
-        .ok_or_else(|| "日志路径非 UTF-8".to_string())?
-        .to_string();
-    if let Some(dir) = launch.log_path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
-    }
-
-    let host_bin = resolve_bin("tcp_host").ok_or_else(|| {
-        "找不到 tcp_host：请先 `cargo build --release --workspace`（或用 scripts/play.sh）".to_string()
-    })?;
-    let mode = launch.mode;
-    let teams = mode.teams();
-    let seats = mode.seats().to_string();
-    let teams_csv = teams
-        .as_slice()
-        .iter()
-        .map(|t| t.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut children: Vec<Child> = Vec::new();
-    let host = Command::new(&host_bin)
-        .arg("--listen")
-        .arg(&addr)
-        .arg("--seats")
-        .arg(&seats)
-        .arg("--teams")
-        .arg(&teams_csv)
-        .arg("--seed")
-        .arg(launch.seed.to_string())
-        .arg("--ticks")
-        .arg("24000")
-        .arg("--log")
-        .arg(&log_arg)
-        .arg("--map")
-        .arg(&map_arg)
-        .arg("--speed")
-        .arg(format!("{:.2}", launch.speed_permille as f64 / 1000.0))
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("启动 tcp_host 失败: {e}"))?;
-    children.push(host);
-
-    // 席位：本地 AI 代打 = 旁观席位 8（替身 Bot 坐真人席位）；否则真人自己坐。
-    let llm_mode = launch.my_seat == menu::MySeat::LocalAi;
-    let (my_slot, my_role) = if llm_mode {
-        (8u8, Role::Spectator)
-    } else {
-        (mode.human_slot(), Role::Player)
-    };
-    // 作为本席位连接（同一条公开握手；重试直到宿主监听就绪）。
-    let hs = Handshake {
-        engine_version: ENGINE_VERSION.to_string(),
-        ruleset_hash: rules.hash(),
-        map_hash: map.hash(),
-        coord_scale: COORD_SCALE as u32,
-        hp_scale: HP_SCALE as u32,
-        money_scale: MONEY_SCALE as u32,
-        tick_hz: rules.tick_hz,
-        teams: teams.as_slice().to_vec(),
-        slot: my_slot,
-        role: my_role,
-    };
-    let mut last = String::new();
-    let mut conn = None;
-    for _ in 0..150 {
-        if let Some(st) = children.iter_mut().find_map(|c| match c.try_wait() {
-            Ok(Some(s)) => Some(s),
-            _ => None,
-        }) {
-            kill_children(&mut children);
-            return Err(format!("子进程提前退出（{st}）"));
-        }
-        match connect(&addr, &hs) {
-            Ok(c) => {
-                conn = Some(c);
-                break;
-            }
-            Err(e) => last = e.to_string(),
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    let Some(conn) = conn else {
-        kill_children(&mut children);
-        return Err(format!("连接宿主失败: {last}"));
-    };
-
-    // **先连上宿主再拉对手**：大图宿主启动更慢，若同时拉起对手，对手
-    // 可能比宿主先监听而连接被拒（一次性进程直接退出）。
-    // 1v1 可选手 Python 示例；5 席模式拉起 4 个官方 AI。
-    let official_bin = || {
-        resolve_bin("official")
-            .ok_or_else(|| "找不到 official：请先 `cargo build --release --workspace`".to_string())
-    };
-    if mode == menu::GameMode::Duel && launch.opponent == menu::Opponent::PythonDemo {
-        let meta = launch.log_path.with_extension("handshake.json");
-        let meta_arg = meta
-            .to_str()
-            .ok_or_else(|| "meta 路径非 UTF-8".to_string())?
-            .to_string();
-        for _ in 0..60 {
-            if meta.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let child = Command::new("python3")
-            .arg("bots/examples/python_miner/main.py")
-            .arg("--addr")
-            .arg(&addr)
-            .arg("--slot")
-            .arg("0")
-            .arg("--meta")
-            .arg(&meta_arg)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("启动 python3 失败: {e}"))?;
-        children.push(child);
-    } else {
-        let bin = official_bin()?;
-        for slot in mode.bot_slots() {
-            let child = Command::new(&bin)
-                .arg("--addr")
-                .arg(&addr)
-                .arg("--slot")
-                .arg(slot.to_string())
-                .arg("--map")
-                .arg(&map_arg)
-                .arg("--level")
-                .arg(launch.ai_level.cli())
-                .arg("--teams")
-                .arg(&teams_csv)
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .map_err(|e| format!("启动 official 失败: {e}"))?;
-            children.push(child);
-        }
-    }
-
-    if let Some(st) = children.iter_mut().skip(1).find_map(|c| match c.try_wait() {
-        Ok(Some(st)) => Some(st),
-        _ => None,
-    }) {
-        kill_children(&mut children);
-        return Err(format!("对手 Bot 启动失败（{st}）"));
-    }
-
-    // 本地 AI：再拉起替身 Bot，并确认对局真的推起来了（看门狗 20 s）。
-    if let (menu::MySeat::LocalAi, Some(llm)) = (&launch.my_seat, &launch.llm) {
-        let meta = launch.log_path.with_extension("handshake.json");
-        let stem = launch
-            .log_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("match");
-        let bot_log = PathBuf::from("out/llm").join(format!("{stem}.log"));
-        let mut bot = match spawn_ai_bot(&addr, &meta, &launch.map, llm, &bot_log) {
-            Ok(c) => c,
-            Err(e) => {
-                kill_children(&mut children);
-                return Err(e);
-            }
-        };
-        let bot_stdout = bot.stdout.take();
-        children.push(bot);
-        let mut net = spawn_io(conn);
-        if let Some(out) = bot_stdout {
-            pump_ai_stdout(
-                out,
-                net.ai_lines.clone(),
-                net.ai_dead.clone(),
-                net.ai_status.clone(),
-            );
-        }
-        if let Err(e) = wait_first_frame(&net, &mut children, &bot_log) {
-            kill_children(&mut children);
-            return Err(e);
-        }
-        net.children = children;
-        trace(&format!(
-            "开局: 本地 AI 代打（Bot 席位 {}，旁观 {addr}，{}）",
-            mode.human_slot(),
-            mode.label(true)
-        ));
-        let cfg = Cfg {
-            connect_addr: Some(addr),
-            embedded: false,
-            menu: false,
-            quick: false,
-            initial_speed_permille: launch.speed_permille,
-            map: launch.map,
-            slot: 8,
-            teams,
-            spectator: true,
-            seed: launch.seed,
-            echo_bots: 0,
-            demo: false,
-            shot_dir: None,
-            sprite_sheet: None,
-            llm: Some(llm.clone()),
-            economy_seat: Some(mode.human_slot()),
-        };
-        return Ok((cfg, map, rules, net));
-    }
-
-    trace(&format!(
-        "开局: TCP 已连接 {addr}（席位 {} / {}，{map_arg}）",
-        mode.human_slot(),
-        mode.label(true)
-    ));
-
-    let mut net = spawn_io(conn);
-    net.children = children;
-    let cfg = Cfg {
-        connect_addr: Some(addr),
-        embedded: false,
-        menu: false,
-        quick: false,
-        initial_speed_permille: launch.speed_permille,
-        map: launch.map,
-        slot: mode.human_slot(),
-        teams,
-        spectator: false,
-        seed: launch.seed,
-        echo_bots: 0,
-        demo: false,
-        shot_dir: None,
-        sprite_sheet: None,
-        llm: None,
-        economy_seat: None,
-    };
-    Ok((cfg, map, rules, net))
-}
-
-/// 把 Bot 的 stdout 逐行搬进面板缓冲；EOF 即视为掉线。
-fn pump_ai_stdout(
-    out: std::process::ChildStdout,
-    lines: Arc<Mutex<std::collections::VecDeque<String>>>,
-    dead: Arc<Mutex<Option<String>>>,
-    status: Arc<Mutex<Option<String>>>,
-) {
-    thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-        let reader = BufReader::new(out);
-        for line in reader.lines() {
-            match line {
-                Ok(l) => {
-                    if l.starts_with("[Q] ") {
-                        // 状态行常驻面板顶部，不进滚动历史。
-                        if let Ok(mut st) = status.lock() {
-                            *st = Some(l);
-                        }
-                    } else if let Ok(mut q) = lines.lock() {
-                        ui::push_ai_line(&mut q, l);
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        if let Ok(mut d) = dead.lock() {
-            *d = Some("进程已退出".to_string());
-        }
-    });
-}
-
-/// 拉起本地 AI 替身 Bot（密钥走环境变量，不进 argv）。
-fn spawn_ai_bot(
-    addr: &str,
-    meta: &Path,
-    map: &Path,
-    llm: &menu::LlmLaunch,
-    log: &Path,
-) -> Result<Child, String> {
-    if let Some(dir) = log.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("创建 AI 日志目录失败：{e}"))?;
-    }
-    let meta_arg = meta.to_str().ok_or_else(|| "meta 路径非 UTF-8".to_string())?;
-    let map_arg = map.to_str().ok_or_else(|| "地图路径非 UTF-8".to_string())?;
-    let log_arg = log.to_str().ok_or_else(|| "AI 日志路径非 UTF-8".to_string())?;
-    let args = llm::llm_bot_argv(
-        addr,
-        meta_arg,
-        map_arg,
-        &llm.base_url,
-        &llm.model,
-        llm.cadence_secs,
-        log_arg,
-        llm.style.cli(),
-    );
-    let mut cmd = Command::new("python3");
-    cmd.args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    for (k, v) in llm::check_env(&llm.api_key) {
-        cmd.env(k, v);
-    }
-    cmd.spawn()
-        .map_err(|e| format!("启动本地 AI Bot 失败（找不到 python3？）：{e}"))
-}
-
-/// Bot 日志尾巴（失败时进错误信息；读不到就空串）。
-fn bot_log_tail(path: &Path) -> String {
-    match std::fs::read_to_string(path) {
-        Ok(t) if !t.trim().is_empty() => format!("；Bot 日志：{}", llm::tail_lines(&t, 3)),
-        _ => String::new(),
-    }
-}
-
-/// 开局看门狗：等 `tick >= 1` 的第一帧；20 s 没等到（或子进程退出）就报错。
-fn wait_first_frame(net: &Net, children: &mut [Child], bot_log: &Path) -> Result<(), String> {
-    let start = Instant::now();
+/// 开局启动画面：后台线程跑启动流程，每帧显示阶段进度与「取消」按钮。
+async fn run_launch_screen(
+    launch: menu::Launch,
+    font: Option<&Font>,
+    lang: l10n::Lang,
+) -> Result<(Cfg, MapData, Ruleset, Net), String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let rx = launcher::spawn_launch(launch, cancel.clone());
+    let mut stage: &'static str = l10n::t("launch_title");
+    let mut result: Option<Result<(Cfg, MapData, Ruleset, Net), String>> = None;
     loop {
-        let saw = net
-            .obs
-            .lock()
-            .ok()
-            .and_then(|o| o.as_ref().map(|x| x.tick >= 1))
-            .unwrap_or(false);
-        if saw {
-            return Ok(());
+        let (sw, sh) = (screen_width(), screen_height());
+        let (mx, my) = mouse_position();
+        let pressed = is_mouse_button_pressed(MouseButton::Left);
+        clear_background(art::c(0x0b0d10));
+        let tw = l10n::measure(font, stage, 22.0);
+        l10n::text(font, stage, (sw - tw.width) / 2.0, sh / 2.0 - 10.0, 22.0, art::c(0xc8d2dc));
+        let btn = (sw / 2.0 - 70.0, sh / 2.0 + 30.0, 140.0, 38.0);
+        let hover = mx >= btn.0 && mx <= btn.0 + btn.2 && my >= btn.1 && my <= btn.1 + btn.3;
+        draw_rectangle(btn.0, btn.1, btn.2, btn.3, art::c(if hover { 0x2a323c } else { 0x14181c }));
+        draw_rectangle_lines(btn.0, btn.1, btn.2, btn.3, 1.0, art::c(0x46505c));
+        let label = l10n::ui(lang, "launch_cancel");
+        let lw = l10n::measure(font, label, 16.0);
+        l10n::text(
+            font,
+            label,
+            btn.0 + (btn.2 - lw.width) / 2.0,
+            btn.1 + 25.0,
+            16.0,
+            art::c(0xc8d2dc),
+        );
+        if pressed && hover {
+            cancel.store(true, Ordering::SeqCst);
+            stage = l10n::t("launch_cancelling");
         }
-        let exit = children.iter_mut().find_map(|c| match c.try_wait() {
-            Ok(Some(st)) => Some(st.code().unwrap_or(-1)),
-            _ => None,
-        });
-        match llm::watch_verdict(start.elapsed(), false, exit) {
-            llm::WatchVerdict::Continue => thread::sleep(Duration::from_millis(100)),
-            llm::WatchVerdict::Timeout => {
-                return Err(format!(
-                    "本地 AI 在 20 秒内没有把对局推起来{}",
-                    bot_log_tail(bot_log)
-                ))
-            }
-            llm::WatchVerdict::ChildExited(code) => {
-                return Err(format!(
-                    "子进程提前退出（{code}）：本地 AI 没连上宿主{}",
-                    bot_log_tail(bot_log)
-                ))
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                launcher::LaunchMsg::Stage(s) => stage = s,
+                launcher::LaunchMsg::Done(r) => {
+                    result = Some(r);
+                    break;
+                }
             }
         }
+        if result.is_some() {
+            break;
+        }
+        next_frame().await;
     }
+    result.expect("launch result")
 }
 
 /// TCP 连宿主（真实 socket；I/O 线程独占 [`Connection`]，指令走通道）。
@@ -940,7 +616,7 @@ fn spawn_embedded(cfg: &Cfg, map: &MapData, rules: &Ruleset) -> Result<Net, Stri
         end: end_slot,
         closed,
         cmd_tx,
-        children: Vec::new(),
+        guard: launcher::ChildGuard::new(),
     })
 }
 
@@ -953,28 +629,55 @@ fn push_frames(engine: &Engine, mine: &Session, echo: &[(Session, bot_sdk::EchoB
 }
 
 /// I/O 线程包装（TCP 与内嵌共用出口结构：观察帧 + 指令通道）。
-fn spawn_io(mut conn: Connection) -> Net {
+///
+/// C3（审查 B25）：TCP 连接读写分线程——读线程阻塞在 `recv_obs` 时，写线程
+/// 仍能立刻把指令发出去（不再等下一帧观察；0.25×/终局冻结也即时响应）。
+/// 内存连接（或拆分子失败）仍走单线程旧路径。
+pub(crate) fn spawn_io(mut conn: Connection) -> Net {
     let obs_slot: Arc<Mutex<Option<Observation>>> = Arc::new(Mutex::new(None));
     let end_slot: Arc<Mutex<Option<EndState>>> = Arc::new(Mutex::new(None));
     let closed = Arc::new(AtomicBool::new(false));
     let (cmd_tx, cmd_rx) = mpsc::channel::<PlayerCommand>();
-    let (obs_tx, closed_t) = (obs_slot.clone(), closed.clone());
-    thread::spawn(move || loop {
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            if conn.send(cmd).is_err() {
-                closed_t.store(true, Ordering::SeqCst);
-                return;
+    if let Ok((mut reader, mut writer)) = conn.try_split() {
+        let (obs_tx, closed_r) = (obs_slot.clone(), closed.clone());
+        thread::spawn(move || loop {
+            match reader.recv_obs() {
+                Ok(Some(obs)) => *obs_tx.lock().expect("obs 锁") = Some(obs),
+                Ok(None) => {}
+                Err(_) => {
+                    closed_r.store(true, Ordering::SeqCst);
+                    return;
+                }
             }
-        }
-        match conn.recv_obs() {
-            Ok(Some(obs)) => *obs_tx.lock().expect("obs 锁") = Some(obs),
-            Ok(None) => {}
-            Err(_) => {
-                closed_t.store(true, Ordering::SeqCst);
-                return;
+        });
+        let closed_w = closed.clone();
+        thread::spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                if writer.send(cmd).is_err() {
+                    closed_w.store(true, Ordering::SeqCst);
+                    return;
+                }
             }
-        }
-    });
+        });
+    } else {
+        let (obs_tx, closed_t) = (obs_slot.clone(), closed.clone());
+        thread::spawn(move || loop {
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                if conn.send(cmd).is_err() {
+                    closed_t.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+            match conn.recv_obs() {
+                Ok(Some(obs)) => *obs_tx.lock().expect("obs 锁") = Some(obs),
+                Ok(None) => {}
+                Err(_) => {
+                    closed_t.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+    }
     Net {
         ai_lines: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         ai_dead: Arc::new(Mutex::new(None)),
@@ -983,125 +686,307 @@ fn spawn_io(mut conn: Connection) -> Net {
         end: end_slot,
         closed,
         cmd_tx,
-        children: Vec::new(),
+        guard: launcher::ChildGuard::new(),
     }
 }
 
-/// 游戏主循环（macroquad 帧循环）。
-async fn run(
+/// 构造输入层 `View`（构造一次；放置/框选/拾取使用显示坐标与当前矿量）。
+fn make_view<'a>(
+    entities: &'a [EntityView],
+    map: &'a MapData,
+    ore: &'a [u32],
+    disp: &'a std::collections::BTreeMap<u64, (f32, f32)>,
+    pending: &'a [u32],
+    rules: &'a Ruleset,
+    screen: (f32, f32),
+) -> View<'a> {
+    View { entities, map, ore, pending, rules, screen, disp: Some(disp) }
+}
+
+/// 播报/音效计时器状态（从旧 run() 循环局部变量抽出）。
+struct AudioState {
+    last_damage_at: Option<f64>,
+    last_incoming_sfx: Instant,
+    last_nofunds_sfx: Instant,
+    last_shot_sfx: Instant,
+    last_harvest_sfx: Instant,
+    last_build_sfx: Instant,
+    prev_funds: Option<i64>,
+    low_power_announced: bool,
+    announced_end: bool,
+}
+
+impl AudioState {
+    fn new() -> Self {
+        let now = Instant::now();
+        AudioState {
+            last_damage_at: None,
+            last_incoming_sfx: now - Duration::from_secs(10),
+            last_nofunds_sfx: now - Duration::from_secs(20),
+            last_shot_sfx: now - Duration::from_secs(5),
+            last_harvest_sfx: now - Duration::from_secs(5),
+            last_build_sfx: now - Duration::from_secs(5),
+            prev_funds: None,
+            low_power_announced: false,
+            announced_end: false,
+        }
+    }
+}
+
+/// 每个新观察 tick 的 EVA 播报 / 音效事件（纯消费 [`obs_cache::FrameEvents`]）。
+#[allow(clippy::too_many_arguments)]
+fn handle_audio_events(
+    sfx: Option<&audio::Audio>,
+    ui: &UiState,
+    rules: &Ruleset,
+    obs: &Observation,
+    fe: &obs_cache::FrameEvents,
+    st: &mut AudioState,
+    end: Option<&engine::EndState>,
+    watched: Option<PlayerId>,
+) {
+    let Some(a) = sfx else { return };
+    // 新建筑/新单位出现即播；终局播胜负。
+    for (_, kind) in &fe.new_own {
+        let Some(def) = rules.items.get(kind) else { continue };
+        if def.is_conyard {
+            a.eva(&a.conyard_ready);
+        } else if def.category == engine::ruleset::ItemCategory::Building {
+            a.eva(&a.building_complete);
+        } else {
+            a.eva(&a.unit_ready);
+        }
+    }
+    // 敌军来袭：只有新敌人进入威胁圈才播（持续贴近不刷屏）。
+    if !ui.spectator
+        && fe.fresh_threat
+        && st.last_incoming_sfx.elapsed().as_secs_f32() > 8.0
+    {
+        st.last_incoming_sfx = Instant::now();
+        trace(&format!("EVA 敌军来袭（威胁 {} 个）", fe.threats.len()));
+        a.eva(&a.enemy_incoming);
+    }
+    if !st.announced_end {
+        if let Some(end) = end {
+            use engine::Verdict;
+            match ui::end_sound(end, ui.slot, ui.spectator, watched) {
+                Some(Verdict::Win) => a.eva(&a.victory),
+                Some(Verdict::Lose) => a.eva(&a.defeat),
+                _ => {}
+            }
+            st.announced_end = true;
+        }
+    }
+    // 任意掉血 = 有交火：枪声（高频节流）。
+    if fe.any_damaged && st.last_shot_sfx.elapsed().as_secs_f32() > 0.12 {
+        a.sfx(&a.shot);
+        st.last_shot_sfx = Instant::now();
+    }
+    // C4：只有己方建筑掉血才播「基地遭到攻击」（节流 5 秒）。
+    if fe.base_attacked {
+        let now = get_time();
+        if obs_cache::should_announce(st.last_damage_at, now, 5.0) {
+            a.eva(&a.base_attacked);
+            st.last_damage_at = Some(now);
+        }
+    }
+    // 资金上涨 = 矿车卸货 → 采矿音（节流 2.5s）。
+    if !ui.spectator {
+        let f = obs.economy.funds;
+        if let Some(p) = st.prev_funds {
+            if f > p && st.last_harvest_sfx.elapsed().as_secs_f32() > 2.5 {
+                a.sfx(&a.harvest);
+                st.last_harvest_sfx = Instant::now();
+            }
+        }
+        st.prev_funds = Some(f);
+    }
+    // 生产队列推进 = 建造音（节流 2s）。
+    if obs.production.iter().any(|q| q.progress > 0)
+        && st.last_build_sfx.elapsed().as_secs_f32() > 2.0
+    {
+        a.build(&a.build);
+        st.last_build_sfx = Instant::now();
+    }
+    // 消失的实体 → 爆炸；敌方建造厂消失 → 专门播报。
+    for (_, owner, is_cy) in &fe.disappeared {
+        a.sfx(&a.boom);
+        if *owner != ui.slot && *is_cy {
+            a.eva(&a.enemy_conyard_down);
+        }
+    }
+    // 资金见底提示（限流 8s）。
+    if !ui.spectator
+        && obs.economy.funds < 600
+        && st.last_nofunds_sfx.elapsed().as_secs_f32() > 8.0
+    {
+        st.last_nofunds_sfx = Instant::now();
+        a.eva(&a.no_funds);
+    }
+    // 断电（供需翻转）只播一次。
+    let (sup, dem) = (obs.economy.power_supply, obs.economy.power_demand);
+    if !ui.spectator {
+        if dem > sup && !st.low_power_announced {
+            a.eva(&a.low_power);
+            st.low_power_announced = true;
+        } else if dem <= sup {
+            st.low_power_announced = false;
+        }
+    }
+}
+
+/// 游戏主循环状态（run() 只保留取输入 → 更新 → 绘制的顶层顺序）。
+struct Game {
     cfg: Cfg,
     map: MapData,
     rules: Ruleset,
-    mut net: Net,
+    net: Net,
     cjk_font: Option<Font>,
     lang: l10n::Lang,
-) {
-    let mut ui = UiState::new(
-        cfg.slot,
-        cfg.spectator,
-        Camera { x: map.w as f32 / 2.0, y: map.h as f32 / 2.0, zoom: 48.0 },
-    );
-    let mut facings = Facings::default();
-    // 炮塔朝向缓存（观察面只在「有目标」时下发，没目标沿用上次）
-    let mut turrets = crate::input::Turrets::default();
-    // 离线烘焙精灵（缺失则整局退回程序化几何，不阻塞开局）。
-    let sprites = sprites::Sprites::load();
-    trace(&format!(
-        "精灵资产: {}",
-        match &sprites {
-            Some(sp) => format!("已加载 {} 个条目（Blender 方案 B）", sp.len()),
-            None => "缺失 → 程序化几何".to_string(),
-        }
-    ));
-    let sfx = audio::Audio::load().await;
-    // 启动器选过的初始速度：只影响 UI 显示（真正节拍由宿主 `--speed` 决定）。
-    ui.speed_permille = cfg.initial_speed_permille;
-    trace(&format!(
-        "语言: {}（CJK 字体 {}）",
-        if lang.zh() { "中文" } else { "English" },
-        if cjk_font.is_some() { "已加载" } else { "未找到" }
-    ));
-    let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    let mut prev: std::collections::BTreeMap<u64, (u8, i64, bool)> = std::collections::BTreeMap::new();
-    let mut last_damage_sfx = Instant::now() - std::time::Duration::from_secs(10);
-    let mut low_power_announced = false;
-    let mut last_incoming_sfx = Instant::now() - std::time::Duration::from_secs(10);
-    // 当前进入「威胁圈」的敌方作战单位（只有新进入的才播「敌军来袭」）。
-    let mut threat_ids: std::collections::BTreeSet<u64> = Default::default();
-    let mut last_nofunds_sfx = Instant::now() - std::time::Duration::from_secs(20);
-    let mut last_shot_sfx = Instant::now() - std::time::Duration::from_secs(5);
-    let mut last_harvest_sfx = Instant::now() - std::time::Duration::from_secs(5);
-    let mut last_build_sfx = Instant::now() - std::time::Duration::from_secs(5);
-    let mut prev_funds: Option<i64> = None;
-    let mut announced_end = false;
-    // 左侧 AI 决策栏的视图锚点：`None` = 跟随最新；`Some(end)` = 历史视图的底部行号。
-    let mut ai_view_end: Option<usize> = None;
-    let mut last_obs: Option<Observation> = None;
-    // 矿脉剩余储量（行主序）：初值取静态地图，之后每帧由观察面 `Observation::ore` 覆盖。
-    let mut ore_now: Vec<u32> = map.ore.clone();
-    // 实体显示坐标（格，浮点）：对权威位置做指数平滑（纯渲染，不参与模拟）。
-    let mut disp: std::collections::BTreeMap<u64, (f32, f32)> = std::collections::BTreeMap::new();
-    let mut framed_once = false;
-    let mut shot_banner_done = false;
-    let demo_start = Instant::now();
-    let mut demo_next: usize = 0;
+    ui: UiState,
+    cache: obs_cache::ObsCache,
+    empty_obs: Observation,
+    sprites: Option<sprites::Sprites>,
+    sfx: Option<audio::Audio>,
+    audio: AudioState,
+    last_mouse_move_secs: f64,
+    last_mouse_pos: (f32, f32),
+    ai_view_end: Option<usize>,
+    last_obs: Option<Observation>,
+    disp: std::collections::BTreeMap<u64, (f32, f32)>,
+    ground: std::cell::RefCell<render::GroundCache>,
+    framed_once: bool,
+    shot_banner_done: bool,
+    demo_start: Instant,
+    demo_next: usize,
+    fired: Vec<usize>,
+}
 
-    loop {
-        // 光标：只在「窗口前台 + 指针在窗内 + 没有模态面板」时隐藏系统光标并自绘；
-        // 其余情况（设置面板 / 指针移出窗口 / 切去别的 app）**还回系统光标**，
-        // 否则全局隐藏会让别的软件都没有鼠标指针。
-        let custom_cursor = !ui.settings_open && pointer_in_window();
-        show_mouse(!custom_cursor);
-        // F2 = 设置面板开关（游戏速度）。
-        if is_key_pressed(KeyCode::F2) {
-            ui.settings_open = !ui.settings_open;
-            ui.quit_armed = false;
+impl Game {
+    async fn new(
+        cfg: Cfg,
+        map: MapData,
+        rules: Ruleset,
+        net: Net,
+        cjk_font: Option<Font>,
+        lang: l10n::Lang,
+    ) -> Self {
+        let mut ui = UiState::new(
+            cfg.slot,
+            cfg.spectator,
+            Camera { x: map.w as f32 / 2.0, y: map.h as f32 / 2.0, zoom: 48.0 },
+        );
+        ui.lang = lang;
+        // 离线烘焙精灵（缺失则整局退回程序化几何，不阻塞开局）。
+        let sprites = sprites::Sprites::load();
+        trace(&format!(
+            "精灵资产: {}",
+            match &sprites {
+                Some(sp) => format!("已加载 {} 个条目（Blender 方案 B）", sp.len()),
+                None => "缺失 → 程序化几何".to_string(),
+            }
+        ));
+        let sfx = audio::Audio::load().await;
+        // 启动器选过的初始速度：只影响 UI 显示（真正节拍由宿主 `--speed` 决定）。
+        ui.speed_permille = cfg.initial_speed_permille;
+        trace(&format!(
+            "语言: {}（CJK 字体 {}）",
+            if lang.zh() { "中文" } else { "English" },
+            if cjk_font.is_some() { "已加载" } else { "未找到" }
+        ));
+        let cache = obs_cache::ObsCache::new(&map);
+        let empty_obs = hud_input::empty_obs(cfg.slot);
+        Game {
+            cfg,
+            map,
+            rules,
+            net,
+            cjk_font,
+            lang,
+            ui,
+            cache,
+            empty_obs,
+            sprites,
+            sfx,
+            audio: AudioState::new(),
+            last_mouse_move_secs: get_time(),
+            last_mouse_pos: mouse_position(),
+            ai_view_end: None,
+            last_obs: None,
+            disp: std::collections::BTreeMap::new(),
+            ground: std::cell::RefCell::new(render::GroundCache::new()),
+            framed_once: false,
+            shot_banner_done: false,
+            demo_start: Instant::now(),
+            demo_next: 0,
+            fired: Vec::new(),
         }
-        // 音频通道开关（设置 → 音频；音频层只做播放门控，不含模拟语义）。
-        if let Some(a) = sfx.as_ref() {
-            a.set_channels(ui.audio_master, ui.audio_eva, ui.audio_build);
+    }
+
+    /// HUD 面板布局（命中判定与 hud_click 共用）。
+    fn hud_layout(&self, screen: (f32, f32)) -> ui::HudLayout {
+        ui::HudLayout {
+            selection_panel: !self.ui.selection.is_empty(),
+            ai_panel: self.cfg.llm.is_some().then(|| ui::ai_panel_rect(screen.1)),
+            settings_open: self.ui.settings_open,
+            map_w: self.map.w,
+            map_h: self.map.h,
+            screen,
+            icon_rects: ui::icon_rects_for(screen, &self.rules, self.ui.active_tab),
         }
-        // 1. 取最新观察帧（权威状态唯一来源）。
-        if let Some(o) = net.obs.lock().expect("obs 锁").take() {
-            // 终局帧：最后一条观察携带 EndState（TCP/内嵌同口径），客户端
-            // 不必只看到 CONNECTION CLOSED。
-            if let Some(wire) = &o.end_state {
-                *net.end.lock().expect("end 锁") = Some(end_from_wire(wire));
-            }
-            // 矿脉储量以观察面为准（稀疏列表 → 行主序缓冲；采空格自然归零）。
-            for v in ore_now.iter_mut() {
-                *v = 0;
-            }
-            for cell in &o.ore {
-                let idx = cell.y as usize * map.w as usize + cell.x as usize;
-                if let Some(slot) = ore_now.get_mut(idx) {
-                    *slot = cell.amount.min(u32::MAX as u64) as u32;
-                }
-            }
-            // 多席位：自己已出局 → 停止发指令并显示 DEFEAT（1v4/FFA；1v1 走终局横幅）。
-            // 只对 ≥3 席（1v4/FFA）用失败覆盖层；1v1 保留终局横幅（不改变既有手感）。
-            if ui.defeated.is_none() && !cfg.spectator && cfg.teams.len() > 2 {
-                if let Some(r) = ui::own_elimination(&o, cfg.slot) {
-                    ui.defeated = Some(r);
-                    ui.spectator = true;
-                }
-            }
-            last_obs = Some(o);
-        }
+    }
+
+    /// 一帧：取观察 → HUD/世界输入 → 播报/音效 → 相机/平滑 → 绘制。
+    fn step(&mut self) {
         let screen = (screen_width(), screen_height());
-        if let Some(obs) = &last_obs {
-            ui.sync(obs.tick, &obs.entities, &obs.pending_placement, &rules);
-            if !framed_once {
-                framed_once = true;
-                if !cfg.spectator {
-                    if let Some(e) = obs.entities.iter().find(|e| e.owner == cfg.slot) {
-                        let (cx, cy, w, h) = input::entity_cells(&rules, e);
-                        ui.camera.x = cx as f32 + w as f32 / 2.0;
-                        ui.camera.y = cy as f32 + h as f32 / 2.0;
+        // 光标：只在「窗口前台 + 指针在窗内 + 没有模态面板」时隐藏系统光标并自绘。
+        let custom_cursor = !self.ui.settings_open && pointer_in_window();
+        show_mouse(!custom_cursor);
+        // C5：跟踪鼠标最后移动时刻（边缘滚屏的通用失焦/移出保护）。
+        let mp_now = mouse_position();
+        if mp_now != self.last_mouse_pos {
+            self.last_mouse_pos = mp_now;
+            self.last_mouse_move_secs = get_time();
+        }
+        // F2 = 设置面板开关。
+        if is_key_pressed(KeyCode::F2) {
+            self.ui.settings_open = !self.ui.settings_open;
+            self.ui.quit_armed = false;
+        }
+        if let Some(a) = self.sfx.as_ref() {
+            a.set_channels(self.ui.audio_master, self.ui.audio_eva, self.ui.audio_build);
+        }
+        // 1. 取最新观察帧（权威状态唯一来源）+ 一次性差分缓存。
+        let mut fe: Option<obs_cache::FrameEvents> = None;
+        if let Some(o) = self.net.obs.lock().expect("obs 锁").take() {
+            if let Some(wire) = &o.end_state {
+                *self.net.end.lock().expect("end 锁") = Some(end_from_wire(wire));
+            }
+            if self.ui.defeated.is_none() && !self.cfg.spectator && self.cfg.teams.len() > 2 {
+                if let Some(r) = ui::own_elimination(&o, self.cfg.slot) {
+                    self.ui.defeated = Some(r);
+                    self.ui.spectator = true;
+                }
+            }
+            fe = Some(self.cache.on_new_obs(&o, &self.rules, self.cfg.slot));
+            // PF10：只在观察帧到达时清一次已消失实体的平滑坐标（原实现每帧 O(n²)）。
+            let alive: std::collections::BTreeSet<u64> =
+                o.entities.iter().map(|e| e.id).collect();
+            self.disp.retain(|id, _| alive.contains(id));
+            self.last_obs = Some(o);
+        }
+        if let Some(obs) = &self.last_obs {
+            self.ui.sync(obs.tick, &obs.entities, &obs.pending_placement, &self.rules);
+            if !self.framed_once {
+                self.framed_once = true;
+                if !self.cfg.spectator {
+                    if let Some(e) = obs.entities.iter().find(|e| e.owner == self.cfg.slot) {
+                        let (cx, cy, w, h) = input::entity_cells(&self.rules, e);
+                        self.ui.camera.x = cx as f32 + w as f32 / 2.0;
+                        self.ui.camera.y = cy as f32 + h as f32 / 2.0;
                     }
                 }
-                ui.camera.clamp_to_map(map.w, map.h, screen);
-
+                self.ui.camera.clamp_to_map(self.map.w, self.map.h, screen);
                 trace(&format!(
                     "首帧观察: tick {} 实体 {} 经济 funds {} power {}/{}",
                     obs.tick,
@@ -1112,519 +997,258 @@ async fn run(
                 ));
             }
         }
-
-        // 侧栏交互（页签 / 雷达 / 图标）——在借用 scene 之前处理，且**不**落到世界点击。
-        let mut sidebar_consumed = false;
-        // 选中面板：建筑「维修 / 出售」按钮（面板在游戏区，必须在世界点击前消费）。
-        if is_mouse_button_pressed(MouseButton::Left) {
-            if let (Some(obs), Some(&id)) = (last_obs.as_ref(), ui.selection.first()) {
-                if let Some(e) = obs.entities.iter().find(|e| e.id == id) {
-                    let is_building = rules
-                        .items
-                        .get(&e.kind)
-                        .map(|d| d.category == engine::ruleset::ItemCategory::Building)
-                        .unwrap_or(false);
-                    if is_building && e.owner == ui.slot {
-                        let (mx, my) = mouse_position();
-                        let inside = |r: (f32, f32, f32, f32)| {
-                            mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3
-                        };
-                        let (rr, sr) = ui::selection_action_rects();
-                        if inside(rr) {
-                            for cmd in ui.set_repair(id, !e.repairing) {
-                                trace(&format!("→ 指令 seq {} {:?}", cmd.seq, cmd.kind));
-                                if let Some(a) = sfx.as_ref() {
-                                    a.sfx(&a.click);
-                                }
-                                let _ = net.cmd_tx.send(cmd);
-                            }
-                            sidebar_consumed = true;
-                        } else if inside(sr) {
-                            for cmd in ui.sell(id) {
-                                trace(&format!("→ 指令 seq {} {:?}", cmd.seq, cmd.kind));
-                                if let Some(a) = sfx.as_ref() {
-                                    a.sfx(&a.click);
-                                }
-                                let _ = net.cmd_tx.send(cmd);
-                            }
-                            sidebar_consumed = true;
-                        }
-                    }
-                }
-            }
+        // 2. 输入 → HUD 点击 + 世界输入 → 指令。
+        self.process_input(screen);
+        // 2.4/2.45 EVA 播报 + 音效（按新观察 tick 差分结果）。
+        if let (Some(fe), Some(obs)) = (fe.as_ref(), self.last_obs.as_ref()) {
+            let end_guard = self.net.end.lock().expect("end 锁");
+            handle_audio_events(
+                self.sfx.as_ref(),
+                &self.ui,
+                &self.rules,
+                obs,
+                fe,
+                &mut self.audio,
+                end_guard.as_ref(),
+                self.cfg.economy_seat,
+            );
         }
-        // 设置面板：打开时**优先**吃掉左键（面板外点击 = 关闭，不穿透到世界/侧栏）。
-        let mut settings_consumed = false;
-        if is_mouse_button_pressed(MouseButton::Left) && ui.settings_open {
-            let (mx, my) = mouse_position();
-            let inside = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
-            let mut handled = false;
-            // 页签（游戏 / 音频）
-            for (i, r) in ui::settings_tab_rects() {
-                if inside(r) {
-                    ui.settings_page = i;
-                    ui.quit_armed = false;
-                    handled = true;
-                    break;
-                }
-            }
-            if !handled && ui.settings_page == 0 {
-                // 「退出游戏」：点一次进入确认态，再点一次才真的退出（防误触）。
-                if inside(ui::quit_button_rect()) {
-                    handled = true;
-                    if ui.quit_armed {
-                        trace("退出游戏（用户确认）——收尾：杀掉宿主与 AI 子进程");
-                        // 显式退出时把子进程收干净；否则 Bot 的 stdout 会被截断成
-                        // BrokenPipe 堆栈，宿主还要靠「席位掉线」才能结束。
-                        kill_children(&mut net.children);
-                        std::process::exit(0);
-                    }
-                    ui.quit_armed = true;
-                    ui.status = "再点一次「退出游戏」确认".into();
-                }
-                if !handled {
-                    for (permille, r) in ui::speed_button_rects() {
-                        if inside(r) {
-                            handled = true;
-                            for cmd in ui.set_speed(permille) {
-                                trace(&format!("→ 指令 seq {} 游戏速度 {}‰", cmd.seq, permille));
-                                if let Some(a) = sfx.as_ref() {
-                                    a.sfx(&a.click);
-                                }
-                                let _ = net.cmd_tx.send(cmd);
-                            }
-                            break;
-                        }
-                    }
-                }
-                if !handled {
-                    // 缩放（本地渲染参数，不需要指令）：设置面板里的四档
-                    for (zoom, r) in ui::zoom_button_rects() {
-                        if inside(r) {
-                            handled = true;
-                            ui.camera.zoom = zoom;
-                            ui.camera.clamp_to_map(map.w, map.h, screen);
-                            if let Some(a) = sfx.as_ref() {
-                                a.sfx(&a.click);
-                            }
-                            break;
-                        }
-                    }
-                }
-            } else if !handled {
-                // 音频页三个开关（立即生效，无需保存）
-                for (i, r) in ui::audio_toggle_rects() {
-                    if inside(r) {
-                        handled = true;
-                        match i {
-                            0 => ui.audio_master = !ui.audio_master,
-                            1 => ui.audio_build = !ui.audio_build,
-                            _ => ui.audio_eva = !ui.audio_eva,
-                        }
-                        let on = match i {
-                            0 => ui.audio_master,
-                            1 => ui.audio_build,
-                            _ => ui.audio_eva,
-                        };
-                        ui.status = format!(
-                            "{}：{}",
-                            match i {
-                                0 => "总音效",
-                                1 => "建造音效",
-                                _ => "EVA 播报",
-                            },
-                            if on { "开" } else { "关" }
-                        );
-                        if let Some(a) = sfx.as_ref() {
-                            a.sfx(&a.click);
-                        }
-                        break;
-                    }
-                }
-            }
-            if handled {
-                ui.quit_armed = ui.quit_armed && ui.settings_page == 0;
-            } else if !inside(ui::settings_button_rect()) {
-                ui.settings_open = false;
-                ui.quit_armed = false;
-            }
-            settings_consumed = true;
-        }
-        if is_mouse_button_pressed(MouseButton::Left) {
-            let (mx, my) = mouse_position();
-            let inside = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
-            let mut consumed = false;
-            // 侧栏底部「设置」按钮
-            if inside(ui::settings_button_rect()) {
-                ui.settings_open = !ui.settings_open;
-                consumed = true;
-            }
-            for (i, r) in ui::tab_rects().iter().enumerate() {
-                if inside(*r) {
-                    ui.active_tab = i;
-                    consumed = true;
-                }
-            }
-            // 雷达点击 = 相机跳转（旁观也允许）
-            if !consumed {
-                let r = ui::radar_rect();
-                if inside(r) {
-                    let gx = ((mx - r.0) / r.2 * map.w as f32).clamp(0.0, map.w as f32);
-                    let gy = ((my - r.1) / r.3 * map.h as f32).clamp(0.0, map.h as f32);
-                    ui.camera.x = gx;
-                    ui.camera.y = gy;
-                    ui.camera.clamp_to_map(map.w, map.h, screen);
-                    consumed = true;
-                }
-            }
-            // 图标格 = 点选条目（与 B 菜单同一路径）；不可建造 → 只提示，不发指令
-            if !consumed {
-                let hits: Vec<_> = ui::icon_rects(&rules, ui.active_tab)
-                    .into_iter()
-                    .filter(|(_, r)| inside(*r))
-                    .collect();
-                if let Some((item, _)) = hits.first().copied() {
-                    let (ok, why) = ui::can_enqueue(last_obs.as_ref(), &rules, ui.slot, item);
-                    let ready = last_obs
-                        .as_ref()
-                        .map(|o| o.pending_placement.contains(&item))
-                        .unwrap_or(false);
-                    if ok || ready || ui::icon_rects(&rules, ui.active_tab).is_empty() {
-                        let pend: Vec<u32> = last_obs.as_ref().map(|o| o.pending_placement.clone()).unwrap_or_default();
-            let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, ore: &ore_now, pending: &pend, rules: &rules, screen };
-                        for cmd in ui.pick_item(&view, item) {
-                            if let Some(a) = sfx.as_ref() {
-                                a.sfx(&a.click);
-                            }
-                            let _ = net.cmd_tx.send(cmd);
-                        }
-                    } else {
-                        ui.status = format!("不可建造：{why}");
-                    }
-                    consumed = true;
-                }
-            }
-            sidebar_consumed = consumed;
-        }
-
-        // 右键侧栏图标 = 取消该类别最后一条生产（退款按剩余进度）
-        if is_mouse_button_pressed(MouseButton::Right) {
-            let (mx, my) = mouse_position();
-            let inside = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
-            let hit = ui::icon_rects(&rules, ui.active_tab)
-                .into_iter()
-                .find(|(_, r)| inside(*r));
-            if let Some((item, _)) = hit {
-                let pend: Vec<u32> = last_obs.as_ref().map(|o| o.pending_placement.clone()).unwrap_or_default();
-            let view = View { entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]), map: &map, ore: &ore_now, pending: &pend, rules: &rules, screen };
-                for cmd in ui.cancel_item(&view, item) {
-                    if let Some(a) = sfx.as_ref() {
-                        a.sfx(&a.click);
-                    }
-                    let _ = net.cmd_tx.send(cmd);
-                }
-                sidebar_consumed = true;
-            }
-        }
-
-        // 2. 输入 → 抽象事件（每帧无条件推 Ev::Move，含无按键悬停——放置预览逐帧
-        //    跟随指针；--demo 时输入全为合成、真实设备事件不进状态机）。
-        let mut evs = if cfg.demo { Vec::new() } else { collect_events() };
-        let mut fired: Vec<usize> = Vec::new();
-        while cfg.demo && demo_next < DEMO_TIMELINE.len() {
-            let el = demo_start.elapsed().as_millis() as u64;
-            let (at, _step) = DEMO_TIMELINE[demo_next];
-            if el < at {
-                break;
-            }
-            evs.extend(demo_fire(demo_next, &cfg, &map, &rules, &ui, last_obs.as_ref(), screen));
-            fired.push(demo_next);
-            demo_next += 1;
-        }
-        let pend: Vec<u32> = last_obs.as_ref().map(|o| o.pending_placement.clone()).unwrap_or_default();
-        let view = View {
-            entities: last_obs.as_ref().map(|o| o.entities.as_slice()).unwrap_or(&[]),
-            map: &map,
-            ore: &ore_now,
-            pending: &pend,
-            rules: &rules,
-            screen,
-        };
-        // demo 合成：真实流程要等生产完工（pending），这里在放置相关步骤保持预览，
-        // 仅为「预览/非法拒绝/合法放置」画面与截图；不影响正式流程。
-        if cfg.demo && (8..=12).contains(&demo_next) && !fired.contains(&7) && ui.placing.is_none() {
-            if let Some((item, _)) = rules
-                .items
-                .iter()
-                .find(|(_, d)| d.category == engine::ruleset::ItemCategory::Building)
-            {
-                ui.placing = Some(*item);
-            }
-        }
-
-        for ev in evs {
-            // 设置面板打开时：Esc 只关面板（不退放置/不投降）。
-            if ui.settings_open && matches!(ev, Ev::Esc) {
-                ui.settings_open = false;
-                ui.quit_armed = false;
-                continue;
-            }
-            // 侧栏/设置那次点击已被消费 → 不再落到世界（避免"点图标顺手给单位下移动令"）。
-            if (sidebar_consumed || settings_consumed)
-                && matches!(ev, Ev::Down { .. } | Ev::Up { .. })
-            {
-                continue;
-            }
-            for cmd in ui.on_event(ev, &view) {
-                trace(&format!(
-                    "→ 指令 seq {} tick {} {:?} ({})",
-                    cmd.seq,
-                    cmd.tick,
-                    cmd.kind,
-                    if cfg.spectator { "旁观不应出现！" } else { "ok" }
-                ));
-                if let Some(a) = sfx.as_ref() {
-                    a.sfx(&a.click);
-                }
-                if net.cmd_tx.send(cmd).is_err() {
-                    trace("指令通道已关闭（宿主收尾）");
-                }
-            }
-        }
-
-        // 右键抬起事件丢失（在窗口外松开 / 失焦）→ 兜底清拖拽状态，
-        // 否则拖拽态会卡住，之后鼠标一动地图就跟着跑。
-        if !is_mouse_button_down(MouseButton::Right) {
-            ui.abort_right_drag();
-        }
-
-        // 2.4 EVA 播报：新建筑/新单位出现即播；终局播胜负
-        if let (Some(a), Some(obs)) = (sfx.as_ref(), last_obs.as_ref()) {
-            for e in &obs.entities {
-                if !seen.insert(e.id) {
-                    continue;
-                }
-                if e.owner != ui.slot {
-                    continue;
-                }
-                let Some(def) = rules.items.get(&e.kind) else { continue };
-                if def.is_conyard {
-                    a.eva(&a.conyard_ready);
-                } else if def.category == engine::ruleset::ItemCategory::Building {
-                    a.eva(&a.building_complete);
-                } else {
-                    a.eva(&a.unit_ready);
-                }
-            }
-            // 敌军来袭：只有敌方**作战单位**（带武器）进入己方实体 8 格内才报。
-            // 之前是「任何新敌方单位出现就报」——AI 一造兵就不停播，与实际交战无关。
-            if !ui.spectator {
-                let mine: Vec<(f32, f32)> = obs
-                    .entities
-                    .iter()
-                    .filter(|e| e.owner == ui.slot)
-                    .map(|e| {
-                        (
-                            e.pos_x as f32 / COORD_SCALE as f32,
-                            e.pos_y as f32 / COORD_SCALE as f32,
-                        )
-                    })
-                    .collect();
-                let mut threats: std::collections::BTreeSet<u64> = Default::default();
-                if !mine.is_empty() {
-                    for e in obs.entities.iter().filter(|e| e.owner != ui.slot) {
-                        let armed = rules
-                            .items
-                            .get(&e.kind)
-                            .map(|d| d.weapon.is_some())
-                            .unwrap_or(false);
-                        if !armed {
-                            continue;
-                        }
-                        let (ex, ey) = (
-                            e.pos_x as f32 / COORD_SCALE as f32,
-                            e.pos_y as f32 / COORD_SCALE as f32,
-                        );
-                        if mine
-                            .iter()
-                            .any(|(mx, my)| (ex - mx).hypot(ey - my) <= THREAT_RADIUS)
-                        {
-                            threats.insert(e.id);
-                        }
-                    }
-                }
-                // 只在「有新的敌人进入威胁圈」时播；持续贴近不重复刷屏。
-                let fresh = threats.difference(&threat_ids).next().is_some();
-                if fresh && last_incoming_sfx.elapsed().as_secs_f32() > 8.0 {
-                    last_incoming_sfx = Instant::now();
-                    trace(&format!("EVA 敌军来袭（威胁 {} 个）", threats.len()));
-                    a.eva(&a.enemy_incoming);
-                }
-                threat_ids = threats;
-            }
-            if !announced_end {
-                if let Some(end) = net.end.lock().expect("end").as_ref() {
+        // 终局帧即使 tick 未变也要播一次胜负音。
+        if !self.audio.announced_end {
+            if let Some(a) = self.sfx.as_ref() {
+                let end_guard = self.net.end.lock().expect("end 锁");
+                if let Some(end) = end_guard.as_ref() {
                     use engine::Verdict;
-                    // 观战时按「正在看的那一席」播：AI 掉线判负不能再播「胜利」。
-                    match ui::end_sound(end, ui.slot, ui.spectator, cfg.economy_seat) {
+                    match ui::end_sound(end, self.ui.slot, self.ui.spectator, self.cfg.economy_seat) {
                         Some(Verdict::Win) => a.eva(&a.victory),
                         Some(Verdict::Lose) => a.eva(&a.defeat),
                         _ => {}
                     }
-                    announced_end = true;
+                    self.audio.announced_end = true;
                 }
             }
         }
+        // 3. 相机 + 显示平滑；4. 绘制。
+        self.step_camera(screen);
+        self.step_disp();
+        self.draw(screen);
+    }
 
-        // 2.45 战斗/经济音效：受击、死亡、断电
-        if let (Some(a), Some(obs)) = (sfx.as_ref(), last_obs.as_ref()) {
-            let mut cur: std::collections::BTreeMap<u64, (u8, i64, bool)> = Default::default();
-            for e in &obs.entities {
-                let is_cy = rules
-                    .items
-                    .get(&e.kind)
-                    .map(|d| d.is_conyard)
-                    .unwrap_or(false);
-                cur.insert(e.id, (e.owner, e.hp, is_cy));
+    /// HUD 点击 + 世界输入（C1 过滤与 C10 hud_input 归位）。
+    fn process_input(&mut self, screen: (f32, f32)) {
+        let mut evs = if self.cfg.demo { Vec::new() } else { collect_events() };
+        let mut fired: Vec<usize> = Vec::new();
+        while self.cfg.demo && self.demo_next < DEMO_TIMELINE.len() {
+            let el = self.demo_start.elapsed().as_millis() as u64;
+            let (at, _step) = DEMO_TIMELINE[self.demo_next];
+            if el < at {
+                break;
             }
-            for (id, (owner, hp, _is_cy)) in cur.iter() {
-                if let Some((_p_owner, p_hp, _)) = prev.get(id) {
-                    if hp < p_hp {
-                        // 任意掉血 = 有交火：枪声（高频节流）
-                        if last_shot_sfx.elapsed().as_secs_f32() > 0.12 {
-                            a.sfx(&a.shot);
-                            last_shot_sfx = Instant::now();
+            let step = self.demo_next;
+            evs.extend(demo_fire(
+                step,
+                &self.cfg,
+                &self.map,
+                &self.rules,
+                &self.ui,
+                self.last_obs.as_ref(),
+                screen,
+            ));
+            fired.push(step);
+            self.demo_next += 1;
+        }
+        self.fired = fired;
+        // PF10：直接借用观察面的待放置列表（不每帧 clone）。
+        let pend: &[u32] = self
+            .last_obs
+            .as_ref()
+            .map(|o| o.pending_placement.as_slice())
+            .unwrap_or(&[]);
+        // demo 合成：真实流程要等生产完工（pending），这里在放置相关步骤保持预览，
+        // 仅为「预览/非法拒绝/合法放置」画面与截图；不影响正式流程。
+        if self.cfg.demo
+            && (8..=12).contains(&self.demo_next)
+            && !self.fired.contains(&7)
+            && self.ui.placing.is_none()
+        {
+            if let Some((item, _)) = self.rules.items.iter().find(|(_, d)| {
+                d.category == engine::ruleset::ItemCategory::Building
+            }) {
+                self.ui.placing = Some(*item);
+            }
+        }
+        let mut cmds: Vec<PlayerCommand> = Vec::new();
+        let mut world_evs: Vec<Ev> = Vec::new();
+        let layout = self.hud_layout(screen);
+        if self.cfg.demo {
+            world_evs = evs;
+        } else {
+            for ev in evs {
+                if let Some(input) = hud_input::InputEvent::from_ev(ev) {
+                    let obs_ref = self.last_obs.as_ref().unwrap_or(&self.empty_obs);
+                    let res = hud_input::hud_click(
+                        &mut self.ui,
+                        obs_ref,
+                        &self.rules,
+                        &layout,
+                        &input,
+                    );
+                    if res.quit {
+                        trace("退出游戏（用户确认）——收尾：杀掉宿主与 AI 子进程");
+                        self.net.guard.kill_now();
+                        std::process::exit(0);
+                    }
+                    if res.click_sfx {
+                        if let Some(a) = self.sfx.as_ref() {
+                            a.sfx(&a.click);
                         }
-                        // 己方建筑挨打 → EVA（低频节流）
-                        if *owner == ui.slot && last_damage_sfx.elapsed().as_secs_f32() > 1.2 {
-                            a.eva(&a.base_attacked);
-                            last_damage_sfx = Instant::now();
-                        }
+                    }
+                    cmds.extend(res.cmds);
+                    if res.consumed {
+                        continue;
                     }
                 }
-            }
-            // 资金上涨 = 矿车卸货 → 采矿音（节流 2.5s）
-            if !ui.spectator {
-                let f = obs.economy.funds;
-                if let Some(p) = prev_funds {
-                    if f > p && last_harvest_sfx.elapsed().as_secs_f32() > 2.5 {
-                        a.sfx(&a.harvest);
-                        last_harvest_sfx = Instant::now();
-                    }
-                }
-                prev_funds = Some(f);
-            }
-            // 生产队列推进 = 建造音（节流 2s）
-            if obs.production.iter().any(|q| q.progress > 0)
-                && last_build_sfx.elapsed().as_secs_f32() > 2.0
-            {
-                a.build(&a.build);
-                last_build_sfx = Instant::now();
-            }
-            // 消失的实体 → 爆炸；敌方建造厂消失 → 专门播报
-            for (id, (owner, _, is_cy)) in prev.iter() {
-                if !cur.contains_key(id) {
-                    a.sfx(&a.boom);
-                    if *owner != ui.slot && *is_cy {
-                        a.eva(&a.enemy_conyard_down);
-                    }
-                }
-            }
-            // 资金见底提示（限流 8s）
-            if !ui.spectator && obs.economy.funds < 600 && last_nofunds_sfx.elapsed().as_secs_f32() > 8.0 {
-                last_nofunds_sfx = Instant::now();
-                a.eva(&a.no_funds);
-            }
-            // 断电（供需翻转）只播一次
-            let (sup, dem) = (obs.economy.power_supply, obs.economy.power_demand);
-            if !ui.spectator {
-                if dem > sup && !low_power_announced {
-                    a.eva(&a.low_power);
-                    low_power_announced = true;
-                } else if dem <= sup {
-                    low_power_announced = false;
-                }
-            }
-            prev = cur;
-        }
-
-        // 2.5 朝向跟踪（渲染用：从相邻帧位移推导 8 方向）
-        if let Some(obs) = last_obs.as_ref() {
-            for e in &obs.entities {
-                facings.observe(e.id, e.pos_x, e.pos_y);
-                turrets.observe(e.id, e.turret);
+                world_evs.push(ev);
             }
         }
+        let layout = self.hud_layout(screen);
+        for ev in world_evs {
+            // 设置面板打开时：Esc 只关面板（不退放置/不投降）。
+            if self.ui.settings_open && matches!(ev, Ev::Esc) {
+                self.ui.settings_open = false;
+                self.ui.quit_armed = false;
+                continue;
+            }
+            // C1：指针在 HUD 上 → 本帧按下/抬起不进世界（拖动中在 HUD 抬起仍交给世界收尾）。
+            if let Ev::Down { x, y, .. } | Ev::Up { x, y, .. } = ev {
+                let hit_hud = ui::hud_hit(screen, (x, y), &layout);
+                let drag_active = self.ui.drag_from.is_some() || self.ui.right_drag_from.is_some();
+                let is_up = matches!(ev, Ev::Up { .. });
+                if hit_hud && !(is_up && drag_active) {
+                    continue;
+                }
+            }
+            let entities = self
+                .last_obs
+                .as_ref()
+                .map(|o| o.entities.as_slice())
+                .unwrap_or(&[]);
+            let view = make_view(
+                entities,
+                &self.map,
+                &self.cache.ore_now,
+                &self.disp,
+                pend,
+                &self.rules,
+                screen,
+            );
+            cmds.extend(self.ui.on_event(ev, &view));
+        }
+        // 右键抬起事件丢失（窗口外松开 / 失焦）→ 兜底清拖拽状态。
+        if !is_mouse_button_down(MouseButton::Right) {
+            self.ui.abort_right_drag();
+        }
+        for cmd in cmds {
+            trace(&format!(
+                "→ 指令 seq {} tick {} {:?} ({})",
+                cmd.seq,
+                cmd.tick,
+                cmd.kind,
+                if self.cfg.spectator { "旁观不应出现！" } else { "ok" }
+            ));
+            if let Some(a) = self.sfx.as_ref() {
+                a.sfx(&a.click);
+            }
+            if self.net.cmd_tx.send(cmd).is_err() {
+                trace("指令通道已关闭（宿主收尾）");
+            }
+        }
+    }
 
-        // 3. 相机平移：方向键 + **屏幕边缘滚屏**（RA2 手感；旁观也允许）。
-        //    帧率无关（按 60fps 归一）；`pan_screen(+)` = 相机朝该方向移动。
+    /// 相机平移：方向键 + 屏幕边缘滚屏（C5：贴边 1.5 秒无鼠标移动自动停止）。
+    fn step_camera(&mut self, screen: (f32, f32)) {
         let frame = (get_frame_time() * 60.0).clamp(0.0, 3.0);
-        let speed = 0.45 * 24.0 / ui.camera.zoom.max(1.0) * 24.0 * frame;
+        let speed = 0.45 * 24.0 / self.ui.camera.zoom.max(1.0) * 24.0 * frame;
         let key_dx =
             (is_key_down(KeyCode::Right) as i32 - is_key_down(KeyCode::Left) as i32) as f32;
         let key_dy =
             (is_key_down(KeyCode::Down) as i32 - is_key_down(KeyCode::Up) as i32) as f32;
-        // 设置面板打开时不滚屏（避免在弹窗上误触）；侧栏右缘那条窄边仍可滚。
-        let (edge_dx, edge_dy) = if ui.settings_open || cfg.demo || !pointer_in_window() {
-            (0.0, 0.0)
-        } else {
-            let (mx, my) = mouse_position();
-            input::edge_scroll(mx, my, screen)
-        };
+        let (edge_dx, edge_dy) =
+            if self.ui.settings_open || self.cfg.demo || !pointer_in_window() {
+                (0.0, 0.0)
+            } else {
+                let (mx, my) = mouse_position();
+                let (dx, dy) = input::edge_scroll(mx, my, screen);
+                let at_edge = dx != 0.0 || dy != 0.0;
+                if input::edge_scroll_allowed(self.last_mouse_move_secs, get_time(), at_edge) {
+                    (dx, dy)
+                } else {
+                    (0.0, 0.0)
+                }
+            };
         let (pan_x, pan_y) = (key_dx + edge_dx, key_dy + edge_dy);
         if pan_x != 0.0 || pan_y != 0.0 {
-            // 边缘滚屏比键盘稍快一点（RA2 的贴边手感）
             let k = if edge_dx != 0.0 || edge_dy != 0.0 { 1.35 } else { 1.0 };
-            ui.camera.pan_screen(pan_x * speed * k, pan_y * speed * k);
+            self.ui.camera.pan_screen(pan_x * speed * k, pan_y * speed * k);
         }
-        ui.camera.clamp_to_map(map.w, map.h, screen);
+        self.ui.camera.clamp_to_map(self.map.w, self.map.h, screen);
+    }
 
-        // 3.5 实体显示坐标平滑：朝权威位置逐帧逼近（消除 20Hz 采样的格子跳动）。
-        if let Some(obs) = last_obs.as_ref() {
+    /// 实体显示坐标平滑：朝权威位置逐帧逼近（消除 20Hz 采样的格子跳动）。
+    fn step_disp(&mut self) {
+        if let Some(obs) = self.last_obs.as_ref() {
             let k = (get_frame_time() * 18.0).clamp(0.0, 1.0);
-            disp.retain(|id, _| obs.entities.iter().any(|e| e.id == *id));
             for e in &obs.entities {
                 let tx = e.pos_x as f32 / COORD_SCALE as f32;
                 let ty = e.pos_y as f32 / COORD_SCALE as f32;
-                match disp.get_mut(&e.id) {
+                match self.disp.get_mut(&e.id) {
                     Some(p) => {
                         p.0 += (tx - p.0) * k;
                         p.1 += (ty - p.1) * k;
                     }
                     None => {
-                        disp.insert(e.id, (tx, ty));
+                        self.disp.insert(e.id, (tx, ty));
                     }
                 }
             }
         }
+    }
 
-        // 4. 绘制（`--shot-dir` 时关键画面先渲到 RT 存 BMP，再照常上屏）。
-        let end_guard = net.end.lock().expect("end 锁");
+    /// 绘制（含 `--shot-dir` 截图与 AI 面板全局锚点滚动）。
+    fn draw(&mut self, screen: (f32, f32)) {
+        let pend: &[u32] = self
+            .last_obs
+            .as_ref()
+            .map(|o| o.pending_placement.as_slice())
+            .unwrap_or(&[]);
+        let fired = std::mem::take(&mut self.fired);
+        let end_guard = self.net.end.lock().expect("end 锁");
         let scene = Scene {
-            obs: last_obs.as_ref(),
-            map: &map,
-            ore: &ore_now,
-            disp: &disp,
-            rules: &rules,
-            ui: &ui,
-            facings: &facings,
-            turrets: &turrets,
-            sprites: sprites.as_ref(),
-            lang,
-            font: cjk_font.as_ref(),
+            obs: self.last_obs.as_ref(),
+            map: &self.map,
+            ore: &self.cache.ore_now,
+            disp: &self.disp,
+            rules: &self.rules,
+            ui: &self.ui,
+            facings: &self.cache.facings,
+            turrets: &self.cache.turrets,
+            sprites: self.sprites.as_ref(),
+            lang: self.lang,
+            font: self.cjk_font.as_ref(),
             end: end_guard.as_ref(),
-            teams: &cfg.teams,
-            closed: net.closed.load(Ordering::SeqCst),
+            teams: &self.cfg.teams,
+            closed: self.net.closed.load(Ordering::SeqCst),
+            ground: &self.ground,
         };
-        if let Some(dir) = &cfg.shot_dir {
+        if let Some(dir) = &self.cfg.shot_dir {
             for s in &fired {
                 if let Some((_, name)) = SHOT_STEPS.iter().find(|(i, _)| i == s) {
-                    render_shot(dir, name, &scene, lang, cjk_font.as_ref());
+                    render_shot(dir, name, &scene, self.lang, self.cjk_font.as_ref());
                 }
             }
-            if !shot_banner_done && scene.end.is_some() {
-                render_shot(dir, "shot_banner", &scene, lang, cjk_font.as_ref());
-                shot_banner_done = true;
+            if !self.shot_banner_done && scene.end.is_some() {
+                render_shot(dir, "shot_banner", &scene, self.lang, self.cjk_font.as_ref());
+                self.shot_banner_done = true;
             }
         }
         render::draw(&scene);
@@ -1634,78 +1258,147 @@ async fn run(
             scene.map,
             scene.ore,
             &scene.ui.camera,
-            ui.slot,
-            ui.spectator,
-            cfg.economy_seat,
-            ui.active_tab,
-            &last_obs.as_ref().map(|o| o.pending_placement.clone()).unwrap_or_default(),
-            lang,
-            cjk_font.as_ref(),
-            sprites.as_ref(),
+            self.ui.slot,
+            self.ui.spectator,
+            self.cfg.economy_seat,
+            self.ui.active_tab,
+            pend,
+            self.lang,
+            self.cjk_font.as_ref(),
+            self.sprites.as_ref(),
         );
         ui::draw_selection_panel(
             scene.obs,
             scene.rules,
-            &ui.selection,
-            lang,
-            cjk_font.as_ref(),
-            sprites.as_ref(),
+            &self.ui.selection,
+            self.lang,
+            self.cjk_font.as_ref(),
+            self.sprites.as_ref(),
         );
-        if cfg.llm.is_some() {
-            let lines = net.ai_lines.lock().expect("ai lines");
-            let dead = net.ai_dead.lock().expect("ai dead");
-            let status = net.ai_status.lock().expect("ai status").clone();
-            // 注意：`end_guard` 已在上面持锁到本帧结束，这里**不能**再锁一次
-            // （std::sync::Mutex 不可重入 → 会当场死锁，表现为窗口卡在启动画面）。
+        if self.cfg.llm.is_some() {
+            let dead = self.net.ai_dead.lock().expect("ai dead").clone();
+            let status = self.net.ai_status.lock().expect("ai status").clone();
             let finished = end_guard.is_some();
-            let (px, py, pw, ph) = ui::ai_panel_rect(screen_height());
+            let (px, py, pw, ph) = ui::ai_panel_rect(screen.1);
             let (mxp, myp) = mouse_position();
             let hover = mxp >= px && mxp <= px + pw && myp >= py && myp <= py + ph;
             let status_rows = ui::ai_panel_status_rows(status.as_deref());
-            let visible = ui::ai_panel_visible_rows(screen_height(), status_rows);
-            let total = ui::ai_panel_row_count(&lines);
-            if hover {
-                // macroquad 0.4 的 mouse_wheel 返回 (x, y)；只用纵向。
-                let (_, wheel_y) = mouse_wheel();
-                if wheel_y != 0.0 {
-                    ai_view_end =
-                        ui::ai_view_end(ai_view_end, wheel_y, total, visible);
+            let visible = ui::ai_panel_visible_rows(screen.1, status_rows);
+            // PF11：锁内只做滚动钳制 + 拷出可见窗口（≤ 面板行数），立刻释放锁。
+            let (window, local_total, dropped, clamped_local, end_row) = {
+                let lines = self.net.ai_lines.lock().expect("ai lines");
+                let dropped = ui::ai_dropped_rows(&lines);
+                let local_total = ui::ai_panel_row_count(&lines);
+                let total = local_total + dropped as usize;
+                let mut ai_view_end = self.ai_view_end;
+                if hover {
+                    let (_, wheel_y) = mouse_wheel();
+                    if wheel_y != 0.0 {
+                        ai_view_end = ui::ai_view_end(ai_view_end, wheel_y, total, visible);
+                    }
                 }
-            }
-            if is_key_pressed(KeyCode::PageUp) {
-                ai_view_end = ui::ai_view_page(ai_view_end, 1, total, visible);
-            }
-            if is_key_pressed(KeyCode::PageDown) {
-                ai_view_end = ui::ai_view_page(ai_view_end, -1, total, visible);
-            }
-            ai_view_end = ui::draw_ai_panel(
-                ui::ai_panel_state(&lines, ui::panel_dead(dead.as_deref(), finished), true),
+                if is_key_pressed(KeyCode::PageUp) {
+                    ai_view_end = ui::ai_view_page(ai_view_end, 1, total, visible);
+                }
+                if is_key_pressed(KeyCode::PageDown) {
+                    ai_view_end = ui::ai_view_page(ai_view_end, -1, total, visible);
+                }
+                let local_view = ui::ai_local_view(ai_view_end, dropped, local_total, visible);
+                let (start, end, clamped_local) =
+                    ui::ai_visible_window(local_total, local_view, visible);
+                let window: Vec<String> = lines
+                    .iter()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .cloned()
+                    .collect();
+                (window, local_total, dropped, clamped_local, end)
+            };
+            self.ai_view_end = ui::ai_global_view(clamped_local, dropped);
+            ui::draw_ai_panel_window(
+                &window,
+                local_total,
+                clamped_local,
+                end_row,
+                ui::panel_dead(dead.as_deref(), finished),
                 status.as_deref(),
-                ai_view_end,
-                lang,
-                cjk_font.as_ref(),
+                self.lang,
+                self.cjk_font.as_ref(),
             );
         }
-        ui::draw_message_bar(&ui.status, lang, cjk_font.as_ref());
-        ui::draw_settings_button(ui.settings_open, lang, cjk_font.as_ref());
-        ui::draw_settings_panel(&ui, lang, cjk_font.as_ref());
-        if let Some(result) = ui.defeated {
+        ui::draw_message_bar(&self.ui.status, self.lang, self.cjk_font.as_ref());
+        ui::draw_settings_button(self.ui.settings_open, self.lang, self.cjk_font.as_ref());
+        ui::draw_settings_panel(&self.ui, self.lang, self.cjk_font.as_ref());
+        if let Some(result) = self.ui.defeated {
             render::draw_defeat_overlay(result);
         }
-        // 用「画这一帧时」的状态再判一次：本帧刚按 Esc 开面板也能立刻还回系统光标
-        if !ui.settings_open && pointer_in_window() {
-            ui::draw_custom_cursor(scene.obs, scene.rules, scene.ui);
+        // 用「画这一帧时」的状态再判一次：本帧刚按 Esc 开面板也能立刻还回系统光标。
+        if !self.ui.settings_open && pointer_in_window() {
+            ui::draw_custom_cursor(scene.obs, scene.rules, scene.map, scene.ore, scene.ui);
         }
-        if cfg.demo && demo_next >= DEMO_TIMELINE.len() {
-            let (last_at, _) = DEMO_TIMELINE[DEMO_TIMELINE.len() - 1];
-            // 终局横幅留 2.5s 可见窗口（截图 + 人读）。
-            if demo_start.elapsed().as_millis() as u64 > last_at + 2500 {
-                trace("demo 冒烟脚本走完，自动退出");
+    }
+
+    fn demo_done(&self) -> bool {
+        if !self.cfg.demo || self.demo_next < DEMO_TIMELINE.len() {
+            return false;
+        }
+        let (last_at, _) = DEMO_TIMELINE[DEMO_TIMELINE.len() - 1];
+        self.demo_start.elapsed().as_millis() as u64 > last_at + 2500
+    }
+}
+
+/// 游戏主循环（macroquad 帧循环）：状态与行为在 [`Game`] 中，顶层只留帧调度。
+async fn run(
+    cfg: Cfg,
+    map: MapData,
+    rules: Ruleset,
+    net: Net,
+    cjk_font: Option<Font>,
+    lang: l10n::Lang,
+) {
+    let bench = cfg.bench && cfg.demo;
+    let mut game = Game::new(cfg, map, rules, net, cjk_font, lang).await;
+    let mut bench_ms: Vec<f64> = Vec::new();
+    let mut frames: u64 = 0;
+    loop {
+        let t0 = Instant::now();
+        game.step();
+        let work_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if bench {
+            frames += 1;
+            // 前两帧包含材质/字体首次上传，不计入稳定态帧时间。
+            if frames > 2 {
+                bench_ms.push(work_ms);
+            }
+            if game.demo_start.elapsed().as_millis() as u64 >= 10_000 {
+                print_bench(&mut bench_ms);
                 std::process::exit(0);
             }
         }
+        if game.demo_done() {
+            trace("demo 冒烟脚本走完，自动退出");
+            std::process::exit(0);
+        }
         next_frame().await;
     }
+}
+
+/// `--demo --bench` 输出：一行便于脚本解析的 `bench avg_ms=.. p95_ms=.. max_ms=..`。
+fn print_bench(ms: &mut Vec<f64>) {
+    if ms.is_empty() {
+        println!("bench avg_ms=0.000 p95_ms=0.000 max_ms=0.000 frames=0");
+        return;
+    }
+    ms.sort_by(|a, b| a.total_cmp(b));
+    let sum: f64 = ms.iter().sum();
+    let avg = sum / ms.len() as f64;
+    let idx = ((ms.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(ms.len() - 1);
+    let p95 = ms[idx];
+    let max = *ms.last().unwrap();
+    println!(
+        "bench avg_ms={avg:.3} p95_ms={p95:.3} max_ms={max:.3} frames={}",
+        ms.len()
+    );
 }
 
 /// macroquad 事件 → 抽象 [`Ev`]。指针移动**每帧无条件**转发（含无按键悬停），
@@ -1743,14 +1436,43 @@ fn collect_events() -> Vec<Ev> {
     if ctrl && is_key_pressed(KeyCode::A) {
         evs.push(Ev::CtrlA);
     }
-    if let Some(ch) = get_char_pressed() {
-        if let Some(n) = ch.to_digit(10) {
-            if (1..=9).contains(&n) {
-                evs.push(if ctrl { Ev::CtrlNum(n as u8) } else { Ev::Num(n as u8) });
+    // C5：编队快捷键用物理键（Windows 上 Ctrl+数字不产生 WM_CHAR），同帧可多个。
+    for code in [
+        KeyCode::Key1,
+        KeyCode::Key2,
+        KeyCode::Key3,
+        KeyCode::Key4,
+        KeyCode::Key5,
+        KeyCode::Key6,
+        KeyCode::Key7,
+        KeyCode::Key8,
+        KeyCode::Key9,
+        KeyCode::Key0,
+    ] {
+        if let Some(n) = group_key(code).filter(|n| *n != 0) {
+            if is_key_pressed(code) {
+                evs.push(if ctrl { Ev::CtrlNum(n) } else { Ev::Num(n) });
             }
         }
     }
     evs
+}
+
+/// 物理数字键 → 编队号（Key1..=Key9 → 1..=9，Key0 → 0；其它键 → None）。
+fn group_key(code: KeyCode) -> Option<u8> {
+    match code {
+        KeyCode::Key1 => Some(1),
+        KeyCode::Key2 => Some(2),
+        KeyCode::Key3 => Some(3),
+        KeyCode::Key4 => Some(4),
+        KeyCode::Key5 => Some(5),
+        KeyCode::Key6 => Some(6),
+        KeyCode::Key7 => Some(7),
+        KeyCode::Key8 => Some(8),
+        KeyCode::Key9 => Some(9),
+        KeyCode::Key0 => Some(0),
+        _ => None,
+    }
 }
 
 // ---- `--demo` 冒烟自检脚本（合成输入走同一条 on_event 路径）----
@@ -1792,7 +1514,7 @@ fn save_sprite_sheet(dir: &std::path::Path, sprites: Option<&sprites::Sprites>) 
         let mut y = 40.0;
         for m in sprites::Sprites::all_meta().iter().filter(|m| m.dirs == 1) {
             let mut x = 24.0;
-            for seat in 0..8u8 {
+            for seat in 0..sprites::FACTIONS as u8 {
                 sp.draw(m.key, seat, 0, 0, 0, x, y, kb);
                 x += m.cell.0 * kb + 6.0;
             }
@@ -1802,7 +1524,7 @@ fn save_sprite_sheet(dir: &std::path::Path, sprites: Option<&sprites::Sprites>) 
         y += 16.0;
         for m in sprites::Sprites::all_meta().iter().filter(|m| m.dirs > 1) {
             let mut x = 24.0;
-            for d in 0..8u8 {
+            for d in 0..sprites::FACTIONS as u8 {
                 sp.draw(m.key, 0, d, 0, 0, x, y, 1.0);
                 x += m.cell.0 + 6.0;
             }
@@ -1861,7 +1583,7 @@ fn render_shot(dir: &std::path::Path, name: &str, scene: &Scene, lang: l10n::Lan
     ui::draw_message_bar(&scene.ui.status, lang, cjk_font);
     ui::draw_settings_button(scene.ui.settings_open, lang, cjk_font);
     ui::draw_settings_panel(scene.ui, lang, cjk_font);
-    ui::draw_custom_cursor(scene.obs, scene.rules, scene.ui);
+    ui::draw_custom_cursor(scene.obs, scene.rules, scene.map, scene.ore, scene.ui);
     set_default_camera();
     let img = rt.texture.get_texture_data();
     let path = dir.join(format!("{name}.bmp"));
@@ -2082,4 +1804,24 @@ fn demo_legal_cell(
         }
     }
     (1.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_group_key_mapping() {
+        assert_eq!(group_key(KeyCode::Key1), Some(1));
+        assert_eq!(group_key(KeyCode::Key2), Some(2));
+        assert_eq!(group_key(KeyCode::Key3), Some(3));
+        assert_eq!(group_key(KeyCode::Key4), Some(4));
+        assert_eq!(group_key(KeyCode::Key5), Some(5));
+        assert_eq!(group_key(KeyCode::Key6), Some(6));
+        assert_eq!(group_key(KeyCode::Key7), Some(7));
+        assert_eq!(group_key(KeyCode::Key8), Some(8));
+        assert_eq!(group_key(KeyCode::Key9), Some(9));
+        assert_eq!(group_key(KeyCode::Key0), Some(0));
+        assert_eq!(group_key(KeyCode::A), None);
+    }
 }

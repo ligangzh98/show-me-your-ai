@@ -14,6 +14,7 @@
     python3 scripts/run_multi_matches.py --mode 1v2 --seeds 31 32 --jobs 2
     python3 scripts/run_multi_matches.py --players 5 --mode ffa --levels rookie,weak,medium,master,weak --seeds 41
     python3 scripts/run_multi_matches.py --seeds 51 --opponent python --speed 20
+    python3 scripts/run_multi_matches.py --self-check
 
 产物（默认 `out/analysis/<tag>_<seed>/`）：
     host.log / official0.log / official1.log / spectate.log
@@ -32,13 +33,17 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import os
 import pathlib
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
+
+from _platform import exe, parse_listening, python_cmd, reap, spawn as spawn_proc
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN = ROOT / "target" / "release"
@@ -97,49 +102,109 @@ def parse_host_log(path: pathlib.Path) -> dict[str, str]:
     return out
 
 
-def terminate(p: subprocess.Popen | None) -> None:
-    if p is None or p.poll() is not None:
-        return
-    p.terminate()
-    try:
-        p.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        p.kill()
+def parse_end_state(line: str) -> dict | None:
+    """解析终局行；未终局（null/none）返回 None，不做子串匹配。
+
+    支持两类行：
+    - JSON 行：`{"end_state": {...}}` 或 `{"end_state": null}`（或直接 end 对象）；
+    - 宿主 stdout 文本行：`end_state: winner seat 0; seat 0: WIN (...); ...`。
+    返回 dict 至少含 `winner` 与 `reason` 字段。
+    """
+    s = line.strip()
+    if s.startswith("[host] "):
+        s = s[len("[host] "):].strip()
+    if not s:
+        return None
+    if s.startswith("{"):
         try:
-            p.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pass
+            rec = json.loads(s)
+        except ValueError:
+            return None
+        if not isinstance(rec, dict):
+            return None
+        end = rec["end_state"] if "end_state" in rec else rec
+        if end is None:
+            return None
+        if isinstance(end, dict):
+            out = dict(end)
+            out.setdefault("winner", end.get("winner", end.get("outcome")))
+            out.setdefault("reason", end.get("reason", ""))
+            return out
+        return {"winner": end, "reason": ""}
+    if s.startswith("end_state:"):
+        val = s[len("end_state:"):].strip()
+        if val in ("", "none", "null"):
+            return None
+        m = re.search(r"winner seat (\d+)", val)
+        winner: object = ("winner seat " + m.group(1)) if m else ("draw" if val.startswith("draw") else val.split(";")[0])
+        reasons = re.findall(r"(?:LOSE|WIN|DRAW) \(([^)]*)\)", val)
+        reason = "; ".join(reasons)
+        return {"winner": winner, "reason": reason, "text": val}
+    return None
+
+
+def terminate(p: subprocess.Popen | None) -> None:
+    reap([p])
 
 
 def spawn(cmd: list[str], log_path: pathlib.Path):
     """启动子进程并把 stdout/stderr 落盘；返回 (进程, 文件句柄)。"""
     fh = log_path.open("w", encoding="utf-8")
-    p = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT)
+    p = spawn_proc(cmd, stdout=fh, stderr=subprocess.STDOUT)
     return p, fh
 
 
-def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
-            map_size: int) -> dict:
+def _retry_chmod(func, path, exc_info) -> None:
+    for _ in range(3):
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+            return
+        except Exception:
+            time.sleep(0.2)
+    exc = exc_info[1] if isinstance(exc_info, tuple) and len(exc_info) > 1 else exc_info
+    raise exc
+
+
+def _error_result(seed: int, notes: str) -> dict:
+    return {
+        "seed": seed,
+        "dir": "",
+        "status": "error",
+        "host_rc": None,
+        "ticks": "",
+        "final_hash": "",
+        "end_state": "",
+        "ore": "",
+        "notes": [notes],
+    }
+
+
+def _run_one_inner(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
+                   map_size: int) -> dict:
     tag = args.tag.replace("/", "_")
     d = args.out_dir / ("%s_%d" % (tag, seed))
+    result: dict = {"seed": seed, "dir": str(d), "status": "ok", "host_rc": None,
+                    "ticks": "", "final_hash": "", "end_state": "", "ore": "",
+                    "notes": []}
     if d.exists():
-        shutil.rmtree(d)
+        try:
+            shutil.rmtree(d, onerror=_retry_chmod)
+        except Exception as e:
+            result["notes"].append("rmtree: %r" % e)
     d.mkdir(parents=True, exist_ok=True)
     log = d / "match.ndjson"
     meta = d / "match.handshake.json"
-    port = free_port()
     if args.teams:
         teams_csv = args.teams
     elif args.mode == "ffa":
         teams_csv = ",".join(str(i) for i in range(args.players))
     else:
         teams_csv = "0," + ",".join(["1"] * (args.players - 1))
-    host = spec = None
+    host = None
+    spec = None
     bots: list[subprocess.Popen] = []
     handles = []
-    result: dict = {"seed": seed, "dir": str(d), "host_rc": None,
-                    "ticks": "", "final_hash": "", "end_state": "", "ore": "",
-                    "notes": []}
 
     def spawn_tracked(cmd: list[str], name: str):
         p, fh = spawn(cmd, d / name)
@@ -147,27 +212,37 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
         return p
 
     try:
-        host = spawn_tracked(
-            [
-                str(BIN / "tcp_host"), "--listen", "127.0.0.1:%d" % port,
-                "--seats", str(args.players), "--teams", teams_csv,
-                "--seed", str(seed), "--ticks", str(args.ticks),
-                "--log", str(log), "--map", str(map_path),
-            ]
-            + (["--speed", str(args.speed)] if args.speed > 0 else ["--fast"])
-            + (["--stats"] if args.stats else []),
-            "host.log",
-        )
-
-        # 宿主先落 meta 再 bind；等两件事都就绪再拉旁观与 Bot。
-        deadline = time.time() + 20.0
-        while time.time() < deadline:
-            if meta.exists():
-                break
-            if host.poll() is not None:
-                result["notes"].append("host exited before meta")
-                return result
-            time.sleep(0.02)
+        port = 0
+        for attempt in range(3):
+            port = free_port()
+            host = spawn_tracked(
+                [
+                    str(BIN / exe("tcp_host")), "--listen", "127.0.0.1:%d" % port,
+                    "--seats", str(args.players), "--teams", teams_csv,
+                    "--seed", str(seed), "--ticks", str(args.ticks),
+                    "--log", str(log), "--map", str(map_path),
+                ]
+                + (["--speed", str(args.speed)] if args.speed > 0 else ["--fast"])
+                + (["--stats"] if args.stats else []),
+                "host.log",
+            )
+            # 宿主先落 meta 再 bind；等两件事都就绪再拉旁观与 Bot。
+            deadline = time.time() + 20.0
+            while time.time() < deadline:
+                if host.poll() is not None:
+                    break
+                if meta.exists():
+                    break
+                time.sleep(0.02)
+            if host.poll() is not None and attempt < 2:
+                # 极可能端口被抢：换一个端口重试（最多 3 次）。
+                reap([host])
+                host = None
+                continue
+            break
+        if host is None or host.poll() is not None:
+            result["notes"].append("host exited before listen")
+            return result
         if not meta.exists():
             result["notes"].append("meta timeout")
             return result
@@ -176,8 +251,8 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
             return result
 
         spec = spawn_tracked(
-            [
-                sys.executable, str(SPECTATE),
+            python_cmd() + [
+                str(SPECTATE),
                 "--addr", "127.0.0.1:%d" % port,
                 "--meta", str(meta),
                 "--out", str(d / "summary.jsonl"),
@@ -189,8 +264,7 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
 
         for slot in range(args.players):
             if args.players == 2 and slot == 1 and args.opponent == "python":
-                cmd = [
-                    sys.executable,
+                cmd = python_cmd() + [
                     str(ROOT / "bots/examples/python_miner/main.py"),
                     "--addr", "127.0.0.1:%d" % port,
                     "--slot", "1",
@@ -207,7 +281,7 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
                         else args.level
                     )
                 cmd = [
-                    str(BIN / "official"),
+                    str(BIN / exe("official")),
                     "--addr", "127.0.0.1:%d" % port,
                     "--slot", str(slot),
                     "--map", str(map_path),
@@ -237,7 +311,7 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
         result["ore"] = summary.get("矿量", "")
         if not result["end_state"]:
             result["notes"].append("end_state missing")
-        elif "none" in result["end_state"]:
+        elif parse_end_state("end_state: " + result["end_state"]) is None:
             result["notes"].append("end_state none (ticks exhausted)")
         for p in bots:
             if p.returncode not in (0, None):
@@ -246,13 +320,103 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
             result["notes"].append("spectate rc=%r" % spec.returncode)
         return result
     finally:
-        for p in bots + ([spec] if spec else []) + ([host] if host else []):
-            terminate(p)
+        reap(bots + ([spec] if spec else []) + ([host] if host else []))
         for fh in handles:
             try:
                 fh.close()
             except Exception:
                 pass
+
+
+def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
+            map_size: int) -> dict:
+    try:
+        return _run_one_inner(seed, args, map_path, map_size)
+    except Exception as e:
+        return _error_result(seed, repr(e))
+
+
+def run_one_isolated(fn, seed: int, args, map_path: pathlib.Path, map_size: int) -> dict:
+    """单局异常隔离：任意一局抛异常只毁这一局，返回 status=error。"""
+    try:
+        return fn(seed, args, map_path, map_size)
+    except Exception as e:
+        return _error_result(seed, repr(e))
+
+
+def summary_lines(results: list[dict]) -> list[str]:
+    """汇总输出：每个 seed 一行（成功/错误都在内）。"""
+    out: list[str] = []
+    for r in results:
+        st = r.get("status", "ok")
+        line = "seed %s  status=%s  host_rc=%r  ticks=%s" % (
+            r.get("seed"), st, r.get("host_rc"), r.get("ticks") or "?")
+        if r.get("end_state"):
+            line += "  " + r["end_state"]
+        if r.get("notes"):
+            line += "  | " + "; ".join(r["notes"])
+        out.append(line)
+    return out
+
+
+def self_check() -> int:
+    logic_ok = True
+    try:
+        d = parse_end_state('{"end_state":{"winner":"seat 0","reason":"rout"}}')
+        assert isinstance(d, dict) and "winner" in d and "reason" in d, d
+        assert parse_end_state('{"end_state": null}') is None
+        assert parse_end_state("end_state: none") is None
+        d2 = parse_end_state('{"end_state":{"winner":1,"reason":"none of the above"}}')
+        assert d2 is not None and "none" in str(d2["reason"]), d2
+        d3 = parse_end_state(
+            "end_state: winner seat 0; seat 0: WIN (opponent routed); seat 1: LOSE (routed)")
+        assert isinstance(d3, dict) and "winner" in d3 and "reason" in d3, d3
+        assert parse_listening("LISTENING 127.0.0.1:5") == 5
+        assert parse_listening("[host] tick 200…") is None
+
+        def boom(seed, args, mp, ms):
+            raise RuntimeError("boom")
+
+        err = run_one_isolated(boom, 7, None, None, None)
+        assert err["status"] == "error" and "boom" in err["notes"][0], err
+        okr = {"seed": 1, "status": "ok", "host_rc": 0, "ticks": "10",
+               "end_state": "winner seat 0", "notes": []}
+        assert len(summary_lines([okr, err])) == 2
+        # R4：--mode ffa 默认 ring_128_{N}p，1vN 仍为 arena_128_{N+1}p
+        assert default_map("ffa", 3) == "ring_128_3p"
+        assert default_map("ffa", 4) == "ring_128_4p"
+        assert default_map("ffa", 5) == "ring_128_5p"
+        assert default_map("1v4", 5) == "arena_128_5p"
+        assert default_map("1v3", 4) == "arena_128_4p"
+        assert default_map("1v2", 3) == "arena_128_3p"
+        assert default_map("1v1", 2) == "field_96"
+    except AssertionError as e:
+        logic_ok = False
+        print("[self-check] logic check failed: %r" % (e,), file=sys.stderr)
+
+    missing = False
+    for name in ("tcp_host", "official"):
+        p = BIN / exe(name)
+        exists = p.exists()
+        print("[self-check] %s exists=%s" % (p, exists))
+        if not exists:
+            missing = True
+    if missing:
+        print("[self-check] 缺二进制；先 cargo build --release --workspace", file=sys.stderr)
+        return 2
+    if not logic_ok:
+        return 1
+    print("[self-check] OK")
+    return 0
+
+
+def default_map(mode: str, players: int) -> str:
+    """未指定 --map 时的默认地图：FFA 用 ring 系列，1vN 仍用 arena（R4）。"""
+    if players == 2:
+        return "field_96"
+    if mode == "ffa" and players in (3, 4, 5):
+        return "ring_128_%dp" % players
+    return "arena_128_%dp" % players
 
 
 def main() -> int:
@@ -261,7 +425,9 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__.split("用法示例：", 1)[-1],
     )
-    ap.add_argument("--seeds", nargs="+", type=int, required=True, help="对局种子（每局一个）")
+    ap.add_argument("--self-check", action="store_true",
+                    help="只检查二进制路径与脚本内置逻辑，不启动对局")
+    ap.add_argument("--seeds", nargs="+", type=int, default=None, help="对局种子（每局一个）")
     ap.add_argument("--ticks", type=int, default=24000, help="宿主 tick 上限（默认 24000）")
     ap.add_argument("--players", type=int, choices=(2, 3, 4, 5), default=None,
                     help="席位数（2–5；缺省由 --mode 推断，否则 2；5 默认 arena_128_5p）")
@@ -292,6 +458,11 @@ def main() -> int:
     ap.add_argument("--no-build", action="store_true", help="跳过 cargo build（假定已构建）")
     args = ap.parse_args()
 
+    if args.self_check:
+        return self_check()
+    if not args.seeds:
+        ap.error("--seeds is required unless --self-check")
+
     mode_players = {"1v1": 2, "1v2": 3, "1v3": 4, "1v4": 5}
     if args.mode is None:
         args.mode = "1v1" if args.players in (None, 2) else "ffa"
@@ -317,12 +488,7 @@ def main() -> int:
                   % (args.players, args.levels), file=sys.stderr)
             return 2
     if not args.map:
-        args.map = {
-            2: "field_96",
-            3: "arena_128_3p",
-            4: "arena_128_4p",
-            5: "arena_128_5p",
-        }[args.players]
+        args.map = default_map(args.mode, args.players)
     map_path = ROOT / "data" / "maps" / (args.map + ".toml")
     if not map_path.exists():
         print("地图不存在: %s" % map_path, file=sys.stderr)
@@ -344,8 +510,8 @@ def main() -> int:
             print("[batch] 构建失败: %s" % e, file=sys.stderr)
             return 2
     for name in ("tcp_host", "official"):
-        if not (BIN / name).exists():
-            print("[batch] 缺二进制 %s；先 cargo build --release --workspace" % (BIN / name),
+        if not (BIN / exe(name)).exists():
+            print("[batch] 缺二进制 %s；先 cargo build --release --workspace" % (BIN / exe(name)),
                   file=sys.stderr)
             return 2
 
@@ -367,18 +533,16 @@ def main() -> int:
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         results = list(pool.map(
-            lambda s: run_one(s, args, map_path, map_size), args.seeds))
+            lambda s: run_one_isolated(run_one, s, args, map_path, map_size), args.seeds))
 
     print("\n===== 结果 =====")
     failures = 0
+    for line in summary_lines(results):
+        print(line)
     for r in results:
-        print("seed %d  host_rc=%r  ticks=%s" % (
-            r["seed"], r["host_rc"], r["ticks"] or "?"))
-        if r["end_state"]:
-            print("   " + r["end_state"])
-        if r["notes"]:
-            print("   注意: " + "; ".join(r["notes"]))
-        if r["host_rc"] != 0 or not r["end_state"] or "none" in r["end_state"]:
+        raw_end = r.get("end_state", "")
+        parsed_end = parse_end_state("end_state: " + raw_end) if raw_end else None
+        if r.get("status") == "error" or r.get("host_rc") != 0 or parsed_end is None:
             failures += 1
 
     tsv = args.out_dir / ("%s_results.tsv" % args.tag.replace("/", "_"))
@@ -386,9 +550,10 @@ def main() -> int:
         fh.write("seed\tticks\tend_state\tfinal_hash\tore\thost_rc\tdir\tnotes\n")
         for r in results:
             fh.write("%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" % (
-                r["seed"], r["ticks"], r["end_state"].replace("\t", " "),
-                r["final_hash"], r["ore"].replace("\t", " "),
-                r["host_rc"], r["dir"], "; ".join(r["notes"]).replace("\t", " "),
+                r["seed"], r.get("ticks", ""), r.get("end_state", "").replace("\t", " "),
+                r.get("final_hash", ""), r.get("ore", "").replace("\t", " "),
+                r.get("host_rc"), r.get("dir", ""),
+                "; ".join(r.get("notes", [])).replace("\t", " "),
             ))
     print("\n[batch] 汇总: %s" % tsv)
     if failures:

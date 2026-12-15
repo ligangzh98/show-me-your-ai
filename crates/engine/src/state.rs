@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use protocol::{CommandKind, EntityId, Fixed, GridPos, ItemId, PlayerId};
+use serde::{Deserialize, Serialize};
 
 use crate::rng::RngState;
 use crate::ruleset::ItemCategory;
@@ -40,7 +41,7 @@ use crate::ruleset::ItemCategory;
 /// 可机动 --部署--> 在建（progress 0）；在建 --施工完成--> 完成；
 /// 在建 --玩家取消--> 可机动（带当前血量回退）；在建或完成 --血量归零-->
 /// 实体消失（**不生成 MCV**）；完成态**无回退边**。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum DeployState {
     /// 可机动 MCV（建造手段）。
     McvMobile,
@@ -51,6 +52,8 @@ pub enum DeployState {
         progress: u32,
         /// 来源 MCV 条目 id（部署前的 `kind`）：取消回退用它还原条目。
         from_item: ItemId,
+        /// E6（审查 B15）：部署前 MCV 左上角格；取消部署时还原位置。
+        orig: GridPos,
     },
     /// 建造厂（完成）：第一版无回退边（不可变回 MCV）。
     BuildingComplete {
@@ -120,6 +123,32 @@ pub struct MinerState {
     pub target_refinery: Option<EntityId>,
     /// 工作阶段。
     pub phase: MinerPhase,
+    /// E3：行程自愈计数（`move_target` 被外因清空且未到达时 +1；
+    /// 达到 3 次回 Idle 防抖；进入 Mining / 卸货时清零）。权威字段、入哈希。
+    pub stuck_ticks: u8,
+}
+
+/// 单位当前指令的摘要（权威字段、入哈希）。只记"做什么"，不记"同批还有谁"。
+/// E1：避免 `Entity.order` 克隆并保存完整选择集（Bot 可放大分配/哈希开销）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OrderSummary {
+    Move { to: GridPos },
+    Attack { target: EntityId },
+    Stop,
+    Mine { target: Option<GridPos> },
+}
+
+impl OrderSummary {
+    /// 只对单位类指令返回 Some；其余指令不会写进 order。
+    pub fn from_command(k: &CommandKind) -> Option<Self> {
+        match k {
+            CommandKind::Move { to, .. } => Some(Self::Move { to: *to }),
+            CommandKind::Attack { target, .. } => Some(Self::Attack { target: *target }),
+            CommandKind::Stop { .. } => Some(Self::Stop),
+            CommandKind::Mine { target, .. } => Some(Self::Mine { target: *target }),
+            _ => None,
+        }
+    }
 }
 
 /// 世界实体。字段随任务增长；每加字段必须同步哈希覆盖测试。
@@ -132,8 +161,8 @@ pub struct Entity {
     pub pos_y: Fixed,
     pub hp: i64,
     pub move_int: MoveIntegrator,
-    /// 当前指令（None = 无）。
-    pub order: Option<CommandKind>,
+    /// 当前指令摘要（None = 无）。E1：只存 `OrderSummary`，不存完整选择集。
+    pub order: Option<OrderSummary>,
     /// 移动目标格（Task 14；权威字段、入状态哈希）：`Move` 指令设之、
     /// `Stop` 清之（矿车自动行程由 [`crate::economy::mining::tick_miners`] 在
     /// `TravelingTo*` 阶段设之/到达清之）；`Attack` 先清、由
@@ -210,6 +239,32 @@ pub struct MapState {
     /// **不再生**（设计：矿脉储量数据驱动、默认不再生）。
     /// 键序 = `(x, y)` 字典序（`BTreeMap` 自然序，编码序稳定）。
     pub ore_amounts: BTreeMap<(i32, i32), u32>,
+    /// E10（审查 O3）：`cells` 的 blake3 摘要缓存（非序列化派生缓存，入哈希用）。
+    /// 构造时经 [`MapState::new`] 计算；若运行期改 `cells` 必须调用
+    /// [`MapState::recompute_cells_digest`] 保持 `cells` 相同 ⇔ 摘要相同。
+    pub cells_digest: [u8; 32],
+}
+
+impl MapState {
+    /// 构造地图状态并计算 `cells` 摘要缓存（唯一正确构造入口）。
+    pub fn new(
+        w: u32,
+        h: u32,
+        cells: Vec<u8>,
+        ore_amounts: BTreeMap<(i32, i32), u32>,
+    ) -> Self {
+        let cells_digest = Self::digest_cells(&cells);
+        MapState { w, h, cells, ore_amounts, cells_digest }
+    }
+
+    /// 重算 `cells` 摘要（运行期改动 `cells` 后调用；构造后 `cells` 不应变）。
+    pub fn recompute_cells_digest(&mut self) {
+        self.cells_digest = Self::digest_cells(&self.cells);
+    }
+
+    fn digest_cells(cells: &[u8]) -> [u8; 32] {
+        *blake3::hash(cells).as_bytes()
+    }
 }
 
 /// 权威世界状态：状态哈希与回放确定性的比对对象。

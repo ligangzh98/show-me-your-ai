@@ -24,6 +24,9 @@ use protocol::{
     ProductionCategory, COORD_SCALE,
 };
 
+mod rules;
+pub use rules::{BotItem, BotRules};
+
 /// 条目 id（`data/factions/first.toml` 第一阵营数据表；弱 AI 按表硬编码）。
 pub mod items {
     use protocol::ItemId;
@@ -89,24 +92,24 @@ impl AiLevel {
     /// 车厂、第三座冗余电厂；**新手**只用两座电厂。难度差异不靠“多盖房子拖死自己”，
     /// 而是：矿车数量（2/2/3/4）、推线阈值（2/3/4/4）、是否优先打敌方作战单位，
     /// 以及新手的 4 分钟首波延迟 + 每波最多 2 个添油。
-    fn build_order(self) -> &'static [(ItemId, i64, u64)] {
+    fn build_order(self) -> &'static [(ItemId, u64)] {
         // 新手：两座电厂就够（精炼 60 + 兵营 30 + 车厂 60 = 150 ≤ 200），
         // 不建第三座冗余电厂。
-        const ROOKIE: &[(ItemId, i64, u64)] = &[
-            (POWER_PLANT, 600, 1),
-            (REFINERY, 2000, 1),
-            (BARRACKS, 500, 1),
-            (POWER_PLANT, 600, 2),
-            (WAR_FACTORY, 2000, 1),
+        const ROOKIE: &[(ItemId, u64)] = &[
+            (POWER_PLANT, 1),
+            (REFINERY, 1),
+            (BARRACKS, 1),
+            (POWER_PLANT, 2),
+            (WAR_FACTORY, 1),
         ];
-        const STANDARD: &[(ItemId, i64, u64)] = &[
-            (POWER_PLANT, 600, 1),
-            (REFINERY, 2000, 1),
-            (BARRACKS, 500, 1),
-            (POWER_PLANT, 600, 2),
-            (WAR_FACTORY, 2000, 1),
+        const STANDARD: &[(ItemId, u64)] = &[
+            (POWER_PLANT, 1),
+            (REFINERY, 1),
+            (BARRACKS, 1),
+            (POWER_PLANT, 2),
+            (WAR_FACTORY, 1),
             // 冗余一座：被对手打掉一座电厂后仍不至于低电拖慢生产。
-            (POWER_PLANT, 600, 3),
+            (POWER_PLANT, 3),
         ];
         match self {
             AiLevel::Rookie => ROOKIE,
@@ -164,30 +167,14 @@ impl AiLevel {
     }
 }
 
-/// 条目占地（与 `data/factions/first.toml` 对应；放置候选排序/居中用）。
-fn footprint_of(item: ItemId) -> (i32, i32) {
-    match item {
-        CONYARD | REFINERY | WAR_FACTORY => (3, 2),
-        MCV | POWER_PLANT | BARRACKS => (2, 2),
-        _ => (1, 1),
-    }
-}
-
-/// 矿车造价（`first.toml`）。
-const MINER_COST: i64 = 1400;
-/// 步兵 / 载具造价（`first.toml`）。
-const INFANTRY_COST: i64 = 200;
-const VEHICLE_COST: i64 = 700;
-
 /// `Build` 探测间隔（tick）：发令后资金未按价扣除（前置未就绪/资金不足被拒）
 /// 就按此间隔重试。
 const PROBE_EVERY: u64 = 20;
-/// 放置试投间隔（tick）与次数上限（超限回到探测态兜底重来——弱 AI 接受
-/// 极小概率重复入队）。
+/// 放置试投间隔（tick）与次数上限。
+/// A3：用尽后扩大候选环重试（最多 `PLACE_RING_MAX` 圈），仍失败才取消待放置条目。
 const PLACE_EVERY: u64 = 10;
 const PLACE_MAX: u32 = 40;
-/// 生产完成估算余量（tick）。
-const EST_MARGIN: u64 = 5;
+const PLACE_RING_MAX: i32 = 3;
 /// Train 节流（tick/条）。
 const TRAIN_EVERY: u64 = 20;
 /// 推进刷新间隔（tick）。
@@ -209,8 +196,10 @@ struct BuildStage {
     sent_at: Option<u64>,
     /// 扣款已被观察到 = 生产中。
     confirmed: bool,
-    /// 生产完成估算 tick（满速 = 造价 tick；低电 ×4 = 生产地板 250‰ 口径）。
-    ready_est: u64,
+    /// A2：本阶段放置候选游标（阶段内推进，阶段重置时归零）。
+    cursor: usize,
+    /// A3：放置失败后候选环扩展圈数（0..=PLACE_RING_MAX）。
+    ring_extra: i32,
     /// 放置试投计数与下次试投 tick。
     place_attempts: u32,
     next_action: u64,
@@ -221,7 +210,8 @@ impl BuildStage {
         BuildStage {
             sent_at: None,
             confirmed: false,
-            ready_est: 0,
+            cursor: 0,
+            ring_extra: 0,
             place_attempts: 0,
             next_action: 0,
         }
@@ -247,8 +237,6 @@ pub struct OfficialBot {
     expand_st: Option<BuildStage>,
     expand_item: ItemId,
     expand_need: u64,
-    /// 放置候选格游标（环绕基地的确定性格点序列）。
-    cell_cursor: usize,
     /// Train / 部署 / 推进节流。
     next_train: u64,
     next_deploy: u64,
@@ -256,6 +244,9 @@ pub struct OfficialBot {
     /// 上次推进的目标与队容（变化才重发 `Attack`，日志不刷屏）。
     push_target: Option<EntityId>,
     push_army_len: usize,
+    /// A2：可走/可建层（main.rs 注入；测试夹具默认 None）。
+    walk_mask: Option<Vec<u8>>,
+    build_mask: Option<Vec<u8>>,
     /// 新手添油：已经派出去过的陆军单位 id（同一单位不重复派）。
     sent_wave: std::collections::BTreeSet<EntityId>,
     /// 最后一次见到的敌方格位（无敌可见时的推进退路；第一版全图可见少走）。
@@ -264,6 +255,12 @@ pub struct OfficialBot {
     primary_order: Vec<PlayerId>,
     /// 当前主对手；出局后切下一个。
     primary: Option<PlayerId>,
+    /// R1/R3：由规则表注入的 AI 数值子集。
+    rules: BotRules,
+    /// R4：上一帧己方实体血量（用于推断来袭席位）。
+    last_own_hp: std::collections::BTreeMap<EntityId, i64>,
+    /// R4：最近 300 tick 内敌方席位造成的伤害（(tick, damage) 列表）。
+    damage_taken: std::collections::BTreeMap<PlayerId, Vec<(u64, i64)>>,
 }
 
 impl OfficialBot {
@@ -284,6 +281,23 @@ impl OfficialBot {
         map_w: u32,
         map_h: u32,
     ) -> OfficialBot {
+        OfficialBot::with_level_map_and_rules(
+            player,
+            level,
+            map_w,
+            map_h,
+            BotRules::first_faction_default(),
+        )
+    }
+
+    /// 指定难度 + 地图尺寸 + 规则子集（main.rs 由 engine::Ruleset 转换后注入）。
+    pub fn with_level_map_and_rules(
+        player: PlayerId,
+        level: AiLevel,
+        map_w: u32,
+        map_h: u32,
+        rules: BotRules,
+    ) -> OfficialBot {
         OfficialBot {
             player,
             level,
@@ -297,17 +311,34 @@ impl OfficialBot {
             expand_st: None,
             expand_item: 0,
             expand_need: 0,
-            cell_cursor: 0,
             next_train: 0,
             next_deploy: 0,
             next_push: 0,
             push_target: None,
             push_army_len: 0,
+            walk_mask: None,
+            build_mask: None,
             sent_wave: std::collections::BTreeSet::new(),
             last_enemy: None,
             primary_order: Vec::new(),
             primary: None,
+            rules,
+            last_own_hp: std::collections::BTreeMap::new(),
+            damage_taken: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// 注入地图 walk/build 两层（A2：放置候选预过滤与集结点最近可走格）。
+    /// 长度不匹配时忽略（测试夹具常见无地图层）。
+    pub fn with_map_layers(mut self, walk: Vec<u8>, build: Vec<u8>) -> Self {
+        let n = (self.map_w as usize).saturating_mul(self.map_h as usize);
+        if n > 0 && walk.len() == n {
+            self.walk_mask = Some(walk);
+        }
+        if n > 0 && build.len() == n {
+            self.build_mask = Some(build);
+        }
+        self
     }
 
     /// 收一帧观察，产出本 tick 要发的指令（可多条；`seq` 严格递增）。
@@ -316,12 +347,18 @@ impl OfficialBot {
         if !obs.alive_players.is_empty() && !obs.alive_players.contains(&self.player) {
             return Vec::new();
         }
+        self.record_incoming_damage(obs);
+        if self.primary_order.is_empty() {
+            self.primary_order = enemy_primary_order(obs, self.player);
+        }
+        self.refresh_primary(obs);
+        self.apply_retaliation(obs);
         let mut out = Vec::new();
         let counts = own_counts(obs, self.player);
         self.tick_deploy(obs, &counts, &mut out);
         self.tick_build(obs, &counts, &mut out);
         self.tick_train(obs, &counts, &mut out);
-        self.tick_push(obs, &counts, &mut out);
+        self.tick_push(obs, &mut out);
         out
     }
 
@@ -359,7 +396,7 @@ impl OfficialBot {
         }) || !obs.pending_placement.is_empty();
         let in_power_stage = order
             .get(self.stage)
-            .map(|(item, _, _)| *item == POWER_PLANT)
+            .map(|(item, _)| *item == POWER_PLANT)
             .unwrap_or(false);
 
         // 低电应急：没有建筑在生产/待放置、当前也不是电厂阶段时，独立补一座电厂。
@@ -378,8 +415,9 @@ impl OfficialBot {
         }
         if let Some(mut st) = self.power_st.take() {
             let need = self.power_need;
+            let cost = self.rules.cost(POWER_PLANT);
             let done = self.advance_stage(
-                &mut st, POWER_PLANT, 600, need, obs, counts, out,
+                &mut st, POWER_PLANT, cost, need, obs, counts, out,
             );
             if done {
                 self.power_st = None;
@@ -391,7 +429,8 @@ impl OfficialBot {
         }
 
         if self.stage < order.len() {
-            let (item, cost, need) = order[self.stage];
+            let (item, need) = order[self.stage];
+            let cost = self.rules.cost(item);
             let mut st = std::mem::replace(&mut self.st, BuildStage::fresh());
             let done = self.advance_stage(&mut st, item, cost, need, obs, counts, out);
             if done {
@@ -414,12 +453,7 @@ impl OfficialBot {
         }
         if let Some(mut st) = self.expand_st.take() {
             let item = self.expand_item;
-            let cost = match item {
-                BARRACKS => 500,
-                WAR_FACTORY => 2_000,
-                POWER_PLANT => 600,
-                _ => 0,
-            };
+            let cost = self.rules.cost(item);
             let done = self.advance_stage(&mut st, item, cost, self.expand_need, obs, counts, out);
             if done {
                 self.expand_st = None;
@@ -459,8 +493,14 @@ impl OfficialBot {
             AiLevel::Master => (2, 2),
             AiLevel::Weak | AiLevel::Rookie => return None,
         };
+        let power_demand = |id: ItemId| -> i64 {
+            self.rules
+                .item(id)
+                .map(|it| (-it.power).max(0))
+                .unwrap_or(0)
+        };
         let (candidate, demand) = if counts.get(BARRACKS) < cap_b {
-            (BARRACKS, 30)
+            (BARRACKS, power_demand(BARRACKS))
         } else if counts.get(WAR_FACTORY) < cap_f {
             // 大师第二车厂至少等陆军 6 个；中档没有第二车厂。
             if self.level == AiLevel::Master
@@ -469,7 +509,7 @@ impl OfficialBot {
             {
                 return None;
             }
-            (WAR_FACTORY, 60)
+            (WAR_FACTORY, power_demand(WAR_FACTORY))
         } else {
             return None;
         };
@@ -502,7 +542,8 @@ impl OfficialBot {
                 .entities
                 .iter()
                 .any(|e| e.owner == obs.you && e.kind == CONYARD && e.constructing.is_none());
-        let funds = obs.economy.funds;
+        // A1：可支配资金 = 余额 − 已入队条目尚未支付部分。
+        let funds = free_funds(obs, |id| self.rules.cost(id));
         match (st.sent_at, st.confirmed) {
             (None, _) => {
                 if obs.tick >= st.next_action && has_conyard && funds >= cost {
@@ -511,7 +552,7 @@ impl OfficialBot {
                     st.next_action = obs.tick + PROBE_EVERY;
                 }
             }
-            (Some(sent), false) => {
+            (Some(_), false) => {
                 // 确认口径（渐进扣款后）：**看自己的生产队列/待放置**，而不是看扣款。
                 // 观察面的 `production` / `pending_placement` 是服务端权威字段。
                 let pending_now = obs.pending_placement.iter().any(|i| *i == item);
@@ -519,17 +560,8 @@ impl OfficialBot {
                     || pending_now
                     || counts.get(item) >= need;
                 if seen {
+                    // A2：不再估算完工 tick；只有 pending_placement 出现后才放置。
                     st.confirmed = true;
-                    if pending_now {
-                        // 已完成待放置：下一 tick 就能放，不再等生产完成估算。
-                        st.ready_est = obs.tick;
-                    } else {
-                        // 估算与当前全局速率一致：充足档 4× → cost/4 tick；
-                        // 低电地板（250‰×4 = 1000‰）→ cost tick。
-                        let powered = obs.economy.power_supply >= obs.economy.power_demand;
-                        let speed_ticks = (if powered { (cost + 3) / 4 } else { cost }) as u64;
-                        st.ready_est = sent + speed_ticks + EST_MARGIN;
-                    }
                 } else if obs.tick >= st.next_action {
                     // 视为被拒（建造厂在建/资金不足）→ 重新探测。
                     st.sent_at = None;
@@ -537,16 +569,41 @@ impl OfficialBot {
                 }
             }
             (Some(_), true) => {
+                let pending_now = obs.pending_placement.iter().any(|i| *i == item);
                 if st.place_attempts >= PLACE_MAX {
-                    // 兜底重来（弱 AI：可能重复入队，可接受）。
-                    *st = BuildStage::fresh();
-                    st.next_action = obs.tick + PROBE_EVERY;
-                } else if (obs.pending_placement.iter().any(|i| *i == item)
-                    || obs.tick >= st.ready_est)
-                    && obs.tick >= st.next_action
-                {
-                    let at = self.next_cell(self.base_anchor(obs), item);
+                    if pending_now {
+                        // A3：条目仍在待放置 → 扩圈重试；扩到上限才取消退款。
+                        if st.ring_extra < PLACE_RING_MAX {
+                            st.ring_extra += 1;
+                            st.cursor = 0;
+                            st.place_attempts = 0;
+                        } else {
+                            out.push(self.cmd(
+                                obs.tick,
+                                CommandKind::CancelProduction {
+                                    category: ProductionCategory::Building,
+                                },
+                            ));
+                            *st = BuildStage::fresh();
+                            st.next_action = obs.tick + PROBE_EVERY;
+                        }
+                    } else {
+                        // 不在待放置中（被引擎拒绝）→ 回到探测态重试。
+                        *st = BuildStage::fresh();
+                        st.next_action = obs.tick + PROBE_EVERY;
+                    }
+                } else if pending_now && obs.tick >= st.next_action {
+                    // A2：仅当条目已进入待放置，按阶段内游标取预过滤后的候选格。
+                    let anchor = self.base_anchor(obs);
+                    let at = self.candidate_at(
+                        obs,
+                        anchor,
+                        item,
+                        st.cursor,
+                        st.ring_extra,
+                    );
                     out.push(self.cmd(obs.tick, CommandKind::Place { item, at }));
+                    st.cursor = st.cursor.wrapping_add(1);
                     st.place_attempts += 1;
                     st.next_action = obs.tick + PLACE_EVERY;
                 }
@@ -556,7 +613,7 @@ impl OfficialBot {
     }
 
     /// 训练：前 2 台矿车优先保经济；之后按“当前是否卡钱”决定：
-    /// - 卡钱（资金低于 MINER_COST + 缓冲）→ 优先补矿车；
+    /// - 卡钱（资金低于矿车造价 + 缓冲）→ 优先补矿车；
     /// - 不卡钱 → 优先作战单位；额外矿车等经济压力出现再补。
     ///
     /// 这样中/大师不会因为盲目补第 3/4 台矿车而把早期部队拖空，也不会在
@@ -565,7 +622,8 @@ impl OfficialBot {
         if obs.tick < self.next_train {
             return;
         }
-        let funds = obs.economy.funds;
+        // A1：门槛使用可支配资金（扣除队列中未支付部分），避免同一笔钱重复承诺。
+        let funds = free_funds(obs, |id| self.rules.cost(id));
         // 队列非空时不再下单：渐进扣款下排队条目会持续扣钱，弱 AI 若狂点会把资金
         // 排空（队列停滞），连「先出矿车」都做不到——一次只造一个最稳。
         let infantry_busy =
@@ -573,10 +631,12 @@ impl OfficialBot {
         let vehicle_busy =
             obs.production.iter().any(|q| q.category == ProductionCategory::Vehicle);
         let miner_target = self.level.miner_target() as u64;
-        let army = counts.get(INFANTRY) + counts.get(VEHICLE);
         // 经济压力阈值：低于“一台矿车 + 一点训练余量”就视为卡钱。
         // 与等级无关——弱版目标本身就是 2 台，不会触发额外矿车。
-        let cash_tight = funds < MINER_COST + 400;
+        let miner_cost = self.rules.cost(MINER).max(0);
+        let infantry_cost = self.rules.cost(INFANTRY).max(0);
+        let vehicle_cost = self.rules.cost(VEHICLE).max(0);
+        let cash_tight = funds < miner_cost + 400;
         let early_miner_goal = miner_target.min(2);
         let want_miner = counts.get(MINER) < early_miner_goal
             || (counts.get(MINER) < miner_target && cash_tight);
@@ -585,7 +645,7 @@ impl OfficialBot {
         if counts.get(WAR_FACTORY) > 0
             && want_miner
             && !vehicle_busy
-            && funds >= MINER_COST + 200
+            && funds >= miner_cost + 200
         {
             out.push(self.cmd(obs.tick, CommandKind::Train { item: MINER }));
             self.next_train = obs.tick + TRAIN_EVERY;
@@ -593,15 +653,121 @@ impl OfficialBot {
         }
         // ② 军备：正在等矿车钱时留出预算，避免把最后一点钱拿去出兵；
         //    不卡钱时正常攒兵（额外矿车让位给作战单位）。
-        let reserve = if want_miner { MINER_COST + 200 } else { 800 };
-        let (item, cost, ok) = if army % 2 == 0 {
-            (INFANTRY, INFANTRY_COST, counts.get(BARRACKS) > 0 && !infantry_busy)
-        } else {
-            (VEHICLE, VEHICLE_COST, counts.get(WAR_FACTORY) > 0 && !vehicle_busy)
-        };
-        if ok && funds >= cost + reserve {
-            out.push(self.cmd(obs.tick, CommandKind::Train { item }));
-            self.next_train = obs.tick + TRAIN_EVERY;
+        let reserve = if want_miner { miner_cost + 200 } else { 800 };
+        // R3：出兵配比按规则表性价比公式（weight ∝ hp×damage/cooldown/cost²）推导。
+        let want_infantry = self
+            .rules
+            .next_army_is_infantry(counts.get(INFANTRY), counts.get(VEHICLE));
+        // A4：首选不可造（建筑被毁/队列忙）时改选另一种；两个队列允许并行各一单。
+        let inf = (
+            INFANTRY,
+            infantry_cost,
+            counts.get(BARRACKS) > 0 && !infantry_busy,
+        );
+        let veh = (
+            VEHICLE,
+            vehicle_cost,
+            counts.get(WAR_FACTORY) > 0 && !vehicle_busy,
+        );
+        let (first, second) = if want_infantry { (inf, veh) } else { (veh, inf) };
+        for (item, cost, ok) in [first, second] {
+            if ok && funds >= cost + reserve {
+                out.push(self.cmd(obs.tick, CommandKind::Train { item }));
+                self.next_train = obs.tick + TRAIN_EVERY;
+                return;
+            }
+        }
+    }
+
+    /// R4：根据己方实体掉血推断「谁打了我」——掉血时射程内最近的敌方武装单位所属席位。
+    fn record_incoming_damage(&mut self, obs: &Observation) {
+        let mut newly: Vec<(PlayerId, i64)> = Vec::new();
+        for e in obs.entities.iter().filter(|e| e.owner == self.player) {
+            if let Some(&prev) = self.last_own_hp.get(&e.id) {
+                if e.hp < prev {
+                    let dmg = prev - e.hp;
+                    let attacker = obs
+                        .entities
+                        .iter()
+                        .filter(|x| {
+                            is_enemy(obs, self.player, x.owner)
+                                && (x.kind == INFANTRY || x.kind == VEHICLE)
+                        })
+                        .filter_map(|x| {
+                            let d = cheb_between(
+                                e.pos_x.div_euclid(COORD_SCALE) as i64,
+                                e.pos_y.div_euclid(COORD_SCALE) as i64,
+                                x.pos_x.div_euclid(COORD_SCALE) as i64,
+                                x.pos_y.div_euclid(COORD_SCALE) as i64,
+                            );
+                            if d <= 6 {
+                                Some((d, x.id, x.owner))
+                            } else {
+                                None
+                            }
+                        })
+                        .min_by_key(|&(d, id, _)| (d, id))
+                        .map(|(_, _, owner)| owner);
+                    if let Some(owner) = attacker {
+                        newly.push((owner, dmg));
+                    }
+                }
+            }
+        }
+        for e in obs.entities.iter().filter(|e| e.owner == self.player) {
+            self.last_own_hp.insert(e.id, e.hp);
+        }
+        let cutoff = obs.tick.saturating_sub(300);
+        for list in self.damage_taken.values_mut() {
+            list.retain(|&(t, _)| t >= cutoff);
+        }
+        for (owner, dmg) in newly {
+            self.damage_taken
+                .entry(owner)
+                .or_default()
+                .push((obs.tick, dmg));
+        }
+        self.damage_taken.retain(|_, v| !v.is_empty());
+    }
+
+    /// R4：最近 300 tick 造成伤害最多的敌方席位（> 0；等量按席位号小者优先）。
+    fn top_recent_attacker(&self, obs: &Observation) -> Option<PlayerId> {
+        let cutoff = obs.tick.saturating_sub(300);
+        let mut best: Option<(PlayerId, i64)> = None;
+        for (&owner, list) in &self.damage_taken {
+            if !is_enemy(obs, self.player, owner) {
+                continue;
+            }
+            let alive = obs.alive_players.is_empty() || obs.alive_players.contains(&owner);
+            if !alive {
+                continue;
+            }
+            let total: i64 = list
+                .iter()
+                .filter(|&&(t, _)| t >= cutoff)
+                .map(|&(_, d)| d)
+                .sum();
+            if total <= 0 {
+                continue;
+            }
+            match best {
+                None => best = Some((owner, total)),
+                Some((bo, bd)) if total > bd || (total == bd && owner < bo) => {
+                    best = Some((owner, total))
+                }
+                _ => {}
+            }
+        }
+        best.map(|(o, _)| o)
+    }
+
+    /// R4：被攻击反击——最近 300 tick 伤害最多的敌方席位不是当前主对手时切过去。
+    fn apply_retaliation(&mut self, obs: &Observation) {
+        let Some(attacker) = self.top_recent_attacker(obs) else { return };
+        if self.primary != Some(attacker) {
+            self.primary = Some(attacker);
+            self.last_enemy = None;
+            self.push_target = None;
         }
     }
 
@@ -635,9 +801,24 @@ impl OfficialBot {
         }
     }
 
+    /// A5：多席位推线阈值按敌人数缩放，保留难度梯度（盟友不计入）。
+    fn push_threshold(&self, obs: &Observation) -> usize {
+        let enemies = obs
+            .alive_players
+            .iter()
+            .filter(|p| is_enemy(obs, self.player, **p))
+            .count();
+        let base = self.level.push_min();
+        if enemies >= 2 {
+            base.saturating_sub(1).max(2)
+        } else {
+            base
+        }
+    }
+
     /// 推进：攒队后向**观察到的**最近敌方实体 `Attack`（交战系统自行追击开火）；
     /// 目标死亡/队容变化才重发（刷新间隔兜底）。
-    fn tick_push(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
+    fn tick_push(&mut self, obs: &Observation, out: &mut Vec<PlayerCommand>) {
         if self.level == AiLevel::Rookie {
             self.tick_push_rookie(obs, out);
             return;
@@ -648,17 +829,11 @@ impl OfficialBot {
             .filter(|e| e.owner == self.player && (e.kind == INFANTRY || e.kind == VEHICLE))
             .map(|e| e.id)
             .collect();
-        // 5 席（多席位）早一点推线：基地到对手更远，等 3 个单位时对手已经成型。
-        let push_min = if obs.alive_players.len() > 2 {
-            2
-        } else {
-            self.level.push_min() as u64
-        };
-        if counts.get(INFANTRY) + counts.get(VEHICLE) < push_min {
+        let push_min = self.push_threshold(obs) as u64;
+        if (army.len() as u64) < push_min {
             self.push_target = None;
             return;
         }
-        // 主对手：开局按 slot 轮转排序（FFA 不再全员挤同一家）；出局即切下一个。
         if self.primary_order.is_empty() {
             self.primary_order = enemy_primary_order(obs, self.player);
         }
@@ -668,8 +843,6 @@ impl OfficialBot {
             return;
         };
         let anchor = self.last_enemy.unwrap_or_else(|| self.base_anchor(obs));
-        // 中/大师：优先锁定**主对手**的作战单位（步兵/载具），没有单位才打建筑/矿车；
-        // 弱版维持「主对手最近的实体」。
         let enemies: Vec<&EntityView> = obs
             .entities
             .iter()
@@ -696,8 +869,6 @@ impl OfficialBot {
             Some((target, cell)) => {
                 self.last_enemy = Some(cell);
                 let army_len = army.len();
-                // 目标还活着且队容没变 → 不重发（保留原目标，避免每 tick 换最近目标
-                // 的抖动；射程内路过的敌人由引擎「顺手还击」处理）。
                 let target_alive = self.push_target == Some(target)
                     || self
                         .push_target
@@ -715,7 +886,6 @@ impl OfficialBot {
                 }
             }
             None => {
-                // 无敌可见：向最后敌位 `Move`（真雾战后生效；第一版全图可见少走）。
                 if let Some((x, y)) = self.last_enemy {
                     if obs.tick >= self.next_push && !army.is_empty() {
                         out.push(self.cmd(
@@ -750,7 +920,7 @@ impl OfficialBot {
             .map(|e| e.id)
             .collect();
         army.sort_unstable();
-        if army.len() < self.level.push_min() {
+        if army.len() < self.push_threshold(obs) {
             return;
         }
         let wave: Vec<EntityId> = army
@@ -804,19 +974,104 @@ impl OfficialBot {
             .unwrap_or((0, 0))
     }
 
-    /// 放置候选格：以建造厂**中心**为原点、按建筑占地中心偏移生成对称候选
-    /// 网格（不同 footprint 宽度导致锚点偏移不齐，不能直接对锚点套同一偏移），
-    /// 按「建筑中心到地图中心距离」排序；平局用朝向地图中心的归一化偏移
+    /// 放置候选格（A2）：以建造厂**中心**为原点、按建筑占地中心偏移生成对称候选
+    /// 网格，按「建筑中心到地图中心距离」排序；平局用朝向地图中心的归一化偏移
     /// `(oy, ox)` 决胜——点对称/左右镜像地图上两侧会选出互为镜像的候选。
-    /// 地形/占地非法的格由引擎拒绝（保留待放条目），换格重试即收敛。
-    fn next_cell(&mut self, (ax, ay): (i32, i32), item: ItemId) -> GridPos {
-        let (fw, fh) = footprint_of(item);
-        let (cw, ch) = footprint_of(CONYARD);
+    /// 预过滤：矿格、与观察中任意实体重叠、越界、地图 build/walk 不可建格、
+    /// 超出己方建筑建造半径（R1 `build_radius`）的格全部跳过。
+    #[cfg(test)]
+    fn candidate_cells(&self, obs: &Observation, anchor: (i32, i32), item: ItemId) -> Vec<GridPos> {
+        self.candidate_cells_ring(obs, anchor, item, 0)
+    }
+
+    /// A3：`ring_extra` 扩大候选环（每圈向四周多扩 2 步×2 坐标）。
+    fn candidate_cells_ring(
+        &self,
+        obs: &Observation,
+        (ax, ay): (i32, i32),
+        item: ItemId,
+        ring_extra: i32,
+    ) -> Vec<GridPos> {
+        let (fw, fh) = self.rules.footprint(item);
+        let ore: std::collections::BTreeSet<(i32, i32)> =
+            obs.ore.iter().map(|c| (c.x as i32, c.y as i32)).collect();
+        let on_ore = |x: i32, y: i32| -> bool {
+            (0..fh).any(|dy| (0..fw).any(|dx| ore.contains(&(x + dx, y + dy))))
+        };
+        let occupied: Vec<(i32, i32, i32, i32)> = obs
+            .entities
+            .iter()
+            .map(|e| {
+                let (x, y) = grid_of(e);
+                let (w, h) = self.rules.footprint(e.kind);
+                (x, y, w, h)
+            })
+            .collect();
+        let buildings: Vec<(i32, i32, i32, i32)> = obs
+            .entities
+            .iter()
+            .filter(|e| {
+                e.owner == self.player
+                    && self
+                        .rules
+                        .item(e.kind)
+                        .map(|it| it.category == ProductionCategory::Building)
+                        .unwrap_or(false)
+            })
+            .map(|e| {
+                let (x, y) = grid_of(e);
+                let (w, h) = self.rules.footprint(e.kind);
+                (x, y, w, h)
+            })
+            .collect();
+        let valid = |x: i32, y: i32| -> bool {
+            if on_ore(x, y) {
+                return false;
+            }
+            if occupied.iter().any(|&(ox, oy, ow, oh)| {
+                rects_overlap(x, y, fw, fh, ox, oy, ow, oh)
+            }) {
+                return false;
+            }
+            if self.map_w > 0 && self.map_h > 0 {
+                let w = self.map_w as i32;
+                let h = self.map_h as i32;
+                if x < 0 || y < 0 || x + fw > w || y + fh > h {
+                    return false;
+                }
+                for dy in 0..fh {
+                    for dx in 0..fw {
+                        let idx = ((y + dy) * w + (x + dx)) as usize;
+                        if let Some(build) = &self.build_mask {
+                            if build.get(idx).copied().unwrap_or(0) == 0 {
+                                return false;
+                            }
+                        }
+                        if let Some(walk) = &self.walk_mask {
+                            if walk.get(idx).copied().unwrap_or(0) == 0 {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            if !buildings.is_empty() {
+                let radius = i64::from(self.rules.build_radius);
+                let within = buildings.iter().any(|&(bx, by, bw, bh)| {
+                    rects_within_radius(x, y, fw, fh, bx, by, bw, bh, radius)
+                });
+                if !within {
+                    return false;
+                }
+            }
+            true
+        };
         if self.map_w == 0 || self.map_h == 0 {
-            // 地图尺寸未知的夹具退化：锚点周围 ±6 步长 2 的候选。
+            // 地图尺寸未知的夹具退化：锚点周围 ±6 步长 2 的候选（A3 可扩圈）。
             let mut cells: Vec<(i32, i32)> = Vec::new();
-            for dy in -3i32..=3 {
-                for dx in -3i32..=3 {
+            let span = 3 + ring_extra.max(0);
+            for dy in -span..=span {
+                for dx in -span..=span {
                     if dx == 0 && dy == 0 {
                         continue;
                     }
@@ -824,19 +1079,23 @@ impl OfficialBot {
                 }
             }
             cells.sort_by_key(|&(x, y)| ((x - ax).abs() + (y - ay).abs(), y, x));
-            let (x, y) = cells[self.cell_cursor % cells.len()];
-            self.cell_cursor += 1;
-            return GridPos { x, y };
+            return cells
+                .into_iter()
+                .filter(|&(x, y)| valid(x, y))
+                .map(|(x, y)| GridPos { x, y })
+                .collect();
         }
-        let bcx2 = 2 * i64::from(ax) + i64::from(cw);
-        let bcy2 = 2 * i64::from(ay) + i64::from(ch);
+        let bcx2 = 2 * i64::from(ax) + i64::from(cw_of(&self.rules));
+        let bcy2 = 2 * i64::from(ay) + i64::from(ch_of(&self.rules));
         let w = i64::from(self.map_w);
         let h = i64::from(self.map_h);
         // 候选中心相对建造厂中心的偏移（×2 坐标）：奇偶性与 footprint 宽度差一致，
-        // 范围对称（±16 / ±15），保证镜像格总是成对出现。
+        // 范围对称，保证镜像格总是成对出现；A3 ring_extra 向外扩圈。
+        let extra = 2 * i64::from(ring_extra.max(0));
         let offs = |diff: i64| -> Vec<i64> {
             let p = diff.rem_euclid(2);
             let hi = if p == 0 { 16 } else { 15 };
+            let hi = hi + extra;
             let mut v = Vec::new();
             let mut d = -hi;
             while d <= hi {
@@ -845,8 +1104,8 @@ impl OfficialBot {
             }
             v
         };
-        let x_offs = offs(i64::from(fw - cw));
-        let y_offs = offs(i64::from(fh - ch));
+        let x_offs = offs(i64::from(fw - cw_of(&self.rules)));
+        let y_offs = offs(i64::from(fh - ch_of(&self.rules)));
         let mut cells: Vec<(i32, i32, i64, i64)> = Vec::new();
         for &oy in &y_offs {
             for &ox in &x_offs {
@@ -858,19 +1117,8 @@ impl OfficialBot {
                 if nx < 0 || ny < 0 || nx + i64::from(fw) > w || ny + i64::from(fh) > h {
                     continue;
                 }
-                // 排除与己方建造厂重叠的格。
-                let overlap = nx < i64::from(ax) + i64::from(cw)
-                    && nx + i64::from(fw) > i64::from(ax)
-                    && ny < i64::from(ay) + i64::from(ch)
-                    && ny + i64::from(fh) > i64::from(ay);
-                if overlap {
-                    continue;
-                }
                 cells.push((nx as i32, ny as i32, ox, oy));
             }
-        }
-        if cells.is_empty() {
-            return GridPos { x: ax, y: ay };
         }
         let sx = if w >= bcx2 { 1 } else { -1 };
         let sy = if h >= bcy2 { 1 } else { -1 };
@@ -881,10 +1129,54 @@ impl OfficialBot {
             let my = cy2 - h;
             (mx * mx + my * my, oy * sy, ox * sx)
         });
-        let (x, y, _, _) = cells[self.cell_cursor % cells.len()];
-        self.cell_cursor += 1;
-        GridPos { x, y }
+        cells
+            .into_iter()
+            .filter(|&(x, y, _, _)| valid(x, y))
+            .map(|(x, y, _, _)| GridPos { x, y })
+            .collect()
     }
+
+    /// 取候选列表里第 `cursor` 个合法格（无候选时退回锚点让引擎拒绝重试）。
+    fn candidate_at(
+        &self,
+        obs: &Observation,
+        anchor: (i32, i32),
+        item: ItemId,
+        cursor: usize,
+        ring_extra: i32,
+    ) -> GridPos {
+        let cells = self.candidate_cells_ring(obs, anchor, item, ring_extra);
+        if cells.is_empty() {
+            return GridPos { x: anchor.0, y: anchor.1 };
+        }
+        cells[cursor % cells.len()]
+    }
+}
+
+/// A1：可自由支配资金 = 余额 − 各生产队列条目尚未支付的部分。
+/// 队列条目 total = cost × 1000（‰ 进度单位），progress 为已推进量；
+/// 已付 ≈ cost × progress / total，未付 = cost − 已付。
+/// 观察面 `production` 给出每类别全部条目（含队列中/生产中），逐条扣除未付部分。
+pub fn free_funds(obs: &Observation, cost_of: impl Fn(ItemId) -> i64) -> i64 {
+    let committed: i64 = obs
+        .production
+        .iter()
+        .map(|q| {
+            let cost = cost_of(q.item).max(0);
+            let total = q.total.max(1) as i64;
+            let paid = cost.saturating_mul(q.progress as i64) / total;
+            (cost - paid).max(0)
+        })
+        .fold(0i64, |acc, v| acc.saturating_add(v));
+    obs.economy.funds.saturating_sub(committed)
+}
+
+/// 建造厂默认占地宽/高（规则表缺失时的保守回退）。
+fn cw_of(rules: &BotRules) -> i32 {
+    rules.footprint(CONYARD).0
+}
+fn ch_of(rules: &BotRules) -> i32 {
+    rules.footprint(CONYARD).1
 }
 
 /// 己方各类实体计数（`kind` = 条目 id）。
@@ -901,8 +1193,52 @@ fn is_enemy(obs: &Observation, player: PlayerId, owner: PlayerId) -> bool {
     owner != player && !obs.allies.contains(&owner)
 }
 
-/// 敌方主对手顺序：所有可见/存活的非己方、非盟友席位，按 `player` 轮转。
-/// 确定性（同 slot 同顺序），不是每 tick 随机。
+fn cheb_between(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
+    (ax - bx).abs().max((ay - by).abs())
+}
+
+fn rects_overlap(ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i32, bh: i32) -> bool {
+    ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+}
+
+/// 与引擎 `map::rects_within_radius` 同口径：边到边 Chebyshev 距离 ≤ radius。
+#[allow(clippy::too_many_arguments)]
+fn rects_within_radius(
+    ax: i32,
+    ay: i32,
+    aw: i32,
+    ah: i32,
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+    radius: i64,
+) -> bool {
+    let ax = i64::from(ax);
+    let ay = i64::from(ay);
+    let aw = i64::from(aw);
+    let ah = i64::from(ah);
+    let bx = i64::from(bx);
+    let by = i64::from(by);
+    let bw = i64::from(bw);
+    let bh = i64::from(bh);
+    let dx = (bx - (ax + aw - 1)).max(ax - (bx + bw - 1)).max(0);
+    let dy = (by - (ay + ah - 1)).max(ay - (by + bh - 1)).max(0);
+    dx.max(dy) <= radius
+}
+
+/// 席位 `owner` 的建造厂锚点（没有建造厂时退回其任意实体；再无 → None）。
+fn conyard_anchor(obs: &Observation, owner: PlayerId) -> Option<(i64, i64)> {
+    let conyard = obs
+        .entities
+        .iter()
+        .find(|e| e.owner == owner && e.kind == CONYARD)
+        .or_else(|| obs.entities.iter().find(|e| e.owner == owner));
+    conyard.map(|e| grid_of(e)).map(|(x, y)| (i64::from(x), i64::from(y)))
+}
+
+/// 敌方主对手顺序（R4）：按「距己方建造厂最近」升序；等距按
+/// `(enemy_slot - my_slot) mod N` 决胜（旋转对称，不偏向低号席位）。
 fn enemy_primary_order(obs: &Observation, player: PlayerId) -> Vec<PlayerId> {
     let mut seats: std::collections::BTreeSet<PlayerId> = if obs.alive_players.is_empty() {
         obs.entities.iter().map(|e| e.owner).collect()
@@ -913,11 +1249,32 @@ fn enemy_primary_order(obs: &Observation, player: PlayerId) -> Vec<PlayerId> {
     for ally in &obs.allies {
         seats.remove(ally);
     }
-    let mut out: Vec<PlayerId> = seats.into_iter().collect();
-    if !out.is_empty() {
-        let k = player as usize % out.len();
-        out.rotate_left(k);
+    let my_anchor = conyard_anchor(obs, player).unwrap_or((0, 0));
+    let mut n_seats = u32::from(player) + 1;
+    for &s in &seats {
+        n_seats = n_seats.max(u32::from(s) + 1);
     }
+    if !obs.alive_players.is_empty() {
+        for &s in &obs.alive_players {
+            n_seats = n_seats.max(u32::from(s) + 1);
+        }
+    }
+    let dist_of = |s: PlayerId| -> i64 {
+        conyard_anchor(obs, s)
+            .map(|(x, y)| cheb_between(my_anchor.0, my_anchor.1, x, y))
+            .unwrap_or(i64::MAX)
+    };
+    let mut out: Vec<PlayerId> = seats.into_iter().collect();
+    let dmin = out.iter().map(|&s| dist_of(s)).min().unwrap_or(i64::MAX);
+    // 整数化环形/多边形地图上相邻席距离可能差 1–2 格（舍入）；5% 容差内视为
+    // 等距并交给旋转对称 tie-break，避免 1 格舍入打破 FFA 的环形对称。
+    let tol = (dmin / 20).max(1);
+    out.sort_by_key(|&s| {
+        let dist = dist_of(s);
+        let coarse = if dist <= dmin.saturating_add(tol) { dmin } else { dist };
+        let rel = (u32::from(s) + n_seats - u32::from(player)) % n_seats;
+        (coarse, rel, s)
+    });
     out
 }
 
@@ -967,6 +1324,7 @@ mod tests {
             production: Vec::new(),
             pending_placement: Vec::new(),
             ore: Vec::new(),
+            ore_tick: 0,
             spectator_economy: None,
             end_state: None,
             delta: None,
@@ -979,16 +1337,16 @@ mod tests {
     /// 三档都必须在本方建筑需求超过供电前补到足够电厂（弱版也不得长期低电）。
     #[test]
     fn all_levels_build_enough_power() {
+        let rules = BotRules::first_faction_default();
         for level in [AiLevel::Rookie, AiLevel::Weak, AiLevel::Medium, AiLevel::Master] {
             let mut supply = 0i64;
             let mut demand = 0i64;
-            for (item, _, _) in level.build_order() {
-                match *item {
-                    POWER_PLANT => supply += 100,
-                    REFINERY => demand += 60,
-                    BARRACKS => demand += 30,
-                    WAR_FACTORY => demand += 60,
-                    _ => {}
+            for (item, _) in level.build_order() {
+                let power = rules.item(*item).map(|it| it.power).unwrap_or(0);
+                if power > 0 {
+                    supply += power;
+                } else {
+                    demand += -power;
                 }
             }
             assert!(
@@ -1000,29 +1358,108 @@ mod tests {
     }
 
     #[test]
-    fn test_primary_order_rotates_by_slot() {
-        let obs = Observation {
-            tick: 0,
+    fn primary_target_is_nearest_conyard() {
+        let mut obs = obs_at(
+            0,
+            vec![
+                ev(0, 0, CONYARD, 10, 10),
+                ev(1, 1, CONYARD, 40, 10),
+                ev(2, 2, CONYARD, 50, 10),
+                ev(3, 3, CONYARD, 60, 10),
+            ],
+            0,
+        );
+        obs.alive_players = vec![0, 1, 2, 3];
+        assert_eq!(enemy_primary_order(&obs, 0)[0], 1, "最近建造厂（距离 30）为主对手");
+    }
+
+    #[test]
+    fn primary_tie_break_rotational() {
+        let build = |me: PlayerId, e1: PlayerId, e2: PlayerId, flip: bool| {
+            let p = |x: i64, y: i64| if flip { (63 - y, x) } else { (x, y) };
+            let (x0, y0) = p(10, 10);
+            let (x1, y1) = p(10, 40);
+            let (x2, y2) = p(40, 10);
+            let mut o = obs_at(
+                0,
+                vec![
+                    ev(0, me, CONYARD, x0, y0),
+                    ev(1, e1, CONYARD, x1, y1),
+                    ev(2, e2, CONYARD, x2, y2),
+                ],
+                0,
+            );
+            o.alive_players = vec![0, 1, 2, 3, 4];
+            o
+        };
+        let base = build(0, 1, 2, false);
+        assert_eq!(enemy_primary_order(&base, 0)[0], 1, "(2-0) mod N 更小");
+        let rot = build(1, 2, 3, true);
+        assert_eq!(enemy_primary_order(&rot, 1)[0], 2, "旋转后选择同样旋转");
+    }
+
+    #[test]
+    fn primary_switches_to_attacker() {
+        let mut bot = OfficialBot::with_level(0, AiLevel::Weak);
+        let obs1 = Observation {
+            tick: 10,
             you: 0,
-            entities: vec![],
+            entities: vec![
+                ev(0, 0, CONYARD, 10, 10),
+                ev(1, 0, INFANTRY, 20, 20),
+                ev(2, 1, CONYARD, 12, 10),
+                ev(3, 3, CONYARD, 30, 30),
+                ev(4, 3, INFANTRY, 22, 20),
+            ],
             economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
             production: vec![],
             pending_placement: vec![],
             ore: vec![],
+            ore_tick: 0,
             spectator_economy: None,
             end_state: None,
             delta: None,
             allies: vec![],
-            alive_players: vec![0, 1, 2, 3, 4],
+            alive_players: vec![0, 1, 2, 3],
             eliminated: vec![],
         };
-        assert_eq!(enemy_primary_order(&obs, 0), vec![1, 2, 3, 4]);
-        assert_eq!(enemy_primary_order(&obs, 1), vec![2, 3, 4, 0]);
-        assert_eq!(enemy_primary_order(&obs, 4), vec![0, 1, 2, 3]);
+        bot.on_observation(&obs1);
+        assert_eq!(bot.primary, Some(1), "初始主对手 = 最近建造厂席位 1");
+        let mut obs2 = obs1.clone();
+        obs2.tick = 12;
+        obs2.entities[1].hp = 900;
+        bot.on_observation(&obs2);
+        assert_eq!(bot.primary, Some(3), "被席位 3 攻击 → 主对手切到 3");
+    }
 
-        let mut one_v_four = obs.clone();
-        one_v_four.allies = vec![2, 3, 4];
-        assert_eq!(enemy_primary_order(&one_v_four, 1), vec![0]);
+    #[test]
+    fn candidate_cells_skip_ore() {
+        let mut obs = obs_at(0, vec![ev(0, 0, CONYARD, 20, 20)], 0);
+        obs.ore = vec![protocol::OreCellView { x: 26, y: 20, amount: 4000 }];
+        let bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let cells = bot.candidate_cells(&obs, (20, 20), BARRACKS);
+        assert!(!cells.is_empty());
+        for c in &cells {
+            let on_ore = (0..2).any(|dy| (0..2).any(|dx| {
+                c.x + dx == 26 && c.y + dy == 20
+            }));
+            assert!(!on_ore, "候选格不得覆盖矿格：{c:?}");
+        }
+    }
+
+    #[test]
+    fn train_ratio_from_rules() {
+        let rules = BotRules::first_faction_default();
+        let (mut inf, mut veh) = (0u64, 0u64);
+        for _ in 0..30 {
+            if rules.next_army_is_infantry(inf, veh) {
+                inf += 1;
+            } else {
+                veh += 1;
+            }
+        }
+        let pct = inf * 100 / (inf + veh);
+        assert!((55..=70).contains(&pct), "步兵占比应 55%–70%：{pct}% ({inf}/{veh})");
     }
 
     #[test]
@@ -1035,6 +1472,7 @@ mod tests {
             production: vec![],
             pending_placement: vec![],
             ore: vec![],
+            ore_tick: 0,
             spectator_economy: None,
             end_state: None,
             delta: None,
@@ -1058,6 +1496,7 @@ mod tests {
             production: vec![],
             pending_placement: vec![],
             ore: vec![],
+            ore_tick: 0,
             spectator_economy: None,
             end_state: None,
             delta: None,
@@ -1097,6 +1536,7 @@ mod tests {
             production: Vec::new(),
             pending_placement: Vec::new(),
             ore: Vec::new(),
+            ore_tick: 0,
             spectator_economy: None,
             end_state: None,
             delta: None,
@@ -1139,6 +1579,7 @@ mod tests {
             production: Vec::new(),
             pending_placement: Vec::new(),
             ore: Vec::new(),
+            ore_tick: 0,
             spectator_economy: None,
             end_state: None,
             delta: None,
@@ -1186,6 +1627,7 @@ mod tests {
             production: Vec::new(),
             pending_placement: Vec::new(),
             ore: Vec::new(),
+            ore_tick: 0,
             spectator_economy: None,
             end_state: None,
             delta: None,
@@ -1252,6 +1694,7 @@ mod tests {
             }],
             pending_placement: Vec::new(),
             ore: Vec::new(),
+            ore_tick: 0,
             spectator_economy: None,
             end_state: None,
             delta: None,
@@ -1320,6 +1763,7 @@ mod tests {
                 }],
                 pending_placement: Vec::new(),
                 ore: Vec::new(),
+                ore_tick: 0,
                 spectator_economy: None,
                 end_state: None,
                 delta: None,
@@ -1378,12 +1822,12 @@ mod tests {
         let order = AiLevel::Rookie.build_order();
         assert_eq!(order.len(), 5, "新手不建第三座冗余电厂");
         assert_eq!(
-            order.iter().filter(|(item, _, _)| *item == POWER_PLANT).count(),
+            order.iter().filter(|(item, _)| *item == POWER_PLANT).count(),
             2,
             "两座电厂足够：150 需求 ≤ 200 供电"
         );
         assert!(
-            order.iter().any(|(item, _, _)| *item == WAR_FACTORY),
+            order.iter().any(|(item, _)| *item == WAR_FACTORY),
             "保留车厂（矿车/步兵生产前置）"
         );
     }
@@ -1409,28 +1853,8 @@ mod tests {
             "新手应优先造矿车：{cmds:?}"
         );
 
-        // ② 已有 2 台矿车、1 个步兵（奇数队容）→ 出载具（坦克），不能卡住。
-        let obs = obs_at(
-            1000,
-            vec![
-                ev(0, 0, CONYARD, 10, 10),
-                ev(1, 0, BARRACKS, 12, 10),
-                ev(2, 0, WAR_FACTORY, 14, 10),
-                ev(3, 0, MINER, 10, 12),
-                ev(4, 0, MINER, 10, 13),
-                ev(5, 0, INFANTRY, 11, 12),
-            ],
-            5_000,
-        );
-        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
-        bot.stage = bot.level.build_order().len();
-        let cmds = bot.on_observation(&obs);
-        assert!(
-            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == VEHICLE)),
-            "奇数队容时新手应训练载具（坦克）：{cmds:?}"
-        );
-
-        // ③ 已有 2 台矿车、2 个步兵（偶数队容）→ 出步兵。
+        // ② 已有 2 台矿车、2 个步兵（步兵已达目标配比）→ 出载具（坦克），不能卡住。
+        // R3：配比改按规则表性价比公式（1.7:1 → 每 3 单位 2 步兵 1 载具）。
         let obs = obs_at(
             1000,
             vec![
@@ -1448,19 +1872,45 @@ mod tests {
         bot.stage = bot.level.build_order().len();
         let cmds = bot.on_observation(&obs);
         assert!(
-            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == INFANTRY)),
-            "偶数队容时新手应训练步兵：{cmds:?}"
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == VEHICLE)),
+            "步兵达配比时新手应训练载具（坦克）：{cmds:?}"
         );
 
-        // ④ 还没造车厂、只有 1 个步兵（奇数队容）：不能继续把矿车预算花在步兵上。
+        // ③ 已有 2 台矿车、2 个步兵（偶数队容）→ 出步兵。
+        let obs = obs_at(
+            1000,
+            vec![
+                ev(0, 0, CONYARD, 10, 10),
+                ev(1, 0, BARRACKS, 12, 10),
+                ev(2, 0, WAR_FACTORY, 14, 10),
+                ev(3, 0, MINER, 10, 12),
+                ev(4, 0, MINER, 10, 13),
+                ev(5, 0, INFANTRY, 11, 12),
+                // R3：出兵配比改按规则表性价比公式（1 步 + 1 车 → 下一单位应补步兵）。
+                ev(7, 0, VEHICLE, 12, 12),
+            ],
+            5_000,
+        );
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == INFANTRY)),
+            "1 步 1 车时应按配比补步兵：{cmds:?}"
+        );
+
+        // ④ 还没造车厂、步兵已达配比（下一单位应为载具）：A4 后首选载具不可造时会
+        // 回退步兵，因此这里把资金压到「步兵价 + 矿车 reserve」以下，验证 reserve 仍能
+        // 挡住回退出兵（避免把矿车预算花光）。
         let obs = obs_at(
             1000,
             vec![
                 ev(0, 0, CONYARD, 10, 10),
                 ev(1, 0, BARRACKS, 12, 10),
                 ev(5, 0, INFANTRY, 11, 12),
+                ev(6, 0, INFANTRY, 11, 13),
             ],
-            5_000,
+            1_700,
         );
         let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
         bot.stage = bot.level.build_order().len();
@@ -1550,4 +2000,432 @@ mod tests {
             "新手低电不补电厂：{cmds:?}"
         );
     }
+    // ===================== P5 A1–A7 附录单测 =====================
+
+    fn conyard_at(id: EntityId, owner: PlayerId, x: i64, y: i64) -> EntityView {
+        ev(id, owner, CONYARD, x, y)
+    }
+
+    fn queue_item(item: ItemId, category: ProductionCategory, progress: u64, total: u64) -> QueueItemView {
+        QueueItemView { item, category, progress, total }
+    }
+
+    #[test]
+    fn free_funds_subtracts_unpaid_queue() {
+        let rules = BotRules::first_faction_default();
+        let mut obs = obs_at(0, vec![], 3000);
+        obs.production = vec![queue_item(WAR_FACTORY, ProductionCategory::Building, 0, 2_000_000)];
+        assert_eq!(free_funds(&obs, |id| rules.cost(id)), 1000);
+    }
+
+    #[test]
+    fn free_funds_counts_partial_progress() {
+        let rules = BotRules::first_faction_default();
+        let mut obs = obs_at(0, vec![], 3000);
+        obs.production = vec![queue_item(WAR_FACTORY, ProductionCategory::Building, 1_000_000, 2_000_000)];
+        assert_eq!(free_funds(&obs, |id| rules.cost(id)), 2000);
+    }
+
+    #[test]
+    fn free_funds_never_exceeds_funds() {
+        let rules = BotRules::first_faction_default();
+        let obs = obs_at(0, vec![], 3000);
+        assert_eq!(free_funds(&obs, |id| rules.cost(id)), 3000);
+    }
+
+    #[test]
+    fn does_not_train_with_money_committed_to_building() {
+        let mut obs = obs_at(
+            1000,
+            vec![conyard_at(0, 0, 10, 10), ev(1, 0, BARRACKS, 12, 10)],
+            2200,
+        );
+        obs.production = vec![queue_item(WAR_FACTORY, ProductionCategory::Building, 0, 2_000_000)];
+        let mut bot = OfficialBot::with_level(0, AiLevel::Weak);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            !cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { .. })),
+            "已承诺给车厂的资金不能再用来出兵：{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn trains_when_free_funds_suffice() {
+        let mut obs = obs_at(
+            1000,
+            vec![conyard_at(0, 0, 10, 10), ev(1, 0, BARRACKS, 12, 10)],
+            5000,
+        );
+        obs.production = vec![queue_item(WAR_FACTORY, ProductionCategory::Building, 0, 2_000_000)];
+        let mut bot = OfficialBot::with_level(0, AiLevel::Weak);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == INFANTRY)),
+            "扣除承诺后仍可支配时应训练步兵：{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn place_only_after_pending_placement() {
+        let mut bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let base = || obs_at(0, vec![conyard_at(0, 0, 10, 10)], 5000);
+        let mut obs = base();
+        obs.tick = 0;
+        let _ = bot.on_observation(&obs);
+        let mut obs = base();
+        obs.tick = 1;
+        obs.production = vec![queue_item(POWER_PLANT, ProductionCategory::Building, 0, 600_000)];
+        let _ = bot.on_observation(&obs);
+        let mut places = 0;
+        for t in 2..=201u64 {
+            let mut o = base();
+            o.tick = t;
+            o.production = vec![queue_item(POWER_PLANT, ProductionCategory::Building, 1, 600_000)];
+            let cmds = bot.on_observation(&o);
+            places += cmds
+                .iter()
+                .filter(|c| matches!(c.kind, CommandKind::Place { .. }))
+                .count();
+        }
+        assert_eq!(places, 0, "pending_placement 为空时不得发 Place");
+    }
+
+    #[test]
+    fn place_immediately_when_pending_appears() {
+        let mut bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let make = |tick: u64, pending: Vec<ItemId>, prod: bool| {
+            let mut o = obs_at(tick, vec![conyard_at(0, 0, 10, 10)], 5000);
+            if prod {
+                o.production = vec![queue_item(POWER_PLANT, ProductionCategory::Building, 0, 600_000)];
+            }
+            o.pending_placement = pending;
+            o
+        };
+        let _ = bot.on_observation(&make(0, vec![], false));
+        let _ = bot.on_observation(&make(1, vec![], true));
+        let cmds = bot.on_observation(&make(20, vec![POWER_PLANT], false));
+        assert!(
+            cmds.iter().any(|c| matches!(&c.kind, CommandKind::Place { item, .. } if *item == POWER_PLANT)),
+            "pending 出现且到达允许帧时应发 Place：{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn place_cursor_resets_per_stage() {
+        let drive_stage1 = |mut bot: OfficialBot| -> GridPos {
+            let make = |tick: u64, pending: Vec<ItemId>, prod: bool| {
+                let mut o = obs_at(
+                    tick,
+                    vec![
+                        conyard_at(0, 0, 10, 10),
+                        ev(1, 0, POWER_PLANT, 14, 10),
+                    ],
+                    5000,
+                );
+                if prod {
+                    o.production = vec![queue_item(REFINERY, ProductionCategory::Building, 0, 2_000_000)];
+                }
+                o.pending_placement = pending;
+                o
+            };
+            let _ = bot.on_observation(&make(100, vec![], false));
+            let _ = bot.on_observation(&make(101, vec![], true));
+            let cmds = bot.on_observation(&make(120, vec![REFINERY], false));
+            cmds.iter()
+                .find_map(|c| match &c.kind {
+                    CommandKind::Place { item: REFINERY, at } => Some(*at),
+                    _ => None,
+                })
+                .expect("第二阶段应发出 Place")
+        };
+        let make = |tick: u64, pending: Vec<ItemId>, prod: bool| {
+            let mut o = obs_at(tick, vec![conyard_at(0, 0, 10, 10)], 5000);
+            if prod {
+                o.production = vec![queue_item(POWER_PLANT, ProductionCategory::Building, 0, 600_000)];
+            }
+            o.pending_placement = pending;
+            o
+        };
+        let mut a = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let _ = a.on_observation(&make(0, vec![], false));
+        let _ = a.on_observation(&make(1, vec![], true));
+        for k in 0..5u64 {
+            let _ = a.on_observation(&make(20 + k * 10, vec![POWER_PLANT], false));
+        }
+        a.stage = 1;
+        a.st = BuildStage::fresh();
+        let mut b = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let _ = b.on_observation(&make(0, vec![], false));
+        let _ = b.on_observation(&make(1, vec![], true));
+        b.stage = 1;
+        b.st = BuildStage::fresh();
+        let ca = drive_stage1(a);
+        let cb = drive_stage1(b);
+        assert_eq!(ca, cb, "第二阶段首次 Place 不应受第一阶段失败次数影响");
+    }
+
+    #[test]
+    fn candidate_cells_skip_occupied_and_out_of_radius() {
+        let bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let obs = obs_at(0, vec![conyard_at(0, 0, 20, 20)], 0);
+        let cells = bot.candidate_cells(&obs, (20, 20), BARRACKS);
+        assert!(!cells.is_empty());
+        let first = cells[0];
+        let mut obs2 = obs.clone();
+        obs2.entities.push(ev(99, 1, POWER_PLANT, first.x as i64, first.y as i64));
+        let cells2 = bot.candidate_cells(&obs2, (20, 20), BARRACKS);
+        let rules = BotRules::first_faction_default();
+        let (fw, fh) = rules.footprint(BARRACKS);
+        let (cw, ch) = rules.footprint(CONYARD);
+        for c in &cells2 {
+            assert!(c.x >= 0 && c.y >= 0 && c.x + fw <= 64 && c.y + fh <= 64, "越界: {c:?}");
+            assert!(
+                !rects_overlap(c.x, c.y, fw, fh, first.x, first.y, 2, 2),
+                "候选与已有实体重叠: {c:?}"
+            );
+            assert!(
+                rects_within_radius(c.x, c.y, fw, fh, 20, 20, cw, ch, i64::from(rules.build_radius)),
+                "候选超出建造半径: {c:?}"
+            );
+        }
+        // build 层不可建的格也必须跳过。
+        let mut build = vec![1u8; 64 * 64];
+        build[(first.y * 64 + first.x) as usize] = 0;
+        let bot_layers = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64)
+            .with_map_layers(vec![1u8; 64 * 64], build.clone());
+        let cells3 = bot_layers.candidate_cells(&obs, (20, 20), BARRACKS);
+        for c in &cells3 {
+            for dy in 0..fh {
+                for dx in 0..fw {
+                    let idx = ((c.y + dy) * 64 + (c.x + dx)) as usize;
+                    assert_ne!(build[idx], 0, "不得选到 build 层不可建格: {c:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_cells_mirror_symmetric() {
+        let bot0 = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let bot1 = OfficialBot::with_level_and_map(1, AiLevel::Weak, 64, 64);
+        let obs0 = obs_at(0, vec![conyard_at(0, 0, 10, 10)], 0);
+        let mut obs1 = obs_at(0, vec![conyard_at(1, 1, 51, 52)], 0);
+        obs1.you = 1;
+        let c0 = bot0.candidate_cells(&obs0, (10, 10), BARRACKS);
+        let c1 = bot1.candidate_cells(&obs1, (51, 52), BARRACKS);
+        assert_eq!(c0.len(), c1.len(), "镜像地图候选数量一致");
+        let (fw, fh) = BotRules::first_faction_default().footprint(BARRACKS);
+        for (i, a) in c0.iter().enumerate() {
+            let b = &c1[i];
+            assert_eq!(
+                (b.x, b.y),
+                (64 - a.x - fw, 64 - a.y - fh),
+                "第 {i} 个候选应互为点对称镜像: {a:?} vs {b:?}"
+            );
+        }
+    }
+
+    fn pending_refinery_bot() -> (OfficialBot, Observation) {
+        let mut bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        bot.stage = 1;
+        bot.st = BuildStage {
+            sent_at: Some(0),
+            confirmed: true,
+            cursor: 0,
+            ring_extra: 0,
+            place_attempts: 0,
+            next_action: 0,
+        };
+        let mut obs = obs_at(0, vec![conyard_at(0, 0, 10, 10)], 0);
+        obs.pending_placement = vec![REFINERY];
+        (bot, obs)
+    }
+
+    #[test]
+    fn exhausted_placement_does_not_rebuild() {
+        let (mut bot, mut obs) = pending_refinery_bot();
+        let mut builds = 0;
+        for t in 0..600u64 {
+            obs.tick = t;
+            let cmds = bot.on_observation(&obs);
+            builds += cmds
+                .iter()
+                .filter(|c| matches!(c.kind, CommandKind::Build { item } if item == REFINERY))
+                .count();
+        }
+        assert_eq!(builds, 0, "放置失败期间不得重复发 Build{{REFINERY}}");
+    }
+
+    #[test]
+    fn exhausted_placement_expands_ring() {
+        let (mut bot, mut obs) = pending_refinery_bot();
+        let first_round = bot.candidate_cells(&obs, (10, 10), REFINERY);
+        let mut places: Vec<GridPos> = Vec::new();
+        for t in 0..=401u64 {
+            obs.tick = t;
+            let cmds = bot.on_observation(&obs);
+            for c in cmds {
+                if let CommandKind::Place { item: REFINERY, at } = c.kind {
+                    places.push(at);
+                }
+            }
+        }
+        assert!(places.len() >= 41, "应至少发出 41 次 Place：{}", places.len());
+        let p41 = &places[40];
+        assert!(
+            !first_round.iter().any(|c| c.x == p41.x && c.y == p41.y),
+            "第 41 次 Place 应来自扩圈后的新候选: {p41:?} (first_round={})",
+            first_round.len()
+        );
+    }
+
+    #[test]
+    fn exhausted_placement_eventually_cancels() {
+        let (mut bot, mut obs) = pending_refinery_bot();
+        let mut cancels = 0;
+        for t in 0..2000u64 {
+            obs.tick = t;
+            let cmds = bot.on_observation(&obs);
+            cancels += cmds
+                .iter()
+                .filter(|c| matches!(
+                    c.kind,
+                    CommandKind::CancelProduction { category: ProductionCategory::Building }
+                ))
+                .count();
+        }
+        assert_eq!(cancels, 1, "扩圈上限用尽后应恰发一次 CancelProduction{{Building}}");
+    }
+
+    #[test]
+    fn rejected_build_still_retries() {
+        let mut bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let mut build_ticks = Vec::new();
+        for t in 0..=40u64 {
+            let obs = obs_at(t, vec![conyard_at(0, 0, 10, 10)], 5000);
+            let cmds = bot.on_observation(&obs);
+            for c in cmds {
+                if matches!(c.kind, CommandKind::Build { item } if item == POWER_PLANT) {
+                    build_ticks.push(t);
+                }
+            }
+        }
+        assert!(build_ticks.len() >= 2, "被拒的 Build 应在探测间隔后重试：{build_ticks:?}");
+        assert_eq!(build_ticks[0], 0);
+        assert_eq!(build_ticks[1], 40);
+    }
+
+    #[test]
+    fn trains_infantry_when_factory_destroyed_and_army_odd() {
+        let obs = obs_at(
+            1000,
+            vec![
+                conyard_at(0, 0, 10, 10),
+                ev(1, 0, BARRACKS, 12, 10),
+                ev(10, 0, INFANTRY, 11, 11),
+                ev(11, 0, INFANTRY, 11, 12),
+                ev(12, 0, INFANTRY, 11, 13),
+            ],
+            5000,
+        );
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == INFANTRY)),
+            "首选载具不可造时应改训步兵：{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn trains_vehicle_when_barracks_busy() {
+        let mut obs = obs_at(
+            1000,
+            vec![
+                conyard_at(0, 0, 10, 10),
+                ev(1, 0, BARRACKS, 12, 10),
+                ev(2, 0, WAR_FACTORY, 14, 10),
+                ev(3, 0, MINER, 10, 12),
+                ev(4, 0, MINER, 10, 13),
+                ev(5, 0, INFANTRY, 11, 12),
+                ev(6, 0, VEHICLE, 12, 12),
+            ],
+            5000,
+        );
+        obs.production = vec![queue_item(INFANTRY, ProductionCategory::Infantry, 0, 200_000)];
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == VEHICLE)),
+            "步兵队列忙时应改训载具：{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn no_train_when_both_impossible() {
+        let obs = obs_at(1000, vec![conyard_at(0, 0, 10, 10)], 5000);
+        let mut bot = OfficialBot::with_level(0, AiLevel::Weak);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            !cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { .. })),
+            "两种生产建筑都没有时不得训练：{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn push_threshold_keeps_level_gap_in_ffa() {
+        let mut obs = obs_at(0, vec![], 0);
+        obs.alive_players = vec![0, 1, 2, 3, 4];
+        let t = |level| OfficialBot::with_level(0, level).push_threshold(&obs);
+        assert_eq!(t(AiLevel::Rookie), 2);
+        assert_eq!(t(AiLevel::Weak), 2);
+        assert_eq!(t(AiLevel::Medium), 3);
+        assert_eq!(t(AiLevel::Master), 3);
+        assert!(t(AiLevel::Rookie) < t(AiLevel::Medium), "新手阈值仍应低于中档");
+        assert!(t(AiLevel::Medium) <= t(AiLevel::Master));
+    }
+
+    #[test]
+    fn push_threshold_1v1_unchanged() {
+        let obs = obs_at(0, vec![], 0);
+        for level in [AiLevel::Rookie, AiLevel::Weak, AiLevel::Medium, AiLevel::Master] {
+            let bot = OfficialBot::with_level(0, level);
+            assert_eq!(bot.push_threshold(&obs), level.push_min(), "{} 1v1 阈值不变", level.id());
+        }
+    }
+
+    #[test]
+    fn push_threshold_ignores_allies() {
+        let mut obs = obs_at(0, vec![], 0);
+        obs.alive_players = vec![0, 1, 2];
+        obs.allies = vec![1];
+        for level in [AiLevel::Rookie, AiLevel::Weak, AiLevel::Medium, AiLevel::Master] {
+            let bot = OfficialBot::with_level(0, level);
+            assert_eq!(bot.push_threshold(&obs), level.push_min(), "盟友不计入敌人数");
+        }
+    }
+
+    #[test]
+    fn bot_uses_injected_costs() {
+        let mut rules = BotRules::first_faction_default();
+        rules.items.get_mut(&POWER_PLANT).expect("power plant").cost = 1200;
+        let mut bot = OfficialBot::with_level_map_and_rules(0, AiLevel::Weak, 0, 0, rules);
+        let obs = obs_at(0, vec![conyard_at(0, 0, 10, 10)], 900);
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            !cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == POWER_PLANT)),
+            "注入 2 倍造价后 900 资金不得建电厂：{cmds:?}"
+        );
+        let mut default_bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 0, 0);
+        let cmds = default_bot.on_observation(&obs);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == POWER_PLANT)),
+            "默认规则 900 资金可建电厂（对照）：{cmds:?}"
+        );
+    }
+
 }

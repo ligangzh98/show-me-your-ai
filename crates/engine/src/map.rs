@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use protocol::{Fixed, GridPos, ItemId, PlayerId, COORD_SCALE, MAX_SEATS};
+use protocol::{EntityId, Fixed, GridPos, ItemId, PlayerId, COORD_SCALE, MAX_SEATS};
 
 use crate::ruleset::{Footprint, ItemCategory, Ruleset};
 use crate::state::{Entity, MapState, MoveIntegrator, WorldState};
@@ -110,6 +110,8 @@ pub enum PlaceError {
     Occupied { at: GridPos },
     /// 新建筑离己方任意建筑过远（建造范围外）。
     TooFarFromBase { at: GridPos, radius: i64 },
+    /// 占地压到矿格（R2a 矿格禁建）。
+    OnOre { at: GridPos },
 }
 
 impl fmt::Display for MapError {
@@ -157,6 +159,7 @@ impl fmt::Display for PlaceError {
             PlaceError::TooFarFromBase { at, radius } => {
                 write!(f, "建造范围外（距己方建筑 > {radius} 格）: ({}, {})", at.x, at.y)
             }
+            PlaceError::OnOre { at } => write!(f, "不能建在矿上: ({}, {})", at.x, at.y),
         }
     }
 }
@@ -232,11 +235,9 @@ pub fn validate_map(map: &MapData, rules: &Ruleset) -> Result<(), MapError> {
     Ok(())
 }
 
-/// 建筑建造半径（格，边到边 Chebyshev）：新建筑必须落在**己方任意已有建筑**
-/// 足迹的 `BUILD_RADIUS` 格内。防止玩家在全图任意位置无限制建造；范围随新建
-/// 建筑向外扩展（链式扩建）。8 格是紧贴基地的一圈：想要扩张/够远处的矿，需要
-/// 先造一个前哨建筑再继续铺。规则变更 = engine 版本升级。
-pub const BUILD_RADIUS: i64 = 8;
+/// 历史默认建造半径（兼容客户端旧引用）；引擎权威值读
+/// [`Ruleset::build_radius`]（first.toml 必填字段，P6 R1）。
+pub const BUILD_RADIUS: i64 = crate::ruleset::DEFAULT_BUILD_RADIUS;
 
 /// 两个轴对齐占地矩形（左闭右开）的边到边 Chebyshev 距离是否 ≤ `radius`。
 /// 参数顺序：新建筑 `(ax, ay, aw, ah)` → 已有建筑 `(bx, by, bw, bh)`。
@@ -256,8 +257,35 @@ pub fn rects_within_radius(
     dx.max(dy) <= radius
 }
 
+/// 新建筑是否在己方建造范围内（基于 `(owner, item, 左上角格)` 迭代器）。
+fn within_build_radius(
+    rules: &Ruleset,
+    mut occupants: impl Iterator<Item = (PlayerId, ItemId, GridPos)>,
+    player: PlayerId,
+    item: ItemId,
+    at: GridPos,
+) -> bool {
+    let Some(def) = rules.items.get(&item) else { return false };
+    let (aw, ah) = (i64::from(def.footprint.0), i64::from(def.footprint.1));
+    let (ax, ay) = (i64::from(at.x), i64::from(at.y));
+    occupants.any(|(owner, kind, pos)| {
+        if owner != player {
+            return false;
+        }
+        let Some(ed) = rules.items.get(&kind) else {
+            return false;
+        };
+        if ed.category != ItemCategory::Building {
+            return false;
+        }
+        let (bw, bh) = (i64::from(ed.footprint.0), i64::from(ed.footprint.1));
+        let (bx, by) = (i64::from(pos.x), i64::from(pos.y));
+        rects_within_radius(ax, ay, aw, ah, bx, by, bw, bh, rules.build_radius)
+    })
+}
+
 /// 新建筑是否在己方建造范围内：与**己方任意建筑**足迹的边到边 Chebyshev 距离
-/// ≤ [`BUILD_RADIUS`]。没有己方建筑 → `false`（首个建造厂由 MCV 部署产生，
+/// ≤ [`Ruleset::build_radius`]。没有己方建筑 → `false`（首个建造厂由 MCV 部署产生，
 /// 不走 `Place`，因此不会误伤部署）。
 pub fn in_build_radius(
     world: &WorldState,
@@ -266,37 +294,99 @@ pub fn in_build_radius(
     item: ItemId,
     at: GridPos,
 ) -> bool {
-    let Some(def) = rules.items.get(&item) else { return false };
-    let (aw, ah) = (i64::from(def.footprint.0), i64::from(def.footprint.1));
-    let (ax, ay) = (i64::from(at.x), i64::from(at.y));
-    world.entities.values().any(|e| {
-        if e.owner != player {
-            return false;
-        }
-        let Some(ed) = rules.items.get(&e.kind) else {
-            return false;
-        };
-        if ed.category != ItemCategory::Building {
-            return false;
-        }
-        let (bw, bh) = (i64::from(ed.footprint.0), i64::from(ed.footprint.1));
-        let bx = e.pos_x.0.div_euclid(COORD_SCALE);
-        let by = e.pos_y.0.div_euclid(COORD_SCALE);
-        rects_within_radius(ax, ay, aw, ah, bx, by, bw, bh, BUILD_RADIUS)
-    })
+    let occupants = world.entities.values().map(|e| {
+        (
+            e.owner,
+            e.kind,
+            GridPos {
+                x: e.pos_x.0.div_euclid(COORD_SCALE) as i32,
+                y: e.pos_y.0.div_euclid(COORD_SCALE) as i32,
+            },
+        )
+    });
+    within_build_radius(rules, occupants, player, item, at)
 }
 
-/// 多格占地放置校验：边界 + walk/build 两层 + 与世界实体碰撞。
+/// 放置判定的唯一实现：引擎 `apply_place` 与客户端预览共用。
+///
+/// `occupants` = 现有实体的 `(owner, item, 左上角格)`；`ore` = 矿格储量函数
+/// （R2a 矿格禁建）。依次校验：条目存在 → 边界 → walk/build 两层 → 矿格 →
+/// 与已有实体占地碰撞 → **己方建造范围**（[`Ruleset::build_radius`]）。
+/// `Ok(())` 表示可放置。错误类型/顺序与旧 `can_place` + `in_build_radius` 一致。
+pub fn placement_check(
+    map: &MapData,
+    rules: &Ruleset,
+    occupants: impl Iterator<Item = (PlayerId, ItemId, GridPos)> + Clone,
+    ore: &dyn Fn(i32, i32) -> u32,
+    player: PlayerId,
+    item: ItemId,
+    at: GridPos,
+) -> Result<(), PlaceError> {
+    let def = rules.items.get(&item).ok_or(PlaceError::UnknownItem { item })?;
+    let fp = def.footprint;
+    let (fw, fh) = (i64::from(fp.0), i64::from(fp.1));
+    let (ax, ay) = (i64::from(at.x), i64::from(at.y));
+
+    for dy in 0..fh {
+        for dx in 0..fw {
+            let (x, y) = (ax + dx, ay + dy);
+            if x < 0 || y < 0 || x >= i64::from(map.w) || y >= i64::from(map.h) {
+                return Err(PlaceError::OutOfBounds { at });
+            }
+            if !cell_placeable(map, x, y) {
+                return Err(PlaceError::BlockedCell { at: GridPos { x: x as i32, y: y as i32 } });
+            }
+            // R2a：矿格禁建（矿被建筑压住会永久浪费；MCV 部署同走本校验）。
+            if ore(x as i32, y as i32) > 0 {
+                return Err(PlaceError::OnOre { at: GridPos { x: x as i32, y: y as i32 } });
+            }
+        }
+    }
+
+    for (_owner, kind, pos) in occupants.clone() {
+        // 查不到条目的实体保守按 1×1 占地。
+        let (ew, eh) = rules
+            .items
+            .get(&kind)
+            .map(|d| (i64::from(d.footprint.0), i64::from(d.footprint.1)))
+            .unwrap_or((1, 1));
+        let (ex, ey) = (i64::from(pos.x), i64::from(pos.y));
+        if rects_overlap(ax, ay, fw, fh, ex, ey, ew, eh) {
+            return Err(PlaceError::Occupied { at });
+        }
+    }
+
+    if !within_build_radius(rules, occupants, player, item, at) {
+        return Err(PlaceError::TooFarFromBase { at, radius: rules.build_radius });
+    }
+    Ok(())
+}
+
+/// 多格占地放置校验：边界 + walk/build 两层 + 矿格 + 与世界实体碰撞。
 ///
 /// `Ok` 返回条目 [`Footprint`]（供放置预览）；`at` = 占地矩形左上角格。
 /// 与 [`validate_map`] 同源规则：地形判定、建造手段锚点共用同一数据表。
 /// **不含建造范围**：建筑 `Place` 还需 [`in_build_radius`]；MCV 部署只走本函数。
+/// 与 [`placement_check`] 共享同一套占地/地形校验核心。
 pub fn can_place(
     map: &MapData,
     world: &WorldState,
     rules: &Ruleset,
     item: ItemId,
     at: GridPos,
+) -> Result<Footprint, PlaceError> {
+    can_place_ignoring(map, world, rules, item, at, None)
+}
+
+/// 同 [`can_place`]，但占地碰撞检查可跳过 `ignore` 实体（PF3：部署 MCV 时排除自身，
+/// 避免克隆整个世界）。
+pub fn can_place_ignoring(
+    map: &MapData,
+    world: &WorldState,
+    rules: &Ruleset,
+    item: ItemId,
+    at: GridPos,
+    ignore: Option<EntityId>,
 ) -> Result<Footprint, PlaceError> {
     let def = rules.items.get(&item).ok_or(PlaceError::UnknownItem { item })?;
     let fp = def.footprint;
@@ -312,10 +402,18 @@ pub fn can_place(
             if !cell_placeable(map, x, y) {
                 return Err(PlaceError::BlockedCell { at: GridPos { x: x as i32, y: y as i32 } });
             }
+            // R2a：矿格禁建（矿被建筑压住会永久浪费；MCV 部署同走本校验）。
+            let idx = (y * i64::from(map.w) + x) as usize;
+            if map.ore.get(idx).copied().unwrap_or(0) > 0 {
+                return Err(PlaceError::OnOre { at: GridPos { x: x as i32, y: y as i32 } });
+            }
         }
     }
 
     for e in world.entities.values() {
+        if Some(e.id) == ignore {
+            continue;
+        }
         // 查不到条目的实体保守按 1×1 占地。
         let (ew, eh) = rules
             .items
@@ -377,7 +475,7 @@ impl MapData {
                 ore_amounts.insert((x, y), amount);
             }
         }
-        MapState { w: self.w, h: self.h, cells: self.walk.clone(), ore_amounts }
+        MapState::new(self.w, self.h, self.walk.clone(), ore_amounts)
     }
 
     /// 地图初始实体 → [`Entity`]（**不变量生产端**之一：`deploy`/`miner` 初值

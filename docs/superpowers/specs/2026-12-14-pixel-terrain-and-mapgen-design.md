@@ -180,3 +180,8 @@ pub fn generate(p: &MapGenParams, rules: &Ruleset) -> Result<MapData, MapError>;
 - 噪声层级、阈值、重试上限、矿田半径与数量的具体常数，以验收指标为准调参。
 - 菜单随机项的文案与位置。
 - `to_toml` 的输出格式细节（可读性优先，列对齐不要求）。
+
+
+> **后续版本注记（P6）**：`MAPGEN_VERSION` 已升至 **4**（v2 多席 arena / v3 5 席
+> 净区修订 / v4 新增 `Layout::Ring` ring 布局，旧全部布局输出保持逐字节不变）。
+> 当前 `MapGenParams` 含 `players` 与 `layout: Layout`。

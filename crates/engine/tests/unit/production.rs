@@ -120,7 +120,7 @@ fn world(funds: i64, entities: Vec<Entity>) -> WorldState {
         players,
         queues: BTreeMap::new(),
         entities: ents,
-        map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        map: MapState::new(0, 0, Vec::new(), BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 0,
@@ -332,6 +332,7 @@ fn test_extra_producers_speed_up_production() {
         e.deploy = Some(engine::DeployState::BuildingUnderConstruction {
             progress: 1,
             from_item: 1,
+            orig: GridPos { x: 0, y: 0 },
         });
     }
     tick_production(&mut w, &r, &full_power());
@@ -422,11 +423,172 @@ fn test_production_building_destroyed_cancels_only_its_category_queue() {
     assert_eq!(q(&w, 1, ItemCategory::Infantry).len(), 1, "单位被毁不取消生产队列");
 }
 
+// ===========================================================================
+// E4（审查 B14）：同类生产建筑尚存时，被毁/出售不清空整条队列
+// ===========================================================================
+
+/// 两座兵营：打掉一座队列与资金不变；打掉最后一座才取消并退款。
+#[test]
+fn test_destroying_one_of_two_barracks_keeps_queue() {
+    let r = rules();
+    let mut w = world(10_000, vec![ent(1, 0, BARRACKS, 0, 0), ent(2, 0, BARRACKS, 4, 0), ent(3, 0, POWER_PLANT, 0, 4)]);
+    for _ in 0..3 {
+        apply_enqueue(&mut w, &r, 0, INFANTRY).unwrap();
+    }
+    for _ in 0..10 {
+        tick_production(&mut w, &r, &full_power());
+    }
+    let funds = w.players[&0].funds;
+    let before = q(&w, 0, ItemCategory::Infantry);
+    assert_eq!(before.len(), 3);
+    assert!(before[0].paid > 0, "首个已付一部分");
+    on_building_destroyed(&mut w, 1, &r);
+    w.entities.remove(&1); // 钩子契约：调用方随后移除实体
+    assert_eq!(q(&w, 0, ItemCategory::Infantry), before, "仍有兵营：队列原样保留");
+    assert_eq!(w.players[&0].funds, funds, "不退款");
+    on_building_destroyed(&mut w, 2, &r);
+    assert!(q(&w, 0, ItemCategory::Infantry).is_empty(), "最后一座兵营被毁：取消");
+    assert!(w.players[&0].funds > funds, "退已付");
+}
+
+/// 主生产建筑被毁：清登记回退最小 id，队列保留，后续出兵仍在兵营 1 旁。
+#[test]
+fn test_destroyed_primary_producer_falls_back() {
+    use engine::apply_set_primary;
+    let r = rules();
+    let mut w = world(10_000, vec![ent(1, 0, BARRACKS, 0, 0), ent(2, 0, BARRACKS, 20, 0)]);
+    apply_set_primary(&mut w, &r, 0, 2);
+    assert_eq!(w.primary_producer.get(&(0, ItemCategory::Infantry)), Some(&2));
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("有兵营应可入队");
+    for _ in 0..5 {
+        tick_production(&mut w, &r, &full_power());
+    }
+    let before = q(&w, 0, ItemCategory::Infantry);
+    on_building_destroyed(&mut w, 2, &r);
+    w.entities.remove(&2);
+    assert_ne!(w.primary_producer.get(&(0, ItemCategory::Infantry)), Some(&2), "清掉失效主厂登记");
+    assert_eq!(q(&w, 0, ItemCategory::Infantry), before, "队列保留");
+    for _ in 0..60 {
+        tick_production(&mut w, &r, &full_power());
+    }
+    let inf = w.entities.values().find(|e| e.kind == INFANTRY && e.owner == 0).expect("步兵已出兵");
+    let gx = inf.pos_x.0.div_euclid(COORD_SCALE);
+    assert!(gx < 10, "主厂失效后回退最小 id 兵营 1 旁出兵（实际 x={gx}）");
+}
+
+/// 两座车厂：卖一座，载具队列保留。
+#[test]
+fn test_selling_one_of_two_factories_keeps_queue() {
+    use engine::apply_sell;
+    let r = rules();
+    let mut w = world(10_000, vec![ent(1, 0, WAR_FACTORY, 0, 0), ent(2, 0, WAR_FACTORY, 8, 0)]);
+    apply_enqueue(&mut w, &r, 0, VEHICLE).expect("有车厂应可入队");
+    for _ in 0..10 {
+        tick_production(&mut w, &r, &full_power());
+    }
+    let before = q(&w, 0, ItemCategory::Vehicle);
+    assert_eq!(before.len(), 1);
+    assert!(before[0].paid > 0);
+    apply_sell(&mut w, &r, 0, 1).expect("己方车厂可出售");
+    assert!(!w.entities.contains_key(&1), "出售即移除");
+    assert_eq!(q(&w, 0, ItemCategory::Vehicle), before, "仍有车厂：载具队列保留");
+}
+
+// ===========================================================================
+// E5（审查 B11 引擎侧，Q2 已批准）：待放置建筑占建筑槽、可取消并全额退款
+// ===========================================================================
+
+/// 建筑单槽：有本席位待放置条目时再 Build 返回 QueueBusy，资金/队列不变。
+#[test]
+fn test_building_slot_busy_while_pending_placement() {
+    let r = rules();
+    let mut w = world(10_000, vec![conyard_ent(1, 0, CONYARD, 4, 4)]);
+    w.pending_placement.push((0, POWER_PLANT));
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, POWER_PLANT),
+        Err(CmdError::QueueBusy { player: 0, item: POWER_PLANT })
+    );
+    assert_eq!(w.players[&0].funds, 10_000, "拒绝不动资金");
+    assert!(w.queues.is_empty(), "拒绝不入队");
+}
+
+/// 取消待放置建筑：移除最早一条并按 cost 全额退款。
+#[test]
+fn test_cancel_pending_placement_refunds_full_cost() {
+    use engine::economy::production::apply_cancel_production;
+    let r = rules();
+    let mut w = world(1_000, vec![conyard_ent(1, 0, CONYARD, 4, 4)]);
+    w.pending_placement.push((0, POWER_PLANT));
+    apply_cancel_production(&mut w, &r, 0, ItemCategory::Building).expect("可取消待放置");
+    assert!(w.pending_placement.is_empty(), "待放置条目移除");
+    assert_eq!(w.players[&0].funds, 1_000 + 600, "全额退款 power_plant cost=600");
+}
+
+/// 取消待放置只影响本席位，且移除的是本席位最早一条。
+#[test]
+fn test_cancel_pending_only_affects_own_seat() {
+    use engine::economy::production::apply_cancel_production;
+    let r = rules();
+    let mut w = world(1_000, vec![conyard_ent(1, 0, CONYARD, 4, 4)]);
+    w.players.insert(1, PlayerState { funds: 5_000 });
+    w.pending_placement = vec![(1, POWER_PLANT), (0, BARRACKS)];
+    apply_cancel_production(&mut w, &r, 0, ItemCategory::Building).expect("可取消");
+    assert_eq!(w.pending_placement, vec![(1, POWER_PLANT)], "只移除席位 0 的条目");
+    assert_eq!(w.players[&1].funds, 5_000, "他席位资金不变");
+    assert_eq!(w.players[&0].funds, 1_000 + 500, "本位退 barracks cost=500");
+}
+
+/// 无队列无待放置 → 原错误 QueueEmpty。
+#[test]
+fn test_cancel_building_with_empty_queue_and_no_pending_is_error() {
+    use engine::economy::production::apply_cancel_production;
+    let r = rules();
+    let mut w = world(1_000, vec![conyard_ent(1, 0, CONYARD, 4, 4)]);
+    assert_eq!(
+        apply_cancel_production(&mut w, &r, 0, ItemCategory::Building),
+        Err(CmdError::QueueEmpty { player: 0 })
+    );
+}
+
+/// 待放置建筑不挡单位队列。
+#[test]
+fn test_unit_queue_not_blocked_by_pending_building() {
+    let r = rules();
+    let mut w = world(10_000, vec![conyard_ent(1, 0, CONYARD, 4, 4), ent(2, 0, BARRACKS, 0, 0)]);
+    w.pending_placement.push((0, POWER_PLANT));
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("单位队列不受待放置影响");
+    assert_eq!(q(&w, 0, ItemCategory::Infantry).len(), 1);
+}
+
+/// 完整链路：电厂入队 → 完成进入待放置（已扣 600）→ 取消回到初值。
+#[test]
+fn test_full_flow_build_complete_cancel() {
+    use engine::economy::production::apply_cancel_production;
+    let r = rules();
+    let mut w = world(10_000, vec![conyard_ent(1, 0, CONYARD, 4, 4)]);
+    apply_enqueue(&mut w, &r, 0, POWER_PLANT).expect("电厂入队");
+    for _ in 0..200 {
+        if !w.pending_placement.is_empty() {
+            break;
+        }
+        tick_production(&mut w, &r, &full_power());
+    }
+    assert_eq!(w.pending_placement, vec![(0, POWER_PLANT)], "进入待放置");
+    assert_eq!(w.players[&0].funds, 10_000 - 600, "完成时已扣 600");
+    apply_cancel_production(&mut w, &r, 0, ItemCategory::Building).expect("取消待放置");
+    assert!(w.pending_placement.is_empty());
+    assert_eq!(w.players[&0].funds, 10_000, "全额退回初值");
+    assert!(w.queues.is_empty());
+}
+
 #[test]
 fn test_category_discrimination_not_footprint_heuristic() {
     // 真差分夹具：2×2 单位与 1×1 建筑/1×1 生产建筑——footprint 启发式必错，
     // 显式 category/produces 必对。
     const DIFF_TOML: &str = r#"
+build_radius = 8
+max_queue_per_category = 100
+production_rate_permille = 4000
 [[items]]
 id = 1
 name = "big_vehicle"
@@ -518,7 +680,12 @@ build_time = 5
     assert_eq!(q(&w, 0, ItemCategory::Vehicle).len(), 1, "2×2 单位被毁不得取消队列（启发式证伪）");
     w.entities.insert(6, ent(6, 0, 3, 4, 4)); // 1×1 生产建筑实体
     on_building_destroyed(&mut w, 6, &r);
-    assert!(q(&w, 0, ItemCategory::Vehicle).is_empty(), "1×1 生产建筑被毁取消其类别队列");
+    w.entities.remove(&6); // 钩子契约：调用方随后移除实体
+    // E4：夹具里还有另一座 vehicle 生产建筑（id 8）→ 打掉 6 队列保留；
+    // 打掉最后一座（8）才取消其类别队列。
+    assert_eq!(q(&w, 0, ItemCategory::Vehicle).len(), 1, "仍有同类生产建筑：队列保留");
+    on_building_destroyed(&mut w, 8, &r);
+    assert!(q(&w, 0, ItemCategory::Vehicle).is_empty(), "最后一座 1×1 生产建筑被毁取消其类别队列");
     // 渐进扣款：退「已付」3（= 7 × 3_500 / 7_000 trunc）。
     // 资金轨迹：100 −(7 tick 付 7) −(5 tick 付 5) −(入队不扣) + 退 3 = 91。
     assert_eq!(w.players[&0].funds, 91, "退款 = 已付金额");
@@ -936,7 +1103,7 @@ fn test_enqueue_requires_completed_producer_building() {
     // 建造厂（在建）：同样拒绝——在建期间 Build 语义失败。
     w.entities.insert(2, {
         let mut e = ent(2, 0, CONYARD, 4, 0);
-        e.deploy = Some(DeployState::BuildingUnderConstruction { progress: 9, from_item: MCV });
+        e.deploy = Some(DeployState::BuildingUnderConstruction { progress: 9, from_item: MCV, orig: GridPos { x: 4, y: 0 } });
         e
     });
     assert_eq!(
@@ -1089,7 +1256,7 @@ fn test_cancel_production_refunds_and_frees_slot() {
 fn test_spawn_prefers_map_center() {
     let r = rules();
     let mut w = world(10_000, vec![ent(1, 0, BARRACKS, 1, 1)]);
-    w.map = MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() };
+    w.map = MapState::new(8, 8, vec![1; 64], BTreeMap::new());
     apply_enqueue(&mut w, &r, 0, INFANTRY).expect("步兵入队");
     for _ in 0..300 {
         tick_production(&mut w, &r, &full_power());
@@ -1158,4 +1325,44 @@ fn test_units_spawn_next_to_their_producer_not_on_conyard() {
     cells.sort();
     cells.dedup();
     assert_eq!(cells.len(), 2, "两个步兵占不同格（不重叠）");
+}
+
+
+// ===========================================================================
+// P6 R1 / R3：队列上限/生产速率读规则表；载具 hp 钉死新值
+// ===========================================================================
+
+#[test]
+fn test_queue_cap_from_rules() {
+    let mut r = rules();
+    r.max_queue_per_category = 3;
+    let mut w = world(10_000, vec![ent(1, 0, BARRACKS, 0, 0)]);
+    for _ in 0..3 {
+        apply_enqueue(&mut w, &r, 0, INFANTRY).expect("前 3 条应入队");
+    }
+    let err = apply_enqueue(&mut w, &r, 0, INFANTRY).expect_err("第 4 条应满");
+    assert!(matches!(err, CmdError::QueueFull { player: 0 }), "应 QueueFull：{err:?}");
+}
+
+#[test]
+fn test_production_rate_from_rules() {
+    let mut r = rules();
+    r.production_rate_permille = 1000;
+    let mut w = world(10_000, vec![ent(1, 0, BARRACKS, 0, 0)]);
+    apply_enqueue(&mut w, &r, 0, INFANTRY).expect("入队");
+    // 步兵 cost 200 → total 200_000；1000‰ 全局速率 × 充足电力 1000‰ = 1000/tick → 200 tick。
+    for _ in 0..199 {
+        tick_production(&mut w, &r, &full_power());
+    }
+    assert_eq!(w.entities.len(), 1, "199 tick 时尚未出兵");
+    tick_production(&mut w, &r, &full_power());
+    assert_eq!(w.entities.len(), 2, "第 200 tick 完成出兵");
+}
+
+#[test]
+fn test_first_toml_vehicle_stats() {
+    let r = rules();
+    let v = r.items.get(&VEHICLE).expect("载具条目");
+    assert_eq!(v.hp, 550, "R3：载具 hp 300→550（钉死数据表）");
+    assert_eq!(v.cost, 700);
 }

@@ -105,6 +105,7 @@ fn obs(tick: u64) -> Observation {
         production: vec![],
         pending_placement: vec![],
         ore: vec![],
+        ore_tick: tick,
         spectator_economy: None,
         end_state: None,
         delta: None,
@@ -223,6 +224,84 @@ fn test_command_cap_per_tick_drops_excess() {
     let rec = &g.applied_log()[0];
     assert_eq!(rec.applied.iter().filter(|c| c.player == 0).map(|c| c.seq).collect::<Vec<_>>(), minimal);
     assert_eq!(rec.applied.last(), Some(&other), "其它席位指令照常生效");
+}
+
+// ===========================================================================
+// E11（审查 B17）：drain 阶段空操作记录纳入统一每 tick 上限
+// ===========================================================================
+
+/// 单 tick 提交 2048 条：超出 cmd_cap 的 1792 条 drain 期丢弃，
+/// 日志只记 NO_OP_RECORD_CAP 条，其余计入 no_ops_truncated。
+#[test]
+fn test_drain_no_ops_are_capped() {
+    let cap = engine::intake::NO_OP_RECORD_CAP;
+    let mut e = engine_with(EngineConfig::default());
+    let s0 = seat(&mut e, 0);
+    for s in 1..=2048u64 {
+        e.submit(&s0, cmd(0, s, (0, 0))).expect("≤ 硬护栏 2048 条应入队");
+    }
+    e.step();
+    let rec = &e.applied_log()[0];
+    assert_eq!(rec.applied.len(), 256, "生效上限 256");
+    assert!(rec.no_ops.len() <= cap, "drain 空操作记录受上限约束");
+    assert_eq!(rec.no_ops.len(), cap, "恰好记满上限");
+    let dropped = 2048 - 256;
+    assert_eq!(
+        e.no_ops_truncated(),
+        dropped as u64 - rec.no_ops.len() as u64,
+        "截断计数 = 总丢弃 − 记录数"
+    );
+}
+
+/// submit 期与 drain 期空操作共享同一每 tick 上限，drain 类在前。
+#[test]
+fn test_no_op_cap_shared_by_submit_and_drain() {
+    let cap = engine::intake::NO_OP_RECORD_CAP;
+    // ① 未满上限：drain 50 条在前，submit 10 条在后，两类都记录。
+    let cfg = EngineConfig { cmd_cap_per_tick: 250, ..EngineConfig::default() };
+    let mut e = engine_with(cfg);
+    let s0 = seat(&mut e, 0);
+    for s in 1..=300u64 {
+        e.submit(&s0, cmd(0, s, (0, 0))).unwrap();
+    }
+    for s in 1..=10u64 {
+        assert_eq!(e.submit(&s0, cmd(0, s, (0, 0))), Err(SubmitError::DuplicateSeq));
+    }
+    e.step();
+    let rec = &e.applied_log()[0];
+    assert_eq!(rec.applied.len(), 250);
+    assert_eq!(rec.no_ops.len(), 60, "drain 50 + submit 10");
+    assert!(rec.no_ops.len() <= cap);
+    assert!(
+        rec.no_ops[..50].iter().all(|n| n.reason == DropReason::OverCap),
+        "drain 类在前"
+    );
+    assert!(
+        rec.no_ops[50..].iter().all(|n| n.reason == DropReason::DuplicateSeq),
+        "submit 类在后"
+    );
+    assert_eq!(e.no_ops_truncated(), 0);
+
+    // ② 超过上限：drain 290 条 + submit 10 条 → 合计只记 cap 条，截断差额累加。
+    let cfg2 = EngineConfig { cmd_cap_per_tick: 10, ..EngineConfig::default() };
+    let mut e2 = engine_with(cfg2);
+    let s = seat(&mut e2, 0);
+    for seq in 1..=300u64 {
+        e2.submit(&s, cmd(0, seq, (0, 0))).unwrap();
+    }
+    for seq in 1..=10u64 {
+        assert_eq!(e2.submit(&s, cmd(0, seq, (0, 0))), Err(SubmitError::DuplicateSeq));
+    }
+    e2.step();
+    let rec2 = &e2.applied_log()[0];
+    assert_eq!(rec2.applied.len(), 10);
+    assert_eq!(rec2.no_ops.len(), cap, "两类合计 ≤ 上限（恰好占满）");
+    assert!(rec2.no_ops.iter().all(|n| n.reason == DropReason::OverCap), "drain 类占满，submit 全部截断");
+    assert_eq!(
+        e2.no_ops_truncated(),
+        (290 - cap as u64) + 10,
+        "截断计数 = drain 超出部分 + submit 超出剩余额度部分"
+    );
 }
 
 /// Review Focus 5：迟到判定以引擎入队时刻相对当前逻辑 tick 截止计。
@@ -411,6 +490,7 @@ fn test_spectator_command_rejected() {
         role: Role::Player,
         slot: 0,
         grace_ms: 0,
+        is_human: false, // H5：Session 新增 is_human 字段（伪造会话非真人）
         obs_queue: std::sync::Arc::new(ObsQueue::new()),
     };
     assert_eq!(e.submit(&forged, cmd(0, 1, (0, 0))), Err(SubmitError::WrongRole), "伪造会话一律拒");
@@ -457,7 +537,7 @@ fn test_role_grace_bot_vs_human() {
 
 /// Review Focus 1（慢消费者背压）：不消费观察队列跑 1000 tick——`step` 全部推进
 /// （模拟永不阻塞/死锁，按步数断言、不碰墙钟），入队帧数 = 容量、返回 false
-/// 帧数 = 溢出数；队列保持 FIFO 留最旧帧（丢新帧）；消费者追上后恢复收帧。
+/// 帧数 = 淘汰次数；满则淘汰最旧帧（留最新帧）；消费者追上后恢复收帧。
 #[test]
 fn test_slow_consumer_never_blocks_tick() {
     let mut e = engine();
@@ -475,12 +555,13 @@ fn test_slow_consumer_never_blocks_tick() {
     }
     assert_eq!(e.world().tick, 1000, "1000 tick 全部完成——模拟绝不因慢消费者阻塞/死锁");
     assert_eq!(accepted, OBS_QUEUE_CAP as u64, "有界队列只收满容量");
-    assert_eq!(overflowed, 1000 - OBS_QUEUE_CAP as u64, "返回 false 帧数 = 溢出数");
+    // H6：队列满时淘汰最旧帧并返回 false，返回 false 计淘汰次数
+    assert_eq!(overflowed, 1000 - OBS_QUEUE_CAP as u64, "返回 false 次数 = 淘汰次数");
     assert_eq!(q.len(), OBS_QUEUE_CAP);
 
-    // 丢新帧语义：队列留下的是最早的 OBS_QUEUE_CAP 帧（FIFO）
-    for t in 0..OBS_QUEUE_CAP as u64 {
-        assert_eq!(q.pop().map(|o| o.tick), Some(t), "队列保持 FIFO，留最旧帧");
+    // H6：满则淘汰最旧帧（帧为全量快照，最新帧价值最高）
+    for t in (1000 - OBS_QUEUE_CAP as u64)..1000 {
+        assert_eq!(q.pop().map(|o| o.tick), Some(t), "队列保留最新 OBS_QUEUE_CAP 帧");
     }
     assert_eq!(q.pop(), None, "队列已空");
 
@@ -497,15 +578,15 @@ fn test_slow_consumer_never_blocks_tick() {
 // ---------------------------------------------------------------------------
 
 /// 宿主生产帧（run_headless 生产者同序：`build_observation` → `push_observation`
-/// 到该席位队列）；返回 false = 满则丢新帧（Task 6 语义不变）。
+/// 到该席位队列）；返回 false = 满则淘汰最旧帧（H6 语义）。
 fn push_frame(e: &Engine, s: &Session) -> bool {
     let frame = e.observation(s.slot, s.role.clone());
     e.push_observation(&s.obs_queue, frame)
 }
 
 /// 宿主路径（run_headless 生产者等价装配）**不消费**跑 N tick：每席位入队帧数
-/// == [`OBS_QUEUE_CAP`]、丢帧数逐一对账（`push_observation` 返回 false = 丢新帧）、
-/// 模拟正常完成（绝不因慢消费者阻塞——背压丢帧、tick 不等）。
+/// == [`OBS_QUEUE_CAP`]、淘汰次数逐一对账（`push_observation` 返回 false = 淘汰最旧帧）、
+/// 模拟正常完成（绝不因慢消费者阻塞——背压淘汰旧帧、tick 不等）。
 #[test]
 fn test_host_push_backpressure_drops_and_never_blocks() {
     const TICKS: u64 = 10;
@@ -537,12 +618,13 @@ fn test_host_push_backpressure_drops_and_never_blocks() {
     // 各席位入队帧数 == 容量（有界发送缓冲）。
     assert_eq!(s0.obs_queue.len(), OBS_QUEUE_CAP, "席位 0 入队帧数 = 容量");
     assert_eq!(s1.obs_queue.len(), OBS_QUEUE_CAP, "席位 1 入队帧数 = 容量");
-    // 丢帧数对账：每席位推 TICKS+1 帧、留 CAP、丢 (TICKS+1) - CAP。
+    // H6：返回值语义改为「未发生淘汰」，false 计淘汰次数（每席位推 TICKS+1 帧、
+    // 留 CAP 容量、淘汰 (TICKS+1) - CAP 次）。
     assert_eq!(accepted, 2 * OBS_QUEUE_CAP as u64, "只收满容量");
     assert_eq!(
         dropped,
         2 * (TICKS + 1 - OBS_QUEUE_CAP as u64),
-        "丢帧数 = 推帧数 - 容量（满则丢新帧）"
+        "淘汰次数 = 推帧数 - 容量（满则淘汰最旧帧）"
     );
     // 模拟正常完成：不被慢消费者阻塞。
     assert_eq!(e.world().tick, TICKS, "N tick 全部完成");
@@ -628,7 +710,7 @@ fn seeded_world(
         players,
         queues,
         entities: ents,
-        map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        map: MapState::new(0, 0, Vec::new(), BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 0,
@@ -839,9 +921,10 @@ fn test_dispatch_deploy_cancel_and_ownership_filter() {
     e.step();
     let mine = &e.world().entities[&0];
     assert_eq!(mine.kind, CONYARD, "Deploy 派发到部署状态机（身份翻转）");
+    // E6：BuildingUnderConstruction 增 orig（duel_64 席位 0 MCV 初始 (12,29)，未偏移）。
     assert_eq!(
         mine.deploy,
-        Some(DeployState::BuildingUnderConstruction { progress: 1, from_item: MCV }),
+        Some(DeployState::BuildingUnderConstruction { progress: 1, from_item: MCV, orig: GridPos { x: 12, y: 29 } }),
         "原子归类「建造厂（在建）」，from_item 记来源 MCV（② 同 tick 施工 +1）"
     );
 
@@ -883,9 +966,10 @@ fn test_deploy_construction_progress_and_build_gate() {
     e.submit(&s0, PlayerCommand { player: 0, seq: 1, tick: 0, kind: CommandKind::Deploy { unit: 0 } })
         .expect("Deploy 应入队");
     e.step();
+    // E6：BuildingUnderConstruction 增 orig。
     assert_eq!(
         e.world().entities[&0].deploy,
-        Some(DeployState::BuildingUnderConstruction { progress: 1, from_item: MCV })
+        Some(DeployState::BuildingUnderConstruction { progress: 1, from_item: MCV, orig: GridPos { x: 12, y: 29 } })
     );
     // 观察面（客户端据此禁产/画进度）：在建实体带 `constructing = 1/build_time`。
     let obs = e.observation(0, Role::Player);
@@ -912,9 +996,10 @@ fn test_deploy_construction_progress_and_build_gate() {
     for _ in 0..97 {
         e.step();
     }
+    // E6：BuildingUnderConstruction 增 orig。
     assert_eq!(
         e.world().entities[&0].deploy,
-        Some(DeployState::BuildingUnderConstruction { progress: 99, from_item: MCV }),
+        Some(DeployState::BuildingUnderConstruction { progress: 99, from_item: MCV, orig: GridPos { x: 12, y: 29 } }),
         "边界前（恰差 1 tick）必须仍在建"
     );
 
@@ -1010,7 +1095,7 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
     assert_eq!(cy.kind, CONYARD, "部署 = 身份翻转");
     assert_eq!(
         cy.deploy,
-        Some(DeployState::BuildingUnderConstruction { progress: 1, from_item: MCV }),
+        Some(DeployState::BuildingUnderConstruction { progress: 1, from_item: MCV, orig: GridPos { x: 12, y: 29 } }),
         "原子归类「建造厂（在建）」（② 同 tick 施工 +1），from_item 记来源 MCV"
     );
 
@@ -1192,4 +1277,57 @@ fn test_mcv_deploy_mine_ore_refinery_economic_loop() {
     let ore_after: u64 = e.world().map.ore_amounts.values().map(|&a| u64::from(a)).sum();
     assert!(ore_after < ore_before, "矿脉储量必须递减（采集真发生）");
     assert_capability_invariants(&e);
+}
+
+// ===========================================================================
+// PF5：观察帧矿量每 20 tick 全量一次（Q10）
+// ===========================================================================
+
+fn ore_map_engine() -> Engine {
+    let mut map = small_map();
+    map.ore[0] = 500;
+    Engine::new(EngineConfig::default(), 7, map, Ruleset::default()).expect("构造引擎")
+}
+
+/// 连续 40 tick 的观察中恰好 2 帧 `ore` 非空（tick 0 与 20），`ore_tick` 始终指向最近全量 tick。
+#[test]
+fn test_ore_sent_every_20_ticks() {
+    let mut e = ore_map_engine();
+    let mut non_empty = 0usize;
+    for t in 0..40u64 {
+        let obs = e.observation(0, Role::Player);
+        assert_eq!(obs.tick, t, "观察 tick = 世界 tick");
+        assert_eq!(obs.ore_tick, t - t % 20, "tick {t} ore_tick 指向最近全量 tick");
+        if obs.ore.is_empty() {
+            assert_eq!(t % 20 != 0, true, "非全量帧 tick {t} 必须空 ore");
+        } else {
+            non_empty += 1;
+            assert_eq!(t % 20, 0, "只有全量 tick 带 ore（实际 tick {t}）");
+            assert_eq!(obs.ore.len(), 1, "全量帧带全部矿格");
+            assert_eq!(obs.ore[0].amount, 500);
+        }
+        e.step();
+    }
+    assert_eq!(non_empty, 2, "连续 40 tick 恰好 2 帧 ore 非空");
+}
+
+/// 首帧（tick 0）与新接入旁观者首帧（任意 tick）`ore` 必非空。
+#[test]
+fn test_ore_full_on_first_frame_and_after_reconnect() {
+    let mut e = ore_map_engine();
+    let first = e.observation(0, Role::Player);
+    assert_eq!(first.tick, 0);
+    assert_eq!(first.ore_tick, 0);
+    assert!(!first.ore.is_empty(), "首帧必须带全量矿量");
+    for _ in 0..7 {
+        e.step();
+    }
+    assert_eq!(e.world().tick, 7);
+    let regular = e.observation(9, Role::Spectator);
+    assert!(regular.ore.is_empty(), "非全量 tick 常规帧 ore 为空");
+    assert_eq!(regular.ore_tick, 0, "最近全量 tick = 0");
+    let fresh = e.observation_full_ore(9, Role::Spectator);
+    assert_eq!(fresh.tick, 7);
+    assert_eq!(fresh.ore_tick, 7, "新接入首帧强制全量，ore_tick = 当前 tick");
+    assert!(!fresh.ore.is_empty(), "旁观新接入首帧 ore 非空");
 }

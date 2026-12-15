@@ -3,7 +3,8 @@
 //! # 语义契约（设计 §5.2）
 //!
 //! - 档案存**用户配置目录**（macOS `~/Library/Application Support/show-me-your-ai/`、
-//!   Linux `$XDG_CONFIG_HOME/show-me-your-ai/`、无 HOME 兜底 `./out/`）——永不进仓库。
+//!   Linux `$XDG_CONFIG_HOME/show-me-your-ai/`、Windows `%APPDATA%\show-me-your-ai\`、
+//!   无 HOME/APPDATA 兜底 `./out/`）——永不进仓库。
 //! - 写盘 **0600 + 原子写**（同目录 `*.json.tmp` → `rename`）；目录不存在则建（unix 0700）。
 //! - 名称去首尾空白后 1–24 个字符、无控制字符、档案内唯一；重名 = 覆盖。
 //! - 读取失败/损坏/版本不符 → **空列表 + 警告**，不删除原文件（留给用户排查）。
@@ -18,6 +19,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+use crate::l10n;
 
 /// 档案数量上限。
 pub const MAX_PROFILES: usize = 20;
@@ -63,37 +66,64 @@ struct ProfileFile {
 pub enum Os {
     Mac,
     Linux,
+    Windows,
 }
 
 /// 平台路径规则（纯函数，便于单测）。
-pub fn profiles_path_for(os: Os, home: &str, xdg: Option<&str>) -> PathBuf {
+///
+/// `base` 含义按平台：Mac/Linux = `HOME`；Windows = `%APPDATA%`
+/// （`C:\Users\<user>\AppData\Roaming`）。`xdg` 仅 Linux 使用。
+pub fn profiles_path_for(os: Os, base: &str, xdg: Option<&str>) -> PathBuf {
     match os {
         Os::Mac => PathBuf::from(format!(
-            "{home}/Library/Application Support/show-me-your-ai/llm_profiles.json"
+            "{base}/Library/Application Support/show-me-your-ai/llm_profiles.json"
         )),
         Os::Linux => {
-            let base = xdg
+            let root = xdg
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("{home}/.config"));
-            PathBuf::from(format!("{base}/show-me-your-ai/llm_profiles.json"))
+                .unwrap_or_else(|| format!("{base}/.config"));
+            PathBuf::from(format!("{root}/show-me-your-ai/llm_profiles.json"))
         }
+        Os::Windows => {
+            let root = base.trim_end_matches(['\\', '/']);
+            PathBuf::from(format!("{root}\\show-me-your-ai\\llm_profiles.json"))
+        }
+    }
+}
+
+fn current_os() -> Os {
+    if cfg!(target_os = "macos") {
+        Os::Mac
+    } else if cfg!(windows) {
+        Os::Windows
+    } else {
+        Os::Linux
     }
 }
 
 /// 当前平台 + 环境变量解析出的档案路径。
 pub fn profiles_path() -> PathBuf {
-    let os = if cfg!(target_os = "macos") {
-        Os::Mac
-    } else {
-        Os::Linux
-    };
+    let os = current_os();
+    if os == Os::Windows {
+        let appdata = std::env::var("APPDATA")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()).map(|u| {
+                    format!("{}\\AppData\\Roaming", u.trim_end_matches(['\\', '/']))
+                })
+            });
+        if let Some(base) = appdata {
+            return profiles_path_for(Os::Windows, &base, None);
+        }
+    }
     match std::env::var("HOME") {
         Ok(home) if !home.is_empty() => {
             let xdg = std::env::var("XDG_CONFIG_HOME").ok();
             profiles_path_for(os, &home, xdg.as_deref())
         }
-        // 无 HOME（沙箱/异常环境）：退回仓库产物目录。
+        // 无 HOME/APPDATA（沙箱/异常环境）：退回仓库产物目录。
         _ => PathBuf::from("out/llm_profiles.json"),
     }
 }
@@ -102,13 +132,13 @@ pub fn profiles_path() -> PathBuf {
 pub fn validate_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() {
-        return Err("名称不能为空".to_string());
+        return Err(l10n::t("name_empty").to_string());
     }
     if name.chars().count() > 24 {
-        return Err("名称最多 24 个字符".to_string());
+        return Err(l10n::t("name_too_long").to_string());
     }
     if name.chars().any(char::is_control) {
-        return Err("名称不能包含控制字符".to_string());
+        return Err(l10n::t("name_ctrl").to_string());
     }
     Ok(name.to_string())
 }
@@ -119,22 +149,42 @@ impl ProfileStore {
         let text = match fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
-            Err(e) => return (Self::default(), Some(format!("配置读取失败：{e}"))),
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(l10n::fmt("cfg_read_failed", &[&e.to_string()])),
+                )
+            }
         };
         match serde_json::from_str::<ProfileFile>(&text) {
             Ok(f) if f.version == 1 => (
                 ProfileStore { profiles: f.profiles, selected: f.selected },
                 None,
             ),
-            Ok(f) => (Self::default(), Some(format!("配置版本不支持：{}", f.version))),
-            Err(e) => (Self::default(), Some(format!("配置读取失败：{e}"))),
+            Ok(f) => (
+                Self::default(),
+                Some(l10n::fmt("cfg_version_unsupported", &[&f.version.to_string()])),
+            ),
+            Err(e) => (
+                Self::default(),
+                Some(l10n::fmt("cfg_read_failed", &[&e.to_string()])),
+            ),
         }
     }
 
     /// 原子写：`*.json.tmp` → `rename`；unix 下文件 0600、目录 0700。
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        self.save_with(path, |from, to| fs::rename(from, to))
+    }
+
+    /// 同 [`save`]，rename 步骤可注入（单测重试/报错行为）。
+    pub(crate) fn save_with<F>(&self, path: &Path, mut rename: F) -> Result<(), String>
+    where
+        F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| l10n::fmt("cfg_create_dir_failed", &[&e.to_string()]))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -146,16 +196,31 @@ impl ProfileStore {
             selected: self.selected.clone(),
             profiles: self.profiles.clone(),
         };
-        let text = serde_json::to_string_pretty(&file).map_err(|e| format!("序列化配置失败：{e}"))?;
+        let text = serde_json::to_string_pretty(&file)
+            .map_err(|e| l10n::fmt("cfg_serialize_failed", &[&e.to_string()]))?;
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, text).map_err(|e| format!("写配置失败：{e}"))?;
+        fs::write(&tmp, text).map_err(|e| l10n::fmt("cfg_write_failed", &[&e.to_string()]))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("设置配置权限失败：{e}"))?;
+                .map_err(|e| l10n::fmt("cfg_chmod_failed", &[&e.to_string()]))?;
         }
-        fs::rename(&tmp, path).map_err(|e| format!("保存配置失败：{e}"))
+        let fail = |e: std::io::Error| {
+            l10n::fmt(
+                "cfg_save_failed",
+                &[&path.display().to_string(), &e.to_string()],
+            )
+        };
+        match rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Windows 杀软/编辑器短暂占用目标文件：等 100ms 重试一次。
+                thread::sleep(Duration::from_millis(100));
+                rename(&tmp, path).map_err(fail)
+            }
+            Err(e) => Err(fail(e)),
+        }
     }
 
     /// 保存/覆盖一份档案（重名覆盖，超上限拒绝）。
@@ -168,7 +233,7 @@ impl ProfileStore {
             return Ok(());
         }
         if self.profiles.len() >= MAX_PROFILES {
-            return Err(format!("最多保存 {MAX_PROFILES} 份档案"));
+            return Err(l10n::fmt("profiles_cap", &[&MAX_PROFILES.to_string()]));
         }
         self.profiles.push(p);
         Ok(())
@@ -236,13 +301,14 @@ pub fn llm_bot_argv(
     cadence: u64,
     log: &str,
     mode: &str,
+    slot: u8,
 ) -> Vec<String> {
     vec![
         "bots/llm_commander/main.py".to_string(),
         "--addr".to_string(),
         addr.to_string(),
         "--slot".to_string(),
-        "1".to_string(),
+        slot.to_string(),
         "--meta".to_string(),
         meta.to_string(),
         "--map".to_string(),
@@ -273,9 +339,9 @@ pub fn decorate_check_error(mut report: CheckReport, stderr: &str) -> CheckRepor
     if !report.ok && !tail.trim().is_empty() {
         let flat: String = tail.chars().take(300).collect::<String>().replace('\n', " | ");
         report.error = if report.error.is_empty() {
-            format!("检测失败：{flat}")
+            l10n::fmt("check_failed_flat", &[&flat])
         } else {
-            format!("{}（{flat}）", report.error)
+            l10n::fmt("check_error_suffix", &[&report.error, &flat])
         };
     }
     report
@@ -334,7 +400,7 @@ pub fn parse_check_line(line: &str) -> CheckReport {
         return CheckReport {
             ok: false,
             step: "client".to_string(),
-            error: "检测输出无法解析".to_string(),
+            error: l10n::t("check_parse_failed").to_string(),
             ..Default::default()
         };
     };
@@ -343,7 +409,7 @@ pub fn parse_check_line(line: &str) -> CheckReport {
         return CheckReport {
             ok: false,
             step: "client".to_string(),
-            error: "检测输出无法解析".to_string(),
+            error: l10n::t("check_parse_failed").to_string(),
             ..Default::default()
         };
     }
@@ -418,9 +484,80 @@ impl CheckHandle {
     }
 }
 
-/// 起一次检测（`python3 bots/llm_commander/main.py --check …`）。
+/// 读取流并只保留最后 `limit` 字节（UTF-8 有损解码；避免管道写满互锁）。
+fn read_tail(mut r: impl Read, limit: usize) -> String {
+    let mut tail: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                tail.extend_from_slice(&buf[..n]);
+                if tail.len() > limit * 2 {
+                    let cut = tail.len() - limit;
+                    tail.drain(..cut);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if tail.len() > limit {
+        let cut = tail.len() - limit;
+        tail.drain(..cut);
+    }
+    String::from_utf8_lossy(&tail).into_owned()
+}
+
+/// 运行命令并把 stdout / stderr 尾巴（最后 4 KiB）带回；超时则杀进程并返回 Err。
+#[allow(dead_code)]
+pub fn run_and_capture(mut cmd: Command, timeout: Duration) -> Result<(String, String), String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| l10n::fmt("check_spawn_failed", &[&e.to_string()]))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_h = thread::spawn(move || -> String {
+        let mut s = String::new();
+        if let Some(mut r) = stdout {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+    let err_h = thread::spawn(move || match stderr {
+        Some(r) => read_tail(r, 4096),
+        None => String::new(),
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(l10n::t("check_timeout").to_string());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(e.to_string());
+            }
+        }
+    };
+    let stdout = out_h.join().unwrap_or_default();
+    let stderr = err_h.join().unwrap_or_default();
+    match status {
+        Ok(_) => Ok((stdout.trim().to_string(), stderr)),
+        Err(e) => Err(e),
+    }
+}
+
+/// 起一次检测（`<python> bots/llm_commander/main.py --check …`）。
 pub fn start_check(base_url: &str, model: &str, api_key: &str) -> Result<CheckHandle, String> {
-    let mut cmd = Command::new("python3");
+    let mut cmd = crate::platform::python_command()?;
     cmd.args(check_argv(base_url, model))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -429,21 +566,22 @@ pub fn start_check(base_url: &str, model: &str, api_key: &str) -> Result<CheckHa
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("启动检测失败（找不到 python3？）：{e}"))?;
+        .map_err(|e| l10n::fmt("check_spawn_failed", &[&e.to_string()]))?;
     let Some(stdout) = child.stdout.take() else {
-        return Err("检测子进程没有 stdout".to_string());
+        return Err(l10n::t("check_no_stdout").to_string());
     };
     let stderr = child.stderr.take();
     let (tx, rx) = channel();
     thread::spawn(move || {
+        // stderr 独立线程并发读到 EOF（只留最后 4KB），避免 Python 写满管道阻塞。
+        let err_h = thread::spawn(move || match stderr {
+            Some(r) => read_tail(r, 4096),
+            None => String::new(),
+        });
         let mut line = String::new();
         let mut reader = std::io::BufReader::new(stdout);
         let _ = reader.read_line(&mut line);
-        // python 打出结果后立即退出；这里读到 EOF 只为了收崩溃栈。
-        let mut err_text = String::new();
-        if let Some(mut e) = stderr {
-            let _ = e.read_to_string(&mut err_text);
-        }
+        let err_text = err_h.join().unwrap_or_default();
         let report = decorate_check_error(parse_check_line(&line), &err_text);
         let _ = tx.send(CheckOutcome::Report(report));
     });
@@ -464,12 +602,16 @@ impl CheckState {
                 latency_ms: r.latency_ms,
             },
             CheckOutcome::Report(r) => CheckState::Failed {
-                error: if r.error.is_empty() { "检测失败".to_string() } else { r.error },
+                error: if r.error.is_empty() {
+                    l10n::t("check_generic_fail").to_string()
+                } else {
+                    r.error
+                },
                 hint: r.hint,
             },
             CheckOutcome::Timeout => CheckState::Failed {
-                error: "检测超时".to_string(),
-                hint: "端点没有在 25 秒内回应".to_string(),
+                error: l10n::t("check_timeout").to_string(),
+                hint: l10n::t("check_timeout_hint").to_string(),
             },
         };
     }
@@ -619,6 +761,77 @@ mod tests {
             profiles_path_for(Os::Linux, "/home/me", None),
             PathBuf::from("/home/me/.config/show-me-your-ai/llm_profiles.json")
         );
+        assert_eq!(
+            profiles_path_for(Os::Windows, "C:\\Users\\a\\AppData\\Roaming", None),
+            PathBuf::from(
+                "C:\\Users\\a\\AppData\\Roaming\\show-me-your-ai\\llm_profiles.json"
+            )
+        );
+    }
+
+    #[test]
+    fn test_save_retries_rename_once() {
+        let dir = tempdir();
+        let path = dir.join("llm_profiles.json");
+        let calls = std::cell::Cell::new(0);
+        let res = ProfileStore::default().save_with(&path, |from, to| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            if n == 1 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "busy",
+                ))
+            } else {
+                fs::rename(from, to)
+            }
+        });
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn test_save_reports_path_on_failure() {
+        let dir = tempdir();
+        let path = dir.join("llm_profiles.json");
+        let calls = std::cell::Cell::new(0);
+        let res = ProfileStore::default().save_with(&path, |_from, _to| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "busy",
+            ))
+        });
+        let err = res.unwrap_err();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert_eq!(calls.get(), 2);
+        assert!(path.with_extension("json.tmp").exists(), "失败时保留 .tmp");
+    }
+
+    #[test]
+    fn test_run_and_capture_no_deadlock() {
+        let Ok(mut cmd) = crate::platform::python_command() else {
+            return;
+        };
+        cmd.arg("-c")
+            .arg("import sys; sys.stderr.write('x'*100000); print('ok')");
+        let t0 = Instant::now();
+        let (out, err) = run_and_capture(cmd, Duration::from_secs(2)).unwrap();
+        assert_eq!(out, "ok");
+        assert!(err.len() <= 4096, "stderr tail len {}", err.len());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_run_and_capture_timeout() {
+        let Ok(mut cmd) = crate::platform::python_command() else {
+            return;
+        };
+        cmd.arg("-c").arg("import time; time.sleep(10)");
+        let t0 = Instant::now();
+        let res = run_and_capture(cmd, Duration::from_millis(200));
+        assert!(res.is_err());
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     }
 
     #[cfg(unix)]
@@ -709,6 +922,7 @@ mod tests {
             3,
             "out/llm/x.log",
             "full",
+            1,
         );
         assert_eq!(a[0], "bots/llm_commander/main.py");
         assert!(a.windows(2).any(|w| w == ["--log", "out/llm/x.log"]));
@@ -718,6 +932,23 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--base-url", "http://127.0.0.1:11434/v1"]));
         assert!(a.windows(2).any(|w| w == ["--model", "qwen2.5:14b"]));
         assert!(a.windows(2).any(|w| w == ["--mode", "full"]));
+    }
+
+    #[test]
+    fn test_llm_bot_argv_uses_given_slot() {
+        let a = llm_bot_argv(
+            "127.0.0.1:9",
+            "m.json",
+            "map.toml",
+            "http://h/v1",
+            "m",
+            3,
+            "l.log",
+            "full",
+            3,
+        );
+        let at = a.iter().position(|x| x == "--slot").expect("有 --slot");
+        assert_eq!(a[at + 1], "3");
     }
 
     #[test]
@@ -731,6 +962,7 @@ mod tests {
             5,
             "l.log",
             "hybrid",
+            1,
         );
         assert!(a.windows(2).any(|w| w == ["--mode", "hybrid"]));
         assert!(a.windows(2).any(|w| w == ["--cadence", "5"]));
@@ -747,6 +979,7 @@ mod tests {
             3,
             "l.log",
             "full",
+            1,
         );
         for flag in [
             "--addr", "--slot", "--meta", "--map", "--base-url", "--model", "--cadence", "--log",
@@ -791,7 +1024,7 @@ mod tests {
         let r = CheckReport {
             ok: false,
             step: "client".into(),
-            error: "检测输出无法解析".into(),
+            error: l10n::t("check_parse_failed").into(),
             ..Default::default()
         };
         let d = decorate_check_error(r, "Traceback: No module named commander\n");

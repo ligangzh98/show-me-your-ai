@@ -52,6 +52,9 @@ use crate::economy::power::power_by_player;
 use crate::ruleset::{ItemCategory, Ruleset};
 use crate::state::{Entity, WorldState};
 
+/// PF5：观察帧矿量全量下发间隔（tick）。每 20 tick 全量一次，其余帧 `ore` 为空。
+pub const ORE_FULL_INTERVAL: u64 = 20;
+
 /// 雾战视野状态（第一版 = 全图可见）。
 ///
 /// **按 tick 派生、不落 [`WorldState`]、不入状态哈希**（Standing 哈希红线）。
@@ -125,6 +128,26 @@ pub fn build_observation_with_teams(
     teams: &crate::teams::TeamAssignment,
     eliminated: &std::collections::BTreeMap<PlayerId, (u64, crate::verdict::PlayerResult)>,
 ) -> Observation {
+    build_observation_inner(world, rules, viewer, role, vision, teams, eliminated, false)
+}
+
+/// 内层观察构造（`force_full_ore` = 新连接首帧强制带全量矿量）。
+fn build_observation_inner(
+    world: &WorldState,
+    rules: &Ruleset,
+    viewer: PlayerId,
+    role: Role,
+    vision: &VisionState,
+    teams: &crate::teams::TeamAssignment,
+    eliminated: &std::collections::BTreeMap<PlayerId, (u64, crate::verdict::PlayerResult)>,
+    force_full_ore: bool,
+) -> Observation {
+    // PF5：矿量每 20 tick 全量一次，其余帧空列表 + ore_tick 指向最近全量 tick。
+    let (ore, ore_tick) = if force_full_ore || world.tick % ORE_FULL_INTERVAL == 0 {
+        (ore_view(world), world.tick)
+    } else {
+        (Vec::new(), world.tick - world.tick % ORE_FULL_INTERVAL)
+    };
     // 电力供需按当前世界派生（与 economy::power 同口径核心；观察是非权威快照）。
     let power = power_by_player(world, rules);
     let economy_of = |player: PlayerId| {
@@ -153,7 +176,8 @@ pub fn build_observation_with_teams(
             economy: economy_of(viewer),
             production: own_production(world, viewer),
             pending_placement: own_pending_placement(world, viewer),
-            ore: ore_view(world),
+            ore: ore.clone(),
+            ore_tick,
             spectator_economy: None,
             end_state: None,
             delta: None,
@@ -175,7 +199,8 @@ pub fn build_observation_with_teams(
             economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
             production: Vec::new(),
             pending_placement: Vec::new(),
-            ore: ore_view(world),
+            ore: ore.clone(),
+            ore_tick,
             spectator_economy: Some(
                 world.players.keys().map(|&p| (p, economy_of(p))).collect(),
             ),
@@ -271,7 +296,7 @@ impl Engine {
     /// 的角色传入——观察分级是**角色权限**，防伪造边界在宿主会话层/进程隔离
     /// （同 `submit` 的会话校验口径），本函数不重复校验、纯读构建。
     pub fn observation(&self, viewer: PlayerId, role: Role) -> Observation {
-        let mut obs = build_observation_with_teams(
+        let mut obs = build_observation_inner(
             self.world(),
             self.rules(),
             viewer,
@@ -279,9 +304,27 @@ impl Engine {
             &VisionState::all_visible(),
             self.teams(),
             self.eliminated(),
+            false,
         );
         // 终局帧：终局后每条观察都携带 EndState（宿主在终局时仍会强制推送
         // 最后一条，保证客户端能看到合法终局而不只是连接关闭）。
+        obs.end_state = self.end_state().map(end_state_view);
+        obs
+    }
+
+    /// 强制全量矿量的观察帧（PF5）：用于新接入观众/旁观者的首帧（任意 tick），
+    /// 保证消费方无需等待下一个 20 tick 周期即可建立矿量缓存。
+    pub fn observation_full_ore(&self, viewer: PlayerId, role: Role) -> Observation {
+        let mut obs = build_observation_inner(
+            self.world(),
+            self.rules(),
+            viewer,
+            role,
+            &VisionState::all_visible(),
+            self.teams(),
+            self.eliminated(),
+            true,
+        );
         obs.end_state = self.end_state().map(end_state_view);
         obs
     }

@@ -240,7 +240,7 @@
 - 执行器水平 = 下限；调参（威胁半径、集结点、出兵节奏）可能要试玩后微调（常量集中在 `Executor` 顶部）。
 - 模型意图每 5 秒才更新一次：`build_order` 变化会有最多 5 秒 + 模型延迟的滞后——可接受（高层意图本就不需要秒级）。
 - `enemy_base` 在敌方基地未进视野时退化为"最近敌实体/地图中心"，可能空跑；模型应改用方位。
-- 放置搜索与引擎合法性口径若漂移（如引擎改半径）会反复被拒：`BUILD_RADIUS` 在 Bot 里显式常量，
+- 放置搜索与引擎合法性口径若漂移（如引擎改半径）会反复被拒：P6 R1 起半径与矿格过滤均读 `first.toml`（`commander.load_rules` 返回顶层 `build_radius` 与 `load_map_layers` 的 `ore` 层），不再写死常量；
   引擎版本升级时要同步（写进 HANDOFF 债务）。
 
 ---
@@ -252,3 +252,11 @@
 - `[I]`/`[E]` 行文案与截断。
 - 日志里意图原文的截断长度；`--mode` 缺省值（`full`）。
 - 是否把「风格」记进档案（本设计：不记，默认全权）。
+
+
+## 修订（P6 R1/R3）
+
+- `commander.load_rules` 返回带全局字段的 `Rules` 映射（`rules["build_radius"]` 等，
+  条目迭代不变）；`hybrid.find_place_cell` 过滤 `ore` 层矿格并使用规则表建造半径。
+- `hybrid.threat_score` 改为与官方 AI 同一公式 `hp × damage / cooldown / cost²`
+  （整数放大 1e6），步兵威胁高于载具。

@@ -95,7 +95,7 @@ pub fn step_movement_with_cache(
     cache: &mut MoveCache,
 ) {
     // 每 tick 最多重算多少条 A*（把换目标时的 250 条重算摊到多 tick，
-    // 避免 0.5s 级卡顿；固定预算 + 升序处理 = 确定性）。
+    // 避免 0.5s 级卡顿；固定预算，按 tick 轮转起点 = 确定性且无隐藏状态）。
     const MAX_REPATHS_PER_TICK: usize = 8;
     let mut repaths_left = MAX_REPATHS_PER_TICK;
     let ids: Vec<u64> = world
@@ -105,6 +105,8 @@ pub fn step_movement_with_cache(
         .map(|e| e.id)
         .collect();
     let blocked = crate::move_::path::building_cells(world, rules);
+    // 本 tick 需要重算 A* 的实体（保持 id 升序；E7 预算轮转按 tick 环形分配）。
+    let mut pending: Vec<(u64, GridPos, GridPos)> = Vec::new();
     for id in ids {
         let Some((speed, target)) = speed_target(world, rules, id) else {
             cache.legs.remove(&id);
@@ -149,42 +151,83 @@ pub fn step_movement_with_cache(
             }
         }
         if needs_recompute {
-            if repaths_left == 0 {
-                continue; // 本 tick 预算用完：保留目标，下一 tick 再算/再走
+            pending.push((id, cur, target));
+        } else {
+            // 不需要重算：沿既有 leg 正常推进。
+            let mut leg = cache.legs.remove(&id).expect("needs_recompute=false 必有缓存");
+            let leg_target = leg.target;
+            leg.next = advance_along(world, id, speed, leg_target, &leg.waypoints, leg.next);
+            let arrived = world.entities.get(&id).map_or(true, |e| e.move_target.is_none());
+            if !arrived {
+                cache.legs.insert(id, leg);
             }
-            let waypoints = match crate::move_::path::find_path_blocked(
-                &world.map, cur, target, &blocked,
-            ) {
-                None => {
-                    // 失败不占预算；负缓存 20 tick 后重试（单位原地等待）。
-                    cache.legs.insert(
-                        id,
-                        CachedLeg {
-                            target,
-                            waypoints: Vec::new(),
-                            next: 0,
-                            retry_at: world.tick.saturating_add(20),
-                        },
-                    );
+        }
+    }
+    if !pending.is_empty() {
+        // E7（审查 B16）：预算起点按 tick 环形轮转（只依赖 tick，无新状态），
+        // 避免低 id 单位永远先占预算把高 id 单位饿死。
+        let offset = (world.tick as usize) % pending.len();
+        for step in 0..pending.len() {
+            let (id, cur, target) = pending[(offset + step) % pending.len()];
+            let Some((speed, _)) = speed_target(world, rules, id) else { continue };
+            if speed <= 0 {
+                cache.legs.remove(&id);
+                continue;
+            }
+            let (tx, ty) = (i64::from(target.x) * COORD_SCALE, i64::from(target.y) * COORD_SCALE);
+            if repaths_left > 0 {
+                let waypoints = match crate::move_::path::find_path_blocked(
+                    &world.map, cur, target, &blocked,
+                ) {
+                    None => {
+                        // 失败不占预算；负缓存 20 tick 后重试（单位原地等待）。
+                        cache.legs.insert(
+                            id,
+                            CachedLeg {
+                                target,
+                                waypoints: Vec::new(),
+                                next: 0,
+                                retry_at: world.tick.saturating_add(20),
+                            },
+                        );
+                        continue;
+                    }
+                    Some(p) if p.len() >= 2 => p[1..]
+                        .iter()
+                        .map(|g| (i64::from(g.x) * COORD_SCALE, i64::from(g.y) * COORD_SCALE))
+                        .collect(),
+                    Some(_) => vec![(tx, ty)],
+                };
+                repaths_left -= 1;
+                cache.legs.insert(
+                    id,
+                    CachedLeg { target, waypoints, next: 0, retry_at: 0 },
+                );
+            } else {
+                // E7：本 tick 预算用完 → 若已有缓存 leg 且下一路点当前仍可走，
+                // 继续沿旧 leg 推进（不原地干等）；无旧 leg 才等待。
+                let can_continue_old = cache.legs.get(&id).map_or(false, |leg| {
+                    leg.waypoints
+                        .get(leg.next)
+                        .map(|&(wx, wy)| {
+                            !blocked.contains(&(
+                                (wx / COORD_SCALE) as i32,
+                                (wy / COORD_SCALE) as i32,
+                            ))
+                        })
+                        .unwrap_or(false)
+                });
+                if !can_continue_old {
                     continue;
                 }
-                Some(p) if p.len() >= 2 => p[1..]
-                    .iter()
-                    .map(|g| (i64::from(g.x) * COORD_SCALE, i64::from(g.y) * COORD_SCALE))
-                    .collect(),
-                Some(_) => vec![(tx, ty)],
-            };
-            repaths_left -= 1;
-            cache.legs.insert(
-                id,
-                CachedLeg { target, waypoints, next: 0, retry_at: 0 },
-            );
-        }
-        let mut leg = cache.legs.remove(&id).expect("刚插入/已有缓存");
-        leg.next = advance_along(world, id, speed, target, &leg.waypoints, leg.next);
-        let arrived = world.entities.get(&id).map_or(true, |e| e.move_target.is_none());
-        if !arrived {
-            cache.legs.insert(id, leg);
+            }
+            let mut leg = cache.legs.remove(&id).expect("已有缓存");
+            let leg_target = leg.target;
+            leg.next = advance_along(world, id, speed, leg_target, &leg.waypoints, leg.next);
+            let arrived = world.entities.get(&id).map_or(true, |e| e.move_target.is_none());
+            if !arrived {
+                cache.legs.insert(id, leg);
+            }
         }
     }
     cache.legs.retain(|id, _| world.entities.contains_key(id));
@@ -246,7 +289,7 @@ fn advance_along(
     };
     let (tx, ty) = (i64::from(target.x) * COORD_SCALE, i64::from(target.y) * COORD_SCALE);
     if px == tx && py == ty {
-        arrive(world, id);
+        arrive_if_target(world, id, &target);
         return wlist.len();
     }
 
@@ -302,7 +345,11 @@ fn advance_along(
         // 到达：多余推进预算按亚单位并入 remainder（不丢），清 leg 进度、清目标。
         remainder = remainder.saturating_add((left * COORD_SCALE) as i64);
         write_integrator(world, id, px, py, 0, remainder);
-        set_move_target_none(world, id);
+        // E7：只有当前 move_target 仍等于本条 leg 目标时才清目标（预算外沿旧
+        // leg 前进时，玩家的新目标不能被旧 leg 到点误清）。
+        if world.entities.get(&id).and_then(|e| e.move_target) == Some(target) {
+            set_move_target_none(world, id);
+        }
         return wlist.len();
     }
     write_integrator(world, id, px, py, path_param, remainder);
@@ -314,6 +361,13 @@ fn arrive(world: &mut WorldState, id: u64) {
     set_move_target_none(world, id);
     if let Some(e) = world.entities.get_mut(&id) {
         e.move_int.path_param = 0;
+    }
+}
+
+/// 仅当实体当前目标仍等于本条 leg 目标时执行到达清理。
+fn arrive_if_target(world: &mut WorldState, id: u64, target: &GridPos) {
+    if world.entities.get(&id).and_then(|e| e.move_target.as_ref()) == Some(target) {
+        arrive(world, id);
     }
 }
 

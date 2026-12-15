@@ -68,7 +68,7 @@ fn test_engine_rejects_single_team() {
         players,
         queues: BTreeMap::new(),
         entities: BTreeMap::new(),
-        map: MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() },
+        map: MapState::new(8, 8, vec![1; 64], BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 0,

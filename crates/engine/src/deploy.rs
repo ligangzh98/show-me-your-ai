@@ -40,7 +40,7 @@ use std::fmt;
 
 use protocol::{EntityId, Fixed, GridPos, ItemId, PlayerId, COORD_SCALE};
 
-use crate::map::{can_place, MapData, PlaceError};
+use crate::map::{can_place_ignoring, MapData, PlaceError};
 use crate::ruleset::{BuildMethod, ItemDef, Ruleset};
 use crate::state::{DeployState, WorldState};
 
@@ -200,15 +200,14 @@ pub fn apply_deploy(
         ),
         _ => orig,
     };
-    let mut probe = world.clone();
-    probe.entities.remove(&id);
     let mut at = preferred;
-    if let Err(err) = can_place(map, &probe, rules, target, at) {
+    if let Err(err) = can_place_ignoring(map, world, rules, target, at, Some(id)) {
         if at == orig {
             return Err(CmdError::Placement(err));
         }
         at = orig;
-        can_place(map, &probe, rules, target, at).map_err(CmdError::Placement)?;
+        can_place_ignoring(map, world, rules, target, at, Some(id))
+            .map_err(CmdError::Placement)?;
     }
 
     // 原子转移：校验全过才动状态（唯一写点）——kind 翻转 + hp 钳制 + 部署态同一写点。
@@ -218,14 +217,22 @@ pub fn apply_deploy(
     e.hp = e.hp.min(conyard_hp);
     e.pos_x = Fixed(at.x as i64 * COORD_SCALE);
     e.pos_y = Fixed(at.y as i64 * COORD_SCALE);
-    e.deploy = Some(DeployState::BuildingUnderConstruction { progress: 0, from_item });
+    // E6（审查 B15）：部署 = 静止建筑，清空移动/攻击态（否则速度 0 的建造厂
+    // 永久认领槽位，且取消后会继续走旧目标）。
+    e.move_target = None;
+    e.attack_target = None;
+    e.auto_attack = false;
+    e.order = None;
+    e.move_int.path_param = 0;
+    e.move_int.remainder = Fixed(0);
+    e.deploy = Some(DeployState::BuildingUnderConstruction { progress: 0, from_item, orig });
     Ok(())
 }
 
 /// 部署锚点：目标占地宽度 `tw` 与源宽度 `sw` 不同（通常 3 vs 2）时，选
 /// 让新占地中心最接近旧中心的一侧；两侧偏移等距（`tw-sw` 为奇数）时朝地图
 /// 中心偏半格，保证点对称/左右镜像地图两侧结果互为镜像。
-fn deploy_anchor(map: &MapData, orig: GridPos, sw: i32, tw: i32) -> GridPos {
+pub fn deploy_anchor(map: &MapData, orig: GridPos, sw: i32, tw: i32) -> GridPos {
     let diff = tw - sw;
     if diff == 0 {
         return orig;
@@ -263,12 +270,15 @@ pub fn apply_cancel_deploy(
     id: EntityId,
 ) -> Result<(), CmdError> {
     let e = world.entities.get_mut(&id).ok_or(CmdError::NoSuchEntity { id })?;
-    let from_item = match e.deploy {
-        Some(DeployState::BuildingUnderConstruction { from_item, .. }) => from_item,
+    let (from_item, orig) = match e.deploy {
+        Some(DeployState::BuildingUnderConstruction { from_item, orig, .. }) => (from_item, orig),
         _ => return Err(CmdError::WrongState { id }),
     };
     // 回退边与击毁边严格分开：取消不销毁实体；击毁不复活。
     e.kind = from_item;
+    // E6：位置还原到部署前左上角格。
+    e.pos_x = Fixed(orig.x as i64 * COORD_SCALE);
+    e.pos_y = Fixed(orig.y as i64 * COORD_SCALE);
     // hp 绝对值保留、钳制到来源条目上限（条目缺失属不变量违例，防御性不钳）。
     if let Some(def) = rules.items.get(&from_item) {
         e.hp = e.hp.min(def.hp);

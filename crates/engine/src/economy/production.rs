@@ -66,7 +66,7 @@ use protocol::{EntityId, Fixed, GridPos, ItemId, PlayerId, COORD_SCALE};
 use crate::deploy::{initial_deploy_state, CmdError};
 use crate::economy::mining::initial_miner_state;
 use crate::economy::power::{production_speed_permille, PowerState};
-use crate::map::{can_place, in_build_radius, MapData, PlaceError, BUILD_RADIUS};
+use crate::map::{placement_check, MapData};
 use crate::ruleset::{ItemCategory, ItemDef, Ruleset};
 use crate::state::{DeployState, MoveIntegrator, QueueEntry, WorldState};
 
@@ -304,12 +304,14 @@ pub fn apply_enqueue(
     let cost = def.cost;
     let category = def.category;
     // **建筑单槽**（用户口径）：一次只能造一栋；单位可排队多条。
+    // E5（审查 B11，Q2 批准）：待放置建筑同样占用建筑槽。
     if category == ItemCategory::Building {
         let busy = world
             .queues
             .get(&(player, ItemCategory::Building))
             .map(|q| !q.is_empty())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || world.pending_placement.iter().any(|(p, _)| *p == player);
         if busy {
             return Err(CmdError::QueueBusy { player, item });
         }
@@ -321,7 +323,7 @@ pub fn apply_enqueue(
             .get(&(player, category))
             .map(|q| q.len())
             .unwrap_or(0);
-        if len >= MAX_QUEUE_PER_CATEGORY {
+        if len >= rules.max_queue_per_category {
             return Err(CmdError::QueueFull { player });
         }
     }
@@ -369,8 +371,21 @@ fn has_completed_producer(
     player: PlayerId,
     category: ItemCategory,
 ) -> bool {
+    has_completed_producer_except(world, rules, player, category, None)
+}
+
+/// 同 [`has_completed_producer`]，但排除指定实体（E4：被毁钩子在移除前调用，
+/// 判断是否仍有**其它**已完成同类生产建筑）。
+fn has_completed_producer_except(
+    world: &WorldState,
+    rules: &Ruleset,
+    player: PlayerId,
+    category: ItemCategory,
+    except: Option<EntityId>,
+) -> bool {
     world.entities.values().any(|e| {
-        e.owner == player
+        Some(e.id) != except
+            && e.owner == player
             && rules.items.get(&e.kind).and_then(|d| d.produces) == Some(category)
             && !matches!(e.deploy, Some(DeployState::BuildingUnderConstruction { .. }))
     })
@@ -385,12 +400,11 @@ fn has_completed_producer(
 /// （出兵点 = 席位最小 `EntityId` 实体锚点格）。队列清空即移除键
 /// （「键存在 ⟺ 队列非空」不变量）。条目缺失规则表属不变量违例，
 /// 防御性丢弃不 panic（确定性不破坏）。
-/// 全局生产速率（‰，相对条目总进度）：**4000 = 建造耗时 1/4**（手感调优：
-/// 2026-12-14 用户反馈基础建造速度太慢，从 2000 再翻一倍）。与电力倍率、
-/// 多生产建筑倍率**相乘**。
-const PRODUCTION_RATE_PERMILLE: u64 = 4000;
-/// 同类别队列上限（单位类别；建筑仍是单槽）：0 元也能入队后防无限堆单。
-pub const MAX_QUEUE_PER_CATEGORY: usize = 100;
+/// 历史默认全局生产速率（兼容旧引用）；引擎权威值读
+/// [`Ruleset::production_rate_permille`]（P6 R1）。
+pub const PRODUCTION_RATE_PERMILLE: u64 = crate::ruleset::DEFAULT_PRODUCTION_RATE_PERMILLE;
+/// 历史默认同类别队列上限；引擎权威值读 [`Ruleset::max_queue_per_category`]（P6 R1）。
+pub const MAX_QUEUE_PER_CATEGORY: usize = crate::ruleset::DEFAULT_MAX_QUEUE_PER_CATEGORY;
 
 /// 多生产建筑加速倍率（‰）：该类别**已完成**的生产建筑数量 n →
 /// `1000 + 500×(n−1)`，封顶 `4000`（1 栋 1×、2 栋 1.5×、3 栋 2×、7 栋及以上 4×）。
@@ -430,7 +444,7 @@ pub fn tick_production(
         // 多生产建筑加速（同类别每多一栋已完成的生产建筑 +50%，封顶 4×），
         // 再乘全局生产速率（建造耗时 1/4）。
         let speed = (base
-            * PRODUCTION_RATE_PERMILLE
+            * rules.production_rate_permille
             / 1000
             * producer_multiplier_permille(world, rules, player, category)
             / 1000)
@@ -533,13 +547,25 @@ pub fn apply_place(
         .position(|&e| e == (player, item))
         .ok_or(CmdError::NoPendingPlacement { player, item })?;
     let def = rules.items.get(&item).ok_or(CmdError::UnknownItem { item })?;
-    can_place(map, world, rules, item, at.clone()).map_err(CmdError::Placement)?;
-    if !in_build_radius(world, rules, player, item, at.clone()) {
-        return Err(CmdError::Placement(PlaceError::TooFarFromBase {
-            at,
-            radius: BUILD_RADIUS,
-        }));
-    }
+    let occupants = world.entities.values().map(|e| {
+        (
+            e.owner,
+            e.kind,
+            protocol::GridPos {
+                x: e.pos_x.0.div_euclid(protocol::COORD_SCALE) as i32,
+                y: e.pos_y.0.div_euclid(protocol::COORD_SCALE) as i32,
+            },
+        )
+    });
+    let ore = |x: i32, y: i32| -> u32 {
+        if x < 0 || y < 0 || x as u32 >= map.w || y as u32 >= map.h {
+            0
+        } else {
+            map.ore[y as usize * map.w as usize + x as usize]
+        }
+    };
+    placement_check(map, rules, occupants, &ore, player, item, at)
+        .map_err(CmdError::Placement)?;
     world.pending_placement.remove(idx);
     let (gx, gy) = (i64::from(at.x), i64::from(at.y));
     Ok(create_entity(world, player, item, def, gx, gy))
@@ -567,6 +593,10 @@ pub fn on_building_destroyed(world: &mut WorldState, id: EntityId, rules: &Rules
     let player = e.owner;
     // 只按显式 produces 触达队列：无 produces（非生产建筑/单位）→ 不触碰。
     let Some(category) = rules.items.get(&e.kind).and_then(|d| d.produces) else { return };
+    // E4（审查 B14）：同席位仍有其它已完成同类生产建筑 → 只清主厂登记，不动队列。
+    if has_completed_producer_except(world, rules, player, category, Some(id)) {
+        return;
+    }
     let Some(queue) = world.queues.remove(&(player, category)) else { return };
     // 渐进扣款口径：退款 = 各条目**已付**金额之和（未付部分本就没扣）。
     let mut refund: i64 = 0;
@@ -587,7 +617,7 @@ pub fn on_building_destroyed(world: &mut WorldState, id: EntityId, rules: &Rules
 /// 队列空 → [`CmdError::QueueEmpty`]（语义失败、整体拒绝，不动世界）。
 pub fn apply_cancel_production(
     world: &mut WorldState,
-    _rules: &Ruleset,
+    rules: &Ruleset,
     player: PlayerId,
     category: ItemCategory,
 ) -> Result<(), CmdError> {
@@ -595,6 +625,19 @@ pub fn apply_cancel_production(
         return Err(CmdError::NoSuchPlayer { player });
     }
     let key = (player, category);
+    let queue_empty = world.queues.get(&key).is_none_or(|q| q.is_empty());
+    // E5（审查 B11，Q2 批准）：队列为空时，建筑类别可取消本席位最早的待放置条目
+    // （待放置条目已完成并付清全款 → 按条目 cost 全额退款）。
+    if category == ItemCategory::Building && queue_empty {
+        if let Some(pos) = world.pending_placement.iter().position(|(p, _)| *p == player) {
+            let (_, item) = world.pending_placement.remove(pos);
+            let refund = rules.items.get(&item).map_or(0, |d| d.cost.max(0));
+            if let Some(ps) = world.players.get_mut(&player) {
+                ps.funds = ps.funds.saturating_add(refund);
+            }
+            return Ok(());
+        }
+    }
     let Some(queue) = world.queues.get_mut(&key) else {
         return Err(CmdError::QueueEmpty { player });
     };

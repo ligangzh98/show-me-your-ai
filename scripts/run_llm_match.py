@@ -25,8 +25,10 @@ import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "bots" / "llm_commander"))
 
+from _platform import exe, python_cmd, reap, spawn  # noqa: E402
 import commander  # noqa: E402
 
 
@@ -99,9 +101,9 @@ def run_one(seed, args, base_url, model, tag):
     log = out_dir / ("%s-seed%d.ndjson" % (tag, seed))
     bot_log = ROOT / "out" / "llm" / ("%s-seed%d.log" % (tag, seed))
 
-    host = subprocess.Popen(
+    host = spawn(
         [
-            str(ROOT / "target" / "release" / "tcp_host"),
+            str(ROOT / "target" / "release" / exe("tcp_host")),
             "--listen", addr,
             "--seats", "2",
             "--seed", str(seed),
@@ -119,14 +121,14 @@ def run_one(seed, args, base_url, model, tag):
     pump(host, host_lines, "[host]")
 
     if not wait_port(port):
-        host.kill()
+        reap([host])
         return {"seed": seed, "ok": False, "why": "宿主没有开始监听", "lines": host_lines}
 
     procs = [host]
     try:
-        official = subprocess.Popen(
+        official = spawn(
             [
-                str(ROOT / "target" / "release" / "official"),
+                str(ROOT / "target" / "release" / exe("official")),
                 "--addr", addr,
                 "--slot", "0",
                 "--map", map_arg,
@@ -140,9 +142,9 @@ def run_one(seed, args, base_url, model, tag):
         procs.append(official)
         pump(official, host_lines, "[official]")
 
-        bot = subprocess.Popen(
-            [
-                sys.executable, "-u",
+        bot = spawn(
+            python_cmd() + [
+                "-u",
                 str(ROOT / "bots" / "llm_commander" / "main.py"),
                 "--addr", addr,
                 "--slot", "1",
@@ -171,14 +173,7 @@ def run_one(seed, args, base_url, model, tag):
         # 给 Bot 一点时间把最后一行吐出来，再收尾。
         time.sleep(0.5)
     finally:
-        for p in procs[1:]:
-            if p.poll() is None:
-                p.terminate()
-        for p in procs[1:]:
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
+        reap(procs)
 
     time.sleep(0.2)
     joined_host = "\n".join(host_lines)

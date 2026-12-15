@@ -235,6 +235,7 @@ fn test_message_roundtrip_all_core_types() {
         production: vec![],
         pending_placement: vec![],
         ore: vec![OreCellView { x: 3, y: 4, amount: 500 }],
+        ore_tick: 0,
         spectator_economy: Some(vec![
             (0, EconomySummary { funds: 5000, power_supply: 100, power_demand: 40 }),
             (1, EconomySummary { funds: 700, power_supply: 0, power_demand: 0 }),
@@ -356,6 +357,7 @@ fn test_observation_production_and_end_frame_contract() {
         ],
         pending_placement: vec![4, 3],
         ore: vec![OreCellView { x: 6, y: 7, amount: 250 }],
+        ore_tick: 0,
         spectator_economy: None,
         end_state: Some(EndStateView {
             outcome: OutcomeView::Winner(0),
@@ -433,6 +435,7 @@ fn test_observation_new_fields_always_serialized() {
         production: vec![],
         pending_placement: vec![],
         ore: vec![],
+        ore_tick: 0,
         spectator_economy: None,
         end_state: None,
         delta: None,
@@ -445,4 +448,46 @@ fn test_observation_new_fields_always_serialized() {
     for key in ["allies", "alive_players", "eliminated"] {
         assert!(v.get(key).is_some(), "{key} 必须恒序列化");
     }
+}
+
+/// PF5：`Observation.ore_tick` 走严格整数编码契约（整数序列化、浮点/超界拒绝、缺键默认 0）。
+#[test]
+fn test_observation_ore_tick_contract() {
+    let obs = Observation {
+        tick: 40,
+        you: 0,
+        entities: vec![],
+        economy: EconomySummary { funds: 0, power_supply: 0, power_demand: 0 },
+        production: vec![],
+        pending_placement: vec![],
+        ore: vec![],
+        ore_tick: 40,
+        spectator_economy: None,
+        end_state: None,
+        delta: None,
+        allies: vec![],
+        alive_players: vec![],
+        eliminated: vec![],
+    };
+    let line = serde_json::to_string(&obs).expect("序列化");
+    assert!(line.contains("\"ore_tick\":40"), "ore_tick 必须整数键：{line}");
+    let back: Observation = serde_json::from_str(&line).expect("反序列化");
+    assert_eq!(back, obs);
+
+    let base = r#"{"tick":1,"you":0,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0},"ore_tick":"#;
+    for bad in [
+        format!("{base}1.0}}"),
+        format!("{base}1.5}}"),
+        format!("{base}9007199254740993}}"),
+        format!("{base}-1}}"),
+    ] {
+        assert!(
+            serde_json::from_str::<Observation>(&bad).is_err(),
+            "ore_tick 非法值必须拒绝: {bad}"
+        );
+    }
+    // 旧宿主缺键默认 0。
+    let old = r#"{"tick":7,"you":0,"entities":[],"economy":{"funds":0,"power_supply":0,"power_demand":0}}"#;
+    let old_back: Observation = serde_json::from_str(old).expect("旧线格式应可解析");
+    assert_eq!(old_back.ore_tick, 0, "缺键 ore_tick 默认 0");
 }

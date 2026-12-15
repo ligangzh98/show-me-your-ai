@@ -761,7 +761,97 @@ fn level(normal: [f32; 3]) -> usize {
     }
 }
 
+/// 程序化模型缓存 id（与条目 kind 区分；条目 kind 是小整数，直接用于建筑）。
+pub const MODEL_HARVESTER: u32 = 0x0100_0000;
+pub const MODEL_INFANTRY: u32 = 0x0100_0001;
+pub const MODEL_TANK: u32 = 0x0100_0002;
+
+thread_local! {
+    /// PF12：已构建且已按深度排好序的面列表缓存。
+    /// key = (模型 id, yaw8, 阵营色)。
+    static FACE_CACHE: std::cell::RefCell<
+        std::collections::BTreeMap<(u32, u8, u8), Vec<Face>>,
+    > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+fn face_depth(f: &Face) -> f32 {
+    f.verts.iter().map(|v| v[0] + v[1]).sum::<f32>()
+}
+
+/// 画一个程序化模型：首次遇到 `(model_id, yaw8, seat)` 时构建网格并排好面，
+/// 之后直接复用已排序面列表（PF12）。`yaw8` = 8 方向下标（0..7）。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_model<F: FnOnce() -> Mesh>(
+    cam: &IsoCam,
+    screen: (f32, f32),
+    model_id: u32,
+    build: F,
+    origin: (f32, f32),
+    seat: PlayerId,
+    tint: f32,
+    yaw8: u8,
+) {
+    let key = (model_id, yaw8 % 8, seat);
+    FACE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if !map.contains_key(&key) {
+            let mut mesh = build();
+            // 稳定排序：与旧 draw_mesh 先拆 order 再稳定排序的并列顺序一致。
+            mesh.faces.sort_by(|a, b| {
+                face_depth(a)
+                    .partial_cmp(&face_depth(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            map.insert(key, mesh.faces);
+        }
+        let faces = map.get(&key).expect("inserted above");
+        draw_faces(cam, screen, faces, origin, seat, tint, yaw8 as f32 * std::f32::consts::FRAC_PI_4);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_faces(
+    cam: &IsoCam,
+    screen: (f32, f32),
+    faces: &[Face],
+    origin: (f32, f32),
+    seat: PlayerId,
+    tint: f32,
+    yaw: f32,
+) {
+    let (sn, cs) = yaw.sin_cos();
+    // 复用同一缓冲区，去掉每面 `Vec` 分配。
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(8);
+    for f in faces {
+        let mut col = f.mat.color(seat, level(f.normal));
+        col.r *= tint;
+        col.g *= tint;
+        col.b *= tint;
+        pts.clear();
+        for v in &f.verts {
+            let (dx, dy) = (v[0] - 0.5, v[1] - 0.5);
+            let rx = dx * cs - dy * sn + 0.5;
+            let ry = dx * sn + dy * cs + 0.5;
+            pts.push(cam.project(screen, origin.0 + rx, origin.1 + ry, v[2]));
+        }
+        for i in 1..pts.len().saturating_sub(1) {
+            draw_triangle(
+                Vec2::new(pts[0].0, pts[0].1),
+                Vec2::new(pts[i].0, pts[i].1),
+                Vec2::new(pts[i + 1].0, pts[i + 1].1),
+                col,
+            );
+        }
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            draw_line(a.0, a.1, b.0, b.1, 1.0, OUTLINE);
+        }
+    }
+}
+
 /// 画一个网格（自动面排序 + 描边）。`clip_z` 用于「在建」高度遮罩。
+#[allow(dead_code)]
 pub fn draw_mesh(
     cam: &IsoCam,
     screen: (f32, f32),

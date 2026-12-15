@@ -25,8 +25,8 @@ use std::collections::BTreeMap;
 use engine::{
     apply_miner_order, hash_state, initial_miner_state, step_movement, tick_miners, CmdError,
     CommandKind, Engine, EngineConfig, Entity, EntityId, Fixed, GridPos, ItemId, MapData, MapState,
-    MineOreDef, MinerPhase, MinerState, MoveIntegrator, PlayerId, PlayerState, RngState, Ruleset,
-    WorldState, COORD_SCALE,
+    MineOreDef, MinerPhase, MinerState, MoveIntegrator, PlayerCommand, PlayerId, PlayerState,
+    RngState, Ruleset, Session, WorldState, COORD_SCALE,
 };
 
 /// 真数据表（测试即校验仓库内数据文件可加载且自洽）。
@@ -97,7 +97,7 @@ fn world(funds: i64, entities: Vec<Entity>, ore: BTreeMap<(i32, i32), u32>) -> W
     world_with_map(
         funds,
         entities,
-        MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: ore },
+        MapState::new(0, 0, Vec::new(), ore),
     )
 }
 
@@ -155,7 +155,7 @@ fn walk_map(w: u32, h: u32, blocked: &[(i32, i32)], ore: BTreeMap<(i32, i32), u3
     for &(x, y) in blocked {
         cells[(y as u32 * w + x as u32) as usize] = 0;
     }
-    MapState { w, h, cells, ore_amounts: ore }
+    MapState::new(w, h, cells, ore)
 }
 
 // ===========================================================================
@@ -744,6 +744,7 @@ fn test_ruleset_hash_includes_mine_ore_fields() {
     assert!(r.items[&REFINERY].is_refinery);
     assert_eq!(r.items[&REFINERY].mine_ore, None);
     // 不变量建立点：MinerState 初值 ⟺ mine_ore 能力（与 initial_deploy_state 同构）。
+    // E3：MinerState 新增 stuck_ticks 初值 0。
     assert_eq!(
         initial_miner_state(&r.items[&MINER]),
         Some(MinerState {
@@ -751,7 +752,8 @@ fn test_ruleset_hash_includes_mine_ore_fields() {
             load: 0,
             target_ore: None,
             target_refinery: None,
-            phase: MinerPhase::Idle
+            phase: MinerPhase::Idle,
+            stuck_ticks: 0,
         })
     );
     assert_eq!(initial_miner_state(&r.items[&REFINERY]), None);
@@ -772,8 +774,302 @@ fn test_ruleset_hash_includes_mine_ore_fields() {
     assert_ne!(r5.hash(), h0, "is_refinery 必须计入 ruleset_hash");
 
     // 能力值非法拒载（capacity / amount_per_tick 必须 > 0）。
-    const BAD: &str = "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nspeed = 1\nmine_ore = { capacity = 0, amount_per_tick = 1 }\n";
+    const BAD: &str = "build_radius = 8\nmax_queue_per_category = 100\nproduction_rate_permille = 4000\n[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nspeed = 1\nmine_ore = { capacity = 0, amount_per_tick = 1 }\n";
     assert!(Ruleset::from_toml(BAD).is_err(), "mine_ore.capacity = 0 必须拒载");
-    const BAD2: &str = "[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nspeed = 1\nmine_ore = { capacity = 1, amount_per_tick = 0 }\n";
+    const BAD2: &str = "build_radius = 8\nmax_queue_per_category = 100\nproduction_rate_permille = 4000\n[[items]]\nid = 1\nname = \"x\"\nfootprint = [1, 1]\nhp = 1\ncost = 0\npower = 0\ncategory = \"vehicle\"\nbuild_time = 1\nspeed = 1\nmine_ore = { capacity = 1, amount_per_tick = 0 }\n";
     assert!(Ruleset::from_toml(BAD2).is_err(), "mine_ore.amount_per_tick = 0 必须拒载");
+}
+
+// ===========================================================================
+// E3（审查 B3）：矿车自愈 + 无武器单位忽略 Attack
+// ===========================================================================
+
+/// 24×8 全空地地图定义（Engine::new_with_world 校验用）。
+fn open_map_data_24x8() -> MapData {
+    MapData {
+        w: 24,
+        h: 8,
+        walk: vec![1; 24 * 8],
+        build: vec![1; 24 * 8],
+        ore: vec![0; 24 * 8],
+        ore_regen_per_tick: 0,
+        initial: Vec::new(),
+    }
+}
+
+/// 两席位预置世界（席位 0 资金显式，席位 1 资金 1000）。
+fn world_two_seats(funds0: i64, entities: Vec<Entity>, ore: BTreeMap<(i32, i32), u32>) -> WorldState {
+    let mut w = world_with_map(funds0, entities, MapState::new(0, 0, Vec::new(), ore));
+    w.players.insert(1, PlayerState { funds: 1_000 });
+    w
+}
+
+/// 行程中 move_target 被外因清掉：3 tick 内恢复行程，最终开采。
+#[test]
+fn test_miner_recovers_when_move_target_cleared_midway() {
+    let r = rules();
+    let mut w = world(0, vec![refinery_ent(1, 0, 0, 0), miner_ent(2, 0, 4, 0)], ore_of(&[((20, 0), 1000)]));
+    assert!(run_until(&mut w, &r, 50, |w| miner_state(w, 2).phase == MinerPhase::TravelingToOre));
+    tick_econ(&mut w, &r); // 走出起点
+    w.entities.get_mut(&2).unwrap().move_target = None; // 模拟 Attack 清目标
+    assert!(run_until(&mut w, &r, 3, |w| w.entities[&2].move_target.is_some()), "3 tick 内重写行程");
+    assert!(run_until(&mut w, &r, 400, |w| miner_state(w, 2).phase == MinerPhase::Mining), "最终开采");
+}
+
+/// 半路通道被封死：回 Idle 并改投另一块可达矿。
+#[test]
+fn test_miner_abandons_unreachable_target_midway() {
+    let r = rules();
+    // 16×5 图：矿 A 在 (14,2)，被 x=12 一整列墙隔开（先留缺口 (12,2)），矿 B 在 (2,4)。
+    let ore = ore_of(&[((14, 2), 1000), ((2, 4), 1000)]);
+    let wall: Vec<(i32, i32)> = (0..5).filter(|y| *y != 2).map(|y| (12, y)).collect();
+    let mut w = world_with_map(0, vec![refinery_ent(1, 0, 0, 0), miner_ent(2, 0, 8, 2)], walk_map(16, 5, &wall, ore));
+    // 让矿车先锁定 A（离得更近），跑到 TravelingToOre。
+    assert!(run_until(&mut w, &r, 30, |w| miner_state(w, 2).target_ore == Some((14, 2))));
+    // 封死缺口。
+    let idx = (2 * 16 + 12) as usize;
+    w.map.cells[idx] = 0;
+    w.map.recompute_cells_digest();
+    assert!(run_until(&mut w, &r, 10, |w| miner_state(w, 2).target_ore != Some((14, 2))), "放弃不可达目标");
+    assert!(miner_state(&w, 2).stuck_ticks <= 3);
+    assert!(run_until(&mut w, &r, 400, |w| {
+        miner_state(w, 2).phase == MinerPhase::Mining && miner_state(w, 2).target_ore == Some((2, 4))
+    }), "改投矿 B 并开采");
+}
+
+/// 审查 B3：框选含矿车的部队下 Attack，矿车不受影响，继续采矿。
+#[test]
+fn test_attack_order_ignored_by_unarmed_miner() {
+    let r = rules();
+    let w = world_two_seats(
+        1_000,
+        vec![
+            refinery_ent(1, 0, 0, 0),
+            miner_ent(2, 0, 4, 0),
+            ent(3, 1, INFANTRY, 20, 6, None),
+        ],
+        ore_of(&[((12, 0), 1_000)]),
+    );
+    let mut e = Engine::new_with_world(EngineConfig::default(), w, open_map_data_24x8(), r)
+        .expect("预置世界应可开局");
+    let seat = Session::human_player(0);
+    e.attach_session(seat.clone());
+    // 把矿车推进到 TravelingToOre（首个 step 内 tick_miners 进入行程）。
+    e.step();
+    let before_target = e.world().entities[&2].move_target;
+    assert!(before_target.is_some(), "矿车应已进入行程");
+    e.submit(
+        &seat,
+        PlayerCommand {
+            player: 0,
+            seq: 1,
+            tick: 0,
+            kind: CommandKind::Attack { units: vec![2], target: 3 },
+        },
+    )
+    .expect("指令应入队");
+    e.step();
+    let miner = &e.world().entities[&2];
+    assert_eq!(miner.attack_target, None, "无武器单位忽略 Attack");
+    assert_eq!(miner.order, None, "order 不被 Attack 改写");
+    assert_eq!(miner.move_target, before_target, "move_target 不被 Attack 清掉");
+    for _ in 0..300 {
+        e.step();
+        if e.world().players[&0].funds > 1_000 {
+            break;
+        }
+    }
+    assert!(e.world().players[&0].funds > 1_000, "矿车继续采矿并卸货入账");
+}
+
+/// 混合选择集：步兵（有武器）接战，矿车不受影响。
+#[test]
+fn test_attack_mixed_selection_only_armed_units_engage() {
+    let r = rules();
+    let w = world_two_seats(
+        1_000,
+        vec![
+            refinery_ent(1, 0, 0, 0),
+            miner_ent(2, 0, 4, 0),
+            ent(4, 0, INFANTRY, 18, 0, None),
+            ent(3, 1, INFANTRY, 20, 6, None),
+        ],
+        ore_of(&[((12, 0), 1_000)]),
+    );
+    let mut e = Engine::new_with_world(EngineConfig::default(), w, open_map_data_24x8(), r)
+        .expect("预置世界应可开局");
+    let seat = Session::human_player(0);
+    e.attach_session(seat.clone());
+    e.step();
+    let miner_target_before = e.world().entities[&2].move_target;
+    e.submit(
+        &seat,
+        PlayerCommand {
+            player: 0,
+            seq: 1,
+            tick: 0,
+            kind: CommandKind::Attack { units: vec![2, 4], target: 3 },
+        },
+    )
+    .expect("指令应入队");
+    e.step();
+    assert_eq!(e.world().entities[&4].attack_target, Some(3), "有武器步兵接战");
+    assert_eq!(e.world().entities[&2].attack_target, None, "矿车不接战");
+    assert_eq!(e.world().entities[&2].order, None, "矿车 order 不变");
+    assert_eq!(e.world().entities[&2].move_target, miner_target_before, "矿车行程不被打断");
+}
+
+// ===========================================================================
+// E2（审查 B2）：Mine 指令应用期不寻路，可达性移到 tick_miners
+// ===========================================================================
+
+/// 指定不可达矿格：应用期只写意图（不 A*），tick 期放弃。
+#[test]
+fn test_mine_command_does_not_pathfind_per_unit() {
+    let r = rules();
+    let ring = [
+        (1, 0), (2, 0), (3, 0), (1, 1), (3, 1), (1, 2), (2, 2), (3, 2),
+    ];
+    let mut w = world_with_map(
+        1_000,
+        vec![miner_ent(1, 0, 5, 0), refinery_ent(2, 0, 5, 2)],
+        walk_map(6, 4, &ring, ore_of(&[((2, 1), 1_000)])),
+    );
+    let cmd = CommandKind::Mine {
+        units: vec![1; 5000],
+        target: Some(GridPos { x: 2, y: 1 }),
+    };
+    for _ in 0..5000 {
+        apply_miner_order(&mut w, &r, 1, &cmd).expect("Mine 应接受");
+    }
+    let st = miner_state(&w, 1);
+    assert_eq!(st.phase, MinerPhase::TravelingToOre, "应用期只写意图");
+    assert_eq!(st.target_ore, Some((2, 1)), "应用期不判可达性");
+    for _ in 0..2 {
+        tick_econ(&mut w, &r);
+    }
+    assert_ne!(
+        miner_state(&w, 1).target_ore,
+        Some((2, 1)),
+        "tick 期识别不可达并放弃（≤2 tick）"
+    );
+}
+
+/// 指定可达矿格：与应用期寻路时同样到达并开采。
+#[test]
+fn test_mine_explicit_target_reachable_still_mines() {
+    let r = rules();
+    let mut w = world(
+        1_000,
+        vec![refinery_ent(1, 0, 10, 0), miner_ent(2, 0, 0, 0)],
+        ore_of(&[((4, 0), 10_000)]),
+    );
+    apply_miner_order(
+        &mut w,
+        &r,
+        2,
+        &CommandKind::Mine { units: vec![2], target: Some(GridPos { x: 4, y: 0 }) },
+    )
+    .expect("Mine 应接受");
+    let st = miner_state(&w, 2);
+    assert_eq!(st.phase, MinerPhase::TravelingToOre);
+    assert_eq!(st.target_ore, Some((4, 0)));
+    assert!(run_until(&mut w, &r, 400, |w| miner_state(w, 2).phase == MinerPhase::Mining));
+    assert!(run_until(&mut w, &r, 400, |w| w.players[&0].funds > 1_000));
+    assert_eq!(w.players[&0].funds, 1_000 + i64::from(CAPACITY));
+}
+
+/// 自愈计数进入 Mining 后清零。
+#[test]
+fn test_miner_stuck_ticks_reset_on_mining() {
+    let r = rules();
+    let mut w = world(0, vec![refinery_ent(1, 0, 0, 0), miner_ent(2, 0, 4, 0)], ore_of(&[((20, 0), 1000)]));
+    assert!(run_until(&mut w, &r, 50, |w| miner_state(w, 2).phase == MinerPhase::TravelingToOre));
+    tick_econ(&mut w, &r);
+    w.entities.get_mut(&2).unwrap().move_target = None;
+    assert!(run_until(&mut w, &r, 3, |w| w.entities[&2].move_target.is_some()));
+    assert!(miner_state(&w, 2).stuck_ticks > 0, "自愈一次计数 +1");
+    assert!(run_until(&mut w, &r, 400, |w| miner_state(w, 2).phase == MinerPhase::Mining));
+    assert_eq!(miner_state(&w, 2).stuck_ticks, 0, "进入 Mining 清零");
+}
+
+
+// ===========================================================================
+// P6 R2b：精炼厂除卸货入口格外阻挡通行
+// ===========================================================================
+
+#[test]
+fn test_refinery_blocks_except_entry() {
+    use engine::move_::{building_cells, find_path_blocked};
+    let r = rules();
+    let w = world(0, vec![refinery_ent(2, 0, 10, 0)], BTreeMap::new());
+    let entry = (10, 0);
+    let blocked = building_cells(&w, &r);
+    for dy in 0..2 {
+        for dx in 0..3 {
+            let c = (10 + dx, dy);
+            if c == entry {
+                assert!(!blocked.contains(&c), "入口格应开放");
+            } else {
+                assert!(blocked.contains(&c), "足迹格 {c:?} 应阻挡");
+            }
+        }
+    }
+    let map = MapState::new(0, 0, Vec::new(), BTreeMap::new());
+    let path = find_path_blocked(
+        &map,
+        GridPos { x: 8, y: 0 },
+        GridPos { x: 14, y: 0 },
+        &blocked,
+    )
+    .expect("精炼厂两侧应绕行可达");
+    for p in &path {
+        let in_fp = (10..=12).contains(&p.x) && (0..=1).contains(&p.y);
+        if in_fp {
+            assert_eq!((p.x, p.y), entry, "路径只能经过入口格，不得穿其它足迹格");
+        }
+    }
+}
+
+#[test]
+fn test_miner_unloads_at_entry_cell() {
+    let r = rules();
+    let mut w = world(
+        1_000,
+        vec![miner_ent(1, 0, 0, 0), refinery_ent(2, 0, 10, 0)],
+        ore_of(&[((2, 0), 10_000)]),
+    );
+    let ok = run_until(&mut w, &r, 600, |w| w.players[&0].funds > 1_000);
+    assert!(ok, "矿车应能到达入口格卸货");
+    assert_eq!(w.players[&0].funds, 1_300, "卸货资金 = 初始 1000 + 满载 300");
+}
+
+#[test]
+fn test_two_miners_share_entry_without_deadlock() {
+    let r = rules();
+    let mut w = world(
+        1_000,
+        vec![
+            miner_ent(1, 0, 0, 0),
+            miner_ent(2, 0, 0, 1),
+            refinery_ent(3, 0, 10, 0),
+        ],
+        ore_of(&[((2, 0), 20_000), ((2, 1), 20_000)]),
+    );
+    let mut prev = [miner_state(&w, 1).load, miner_state(&w, 2).load];
+    let mut unloads = [0usize; 2];
+    for _ in 0..600 {
+        tick_econ(&mut w, &r);
+        let cur = [miner_state(&w, 1).load, miner_state(&w, 2).load];
+        for i in 0..2 {
+            if prev[i] > 0 && cur[i] == 0 {
+                unloads[i] += 1;
+            }
+        }
+        prev = cur;
+    }
+    assert!(
+        unloads[0] >= 2 && unloads[1] >= 2,
+        "两台矿车 600 tick 内应各完成至少 2 次卸货：{unloads:?}"
+    );
 }

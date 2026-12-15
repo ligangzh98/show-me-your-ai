@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 
 use engine::{
     complete_construction, hash_state, production_speed_permille, settle_power, DeployState, Engine,
-    EngineConfig, Entity, EntityId, Fixed, ItemId, MapData, MapState, MoveIntegrator, PlayerId,
+    EngineConfig, Entity, EntityId, Fixed, GridPos, ItemId, MapData, MapState, MoveIntegrator, PlayerId,
     PlayerState, PowerState, RngState, Ruleset, WorldState, COORD_SCALE, POWER_SUFFICIENT_PERMILLE,
     PRODUCTION_SPEED_FLOOR_PERMILLE,
 };
@@ -102,7 +102,7 @@ fn deploying_conyard(id: EntityId, owner: PlayerId, gx: i64, gy: i64) -> Entity 
         CONYARD,
         gx,
         gy,
-        Some(DeployState::BuildingUnderConstruction { progress: 0, from_item: MCV }),
+        Some(DeployState::BuildingUnderConstruction { progress: 0, from_item: MCV, orig: GridPos { x: gx as i32, y: gy as i32 } }),
     )
 }
 
@@ -118,7 +118,7 @@ fn world(entities: Vec<Entity>) -> WorldState {
         players: BTreeMap::new(),
         queues: BTreeMap::new(),
         entities: ents,
-        map: MapState { w: 0, h: 0, cells: Vec::new(), ore_amounts: BTreeMap::new() },
+        map: MapState::new(0, 0, Vec::new(), BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 0,
@@ -479,6 +479,7 @@ fn test_low_power_floor_ruleset_data_and_hash() {
 #[test]
 fn test_low_power_floor_out_of_range_rejected() {
     // 越界拒载（0 / 负值 / > 1000）；边界 1 与 1000 合法。
+    const G: &str = "build_radius = 8\nmax_queue_per_category = 100\nproduction_rate_permille = 4000\n";
     for (text, ok) in [
         ("low_power_floor_permille = 0\n", false),
         ("low_power_floor_permille = -250\n", false),
@@ -486,7 +487,7 @@ fn test_low_power_floor_out_of_range_rejected() {
         ("low_power_floor_permille = 1\n", true),
         ("low_power_floor_permille = 1000\n", true),
     ] {
-        match Ruleset::from_toml(text) {
+        match Ruleset::from_toml(&format!("{G}{text}")) {
             Ok(_) => assert!(ok, "越界下限必须拒载: {text:?}"),
             Err(e) => assert!(!ok, "合法下限不得拒载: {text:?} ({e})"),
         }

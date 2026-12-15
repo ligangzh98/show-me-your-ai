@@ -11,5 +11,5 @@
 pub mod connection;
 pub mod echo;
 
-pub use connection::{connect, connect_memory, BotError, Connection};
+pub use connection::{connect, connect_memory, BotError, ConnReader, ConnWriter, Connection};
 pub use echo::EchoBot;

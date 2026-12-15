@@ -1,10 +1,15 @@
 name: ci
 
-# 临时关闭：push 不再自动触发 CI。恢复时把下面这行补回：
-#   push:
 on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -15,6 +20,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       # macroquad（client crate）在 Linux 的窗口/音频系统依赖。
       - name: Install client system dependencies
@@ -38,3 +47,45 @@ jobs:
         run: |
           python3 -m py_compile bots/examples/python_miner/main.py
           python3 bots/examples/python_miner/main.py --selftest
+
+      - name: LLM commander self-check
+        run: python3 bots/llm_commander/main.py --selftest
+
+      # 脚本 --self-check 需要 release 二进制（tcp_host / official）。
+      - name: Build release binaries
+        run: cargo build --release -p engine -p official
+
+      - name: Script platform self-check
+        run: |
+          python3 scripts/_platform.py
+          python3 scripts/run_multi_matches.py --self-check
+
+      # 发布版同样开启 overflow-checks（根 Cargo.toml），回归在 release 下也跑一遍。
+      - name: Release deterministic regressions
+        run: cargo test --release -p engine --test regression_m0_smoke --test regression_m1_economic --test regression_m2_combat_endgame
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: cargo test (no client)
+        run: cargo test -p protocol -p engine -p bot_sdk -p official
+
+      - name: Build release binaries
+        run: cargo build --release -p engine -p official
+
+      - name: Script self-checks
+        run: |
+          python scripts/_platform.py
+          python scripts/run_multi_matches.py --self-check
+          python bots/examples/python_miner/main.py --selftest
+          python bots/llm_commander/main.py --selftest

@@ -17,6 +17,8 @@
 //!   由 [`crate::engine::Engine::submit`] 传入）内到达仍归入当前 tick；
 //!   宽限外 [`DropReason::TooLate`] 记空操作，
 //!   **绝不顺延**到下 tick（顺延 = 回放错位）。
+//!   **TCP 宿主用读取窗口实现宽限**（realtime 模式在 tick 边界后对真人席位
+//!   额外开 10ms 只读窗口），`TooLate` 判定服务于无头/内存宿主。
 //! - **丢弃一律记空操作**（[`NoOpRecord`]）：TooLate / OverCap / DuplicateSeq。
 //! - **生效上限 = `cmd_cap_per_tick` 条/tick/席位，唯一丢弃口径 = 规范序丢更大
 //!   `seq`**：[`drain`]（即 `step()` 应用阶段）按 `seq` 升序取最小 N 条生效，
@@ -43,15 +45,14 @@ use crate::engine::EngineConfig;
 /// **超过硬护栏属违约洪泛，以权威日志为准**（确定性契约对违约输入豁免）。
 pub(crate) const ADMIT_HARD_CAP: usize = 2048;
 
-/// 每 tick 归档的空操作记录上限：超出后**停止记录**并累计截断计数
-/// （[`crate::engine::Engine::no_ops_truncated`]）——拒绝指令洪泛不得无界增长
-/// 权威日志/内存。空操作只是日志占位，不参与世界复现。
+/// 每 tick 归档的空操作记录上限（E11：submit 期与 drain 期共享同一上限）：
+/// 超出后**停止记录**并累计截断计数（[`crate::engine::Engine::no_ops_truncated`]）
+/// ——拒绝指令洪泛不得无界增长权威日志/内存。空操作只是日志占位，不参与世界复现。
 pub const NO_OP_RECORD_CAP: usize = 256;
 
 /// 每 tick 每席位**提交尝试**计数（含被拒）：与 [`ADMIT_HARD_CAP`] 同口径，
 /// 超限后该席位本 tick 后续提交直接拒收、不再记录（违约洪泛豁免）。
 pub(crate) type AttemptCounter = BTreeMap<(u64, PlayerId), u32>;
-
 
 /// 待生效指令队列：键 `(tick_to_apply, player, seq)`。
 /// 迭代序即应用序（tick → `player_id` 升序 → `seq` 升序）。
@@ -134,7 +135,6 @@ pub(crate) fn prune_attempts(attempts: &mut AttemptCounter, keep_from_tick: u64)
     attempts.retain(|(tick, _), _| *tick >= keep_from_tick);
 }
 
-
 /// 当前逻辑 tick 的截止时刻（逻辑毫秒）：tick `T` 覆盖 `[T*len, (T+1)*len)`。
 pub(crate) fn tick_deadline_ms(cfg: &EngineConfig, tick: u64) -> u64 {
     tick.saturating_add(1).saturating_mul(tick_len_ms(cfg))
@@ -171,13 +171,10 @@ pub(crate) fn admit(
     if pending.contains_key(&key) {
         return Err(DropReason::DuplicateSeq);
     }
-    // ④ 硬内存护栏：每 tick 每席位 [`ADMIT_HARD_CAP`] 条，先到先拒。
-    //    超界属违约洪泛，以权威日志为准；生效上限（`cmd_cap_per_tick`）的
-    //    规范序裁决在 [`drain`]，不在此处。
-    let count = pending.range((tick, cmd.player, 0)..=(tick, cmd.player, u64::MAX)).count();
-    if count >= ADMIT_HARD_CAP {
-        return Err(DropReason::OverCap);
-    }
+    // ④ 硬内存护栏已在 `Engine::submit` 前经 [`note_attempt`] 计数（含被拒提交，
+    //    每 tick 每席位 [`ADMIT_HARD_CAP`] 条，先到先拒）——`pending` 中同席位
+    //    条目数不可能超过尝试次数，故不再做 O(n) range count（PF7：删除重复计数）；
+    //    生效上限（`cmd_cap_per_tick`）的规范序裁决仍在 [`drain`]。
     pending.insert(key, cmd);
     Ok(())
 }
@@ -198,8 +195,10 @@ pub(crate) fn drain(
     tick: u64,
     cap: u32,
 ) -> (Vec<PlayerCommand>, Vec<NoOpRecord>) {
-    let keys: Vec<(u64, PlayerId, u64)> =
-        pending.range((tick, 0, 0)..=(tick, u8::MAX, u64::MAX)).map(|(k, _)| *k).collect();
+    let keys: Vec<(u64, PlayerId, u64)> = pending
+        .range((tick, 0, 0)..=(tick, u8::MAX, u64::MAX))
+        .map(|(k, _)| *k)
+        .collect();
     let mut applied = Vec::new();
     let mut no_ops = Vec::new();
     let mut per_player: BTreeMap<PlayerId, u32> = BTreeMap::new();
@@ -212,7 +211,11 @@ pub(crate) fn drain(
         }
         let count = per_player.entry(cmd.player).or_insert(0);
         if *count >= cap {
-            no_ops.push(NoOpRecord { player: cmd.player, seq: cmd.seq, reason: DropReason::OverCap });
+            no_ops.push(NoOpRecord {
+                player: cmd.player,
+                seq: cmd.seq,
+                reason: DropReason::OverCap,
+            });
         } else {
             *count += 1;
             applied.push(cmd);

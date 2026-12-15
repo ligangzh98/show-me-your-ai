@@ -362,3 +362,15 @@ FFA   seats=5  teams=[0, 1, 2, 3, 4]
 | 地图 | 128×128 5 席图（4 环 + 1 中心）；mapgen v2 启发式公平，不额外做对称工程 |
 | 启动器 | 三种模式；5 席模式拉 4 个官方 Bot；观众席位 = seats |
 | 兼容 | 1v1 行为/回放/裁决不回归；协议与 LOG_FORMAT 升版 |
+
+
+## 修订（P6 R4，engine 0.32.0 / MAPGEN_VERSION 4）
+
+- 新增 `Layout::Ring`（`MapGenParams.layout`，默认 `CenterPlusRing` 保持旧图逐字节
+  不变）：3/4/5 席出生点按预计算整数顶点表均匀分布在半径 `min(w,h)/2 − 20`
+  的圆上，16×16 净区、向心偏移 16 格的等量矿田、开阔平地。
+- 新增 `data/maps/ring_128_{3,4,5}p.toml`；`scripts/run_multi_matches.py --mode ffa`
+  与客户端菜单「自由混战」默认改用 ring 图；`1v2/1v3/1v4` 继续用 `arena_*`。
+- 官方 AI 主对手选择不再固定按 slot 轮转：默认最近敌方建造厂（5% 容差内视为
+  等距，按 `(enemy − me) mod N` 旋转对称 tie-break）；最近 300 tick 被攻击时
+  反击切到伤害最多的来袭席位；当前主对手出局后重新按规则选。

@@ -5,7 +5,8 @@
 //! - **文件格式（行式 JSON）**：头部一行 meta JSON → 每 tick 一行
 //!   `{"t":..,"cmds":[..],"no_ops":[..],"disconnected":[..],"crc":..}`（`disconnected`
 //!   = 本 tick 生效的席位离场事件，空数组常态）。头部元数据**先落盘**（[`CommandLog::create`]），
-//!   再逐 tick [`CommandLog::append_tick`] 追加 + `flush`——崩溃/断电最多留残行。
+//!   再逐 tick [`CommandLog::append_tick`] 追加；PF7 起每 [`LOG_FLUSH_INTERVAL`]（20）
+//!   tick 批量 `flush` 一次，终局与 `Drop` 必 flush——崩溃/断电最多丢 1 秒日志。
 //!   **格式扩键**（`disconnected`，2026-12 终局裁决修正）：格式变更即升
 //!   [`LOG_FORMAT`]（= 3）与 crate 版本——旧格式日志在版本门禁处即拒
 //!   （`MissingField`/`VersionMismatch`），不会误报 [`LogError::Truncated`]。
@@ -101,6 +102,9 @@ pub struct LogMeta {
 /// `engine_version` 的隐式纪律。
 pub const LOG_FORMAT: u32 = 3;
 
+/// PF7：日志批量 flush 间隔（tick）。终局与 `Drop` 时必 flush。
+pub const LOG_FLUSH_INTERVAL: u64 = 20;
+
 /// 数值换算表版本（日志头 `unit_table_version` 口径；HP/资金/坐标换算契约的
 /// 版本号）。换算常量变更须升本值（与 `ruleset_hash` 双闸）。
 pub const UNIT_TABLE_VERSION: u32 = 1;
@@ -142,25 +146,45 @@ impl std::error::Error for LogError {
 }
 
 /// 指令日志：头部 meta + 逐 tick 行。
-/// `create` 追加写（每 tick 追加 + `flush`）；`open` 全量校验后只读（回放消费）。
+/// `create` 追加写但不在内存保留条目（宿主用）；`create_with_memory` 额外保留
+/// 逐 tick 内存副本（测试/回放校验用）；`open` 全量校验后只读（回放消费）。
 #[derive(Debug)]
 pub struct CommandLog {
     meta: LogMeta,
-    /// 已落盘的逐 tick 账本（生效 tick → 生效指令 + 显式空操作，规范序）。
+    /// 内存中的逐 tick 账本（`keep_ticks == false` 时恒空，宿主不双份保留）。
     ticks: Vec<TickRecord>,
+    /// 是否在内存保留逐 tick 条目。
+    keep_ticks: bool,
+    /// 下一个期望的 tick 序号（不依赖 `ticks.len()`，不保留条目时也能校验连续）。
+    next_tick: u64,
     /// 追加写句柄；`open` 打开的日志为 `None`（只读）。
     writer: Option<BufWriter<File>>,
 }
 
 impl CommandLog {
     /// 创建日志：头部 meta 一行**先落盘** + `flush`（追加写生命周期的起点）。
-    /// 同名文件截断重建。
+    /// 同名文件截断重建。**不在内存保留逐 tick 条目**（PF6：宿主路径只写不留）。
     pub fn create(path: &Path, meta: &LogMeta) -> io::Result<CommandLog> {
+        Self::create_inner(path, meta, false)
+    }
+
+    /// 同 [`CommandLog::create`]，但额外在内存保留逐 tick 条目（测试/校验用）。
+    pub fn create_with_memory(path: &Path, meta: &LogMeta) -> io::Result<CommandLog> {
+        Self::create_inner(path, meta, true)
+    }
+
+    fn create_inner(path: &Path, meta: &LogMeta, keep_ticks: bool) -> io::Result<CommandLog> {
         let mut writer = BufWriter::new(File::create(path)?);
         let header = serde_json::to_string(meta).map_err(json_io_err)?;
         writeln!(writer, "{header}")?;
         writer.flush()?;
-        Ok(CommandLog { meta: meta.clone(), ticks: Vec::new(), writer: Some(writer) })
+        Ok(CommandLog {
+            meta: meta.clone(),
+            ticks: Vec::new(),
+            keep_ticks,
+            next_tick: 0,
+            writer: Some(writer),
+        })
     }
 
     /// 追加一个 tick 的条目（**生效 tick** 口径）：调用方传
@@ -170,13 +194,13 @@ impl CommandLog {
     /// 席位败因集合），**落盘原样**（设计：指令日志含显式空操作与离场事件，
     /// 是对局的完整权威记录）。
     ///
-    /// 每条 `writeln!` + `flush`，行内带 `crc` 完整性标记；`record.tick` 必须从 0
-    /// 连续递增（回放逐 tick 对齐的前置，违例属调用方错误）。
+    /// 每条 `writeln!` 带 `crc` 完整性标记；每 20 tick 批量 `flush`（终局/`Drop`
+    /// 必 flush）；`record.tick` 必须从 0 连续递增（回放逐 tick 对齐的前置，违例属调用方错误）。
     pub fn append_tick(&mut self, record: &TickRecord) -> io::Result<()> {
-        if record.tick != self.ticks.len() as u64 {
+        if record.tick != self.next_tick {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("tick 必须从 0 连续递增：期望 {}，得到 {}", self.ticks.len(), record.tick),
+                format!("tick 必须从 0 连续递增：期望 {}，得到 {}", self.next_tick, record.tick),
             ));
         }
         let writer = self.writer.as_mut().ok_or_else(|| {
@@ -184,9 +208,22 @@ impl CommandLog {
         })?;
         let line = encode_tick_line(record)?;
         writeln!(writer, "{line}")?;
-        writer.flush()?;
-        self.ticks.push(record.clone());
+        self.next_tick += 1;
+        if self.next_tick % LOG_FLUSH_INTERVAL == 0 {
+            writer.flush()?;
+        }
+        if self.keep_ticks {
+            self.ticks.push(record.clone());
+        }
         Ok(())
+    }
+
+    /// 显式 flush（终局/收尾调用；`Drop` 也兜底 flush）。
+    pub fn flush(&mut self) -> io::Result<()> {
+        match self.writer.as_mut() {
+            Some(w) => w.flush(),
+            None => Ok(()),
+        }
     }
 
     /// 加载日志：头部逐字段与 `expect` 比对 + 全部 tick 行完整性校验（crc、
@@ -211,15 +248,25 @@ impl CommandLog {
             let line = std::str::from_utf8(seg).map_err(|_| LogError::Truncated)?;
             ticks.push(decode_tick_line(line, i as u64)?);
         }
-        Ok(CommandLog { meta, ticks, writer: None })
+        let next_tick = ticks.len() as u64;
+        Ok(CommandLog { meta, ticks, keep_ticks: true, next_tick, writer: None })
     }
 
     /// 逐 tick 账本（生效 tick → 生效指令 + 显式空操作，规范序）。
     ///
     /// `open` 已全量校验，条目恒为 `Ok`（`Result` 位按规约签名保留，供未来
-    /// 惰性加载扩展）；`create` 追加路径返回已写入的条目。
+    /// 惰性加载扩展）；`create`（宿主路径）不在内存保留条目故为空，
+    /// `create_with_memory` / `open` 返回逐 tick 条目。
     pub fn ticks(&self) -> Vec<Result<TickRecord, LogError>> {
         self.ticks.iter().map(|rec| Ok(rec.clone())).collect()
+    }
+}
+
+impl Drop for CommandLog {
+    fn drop(&mut self) {
+        if let Some(w) = self.writer.as_mut() {
+            let _ = w.flush();
+        }
     }
 }
 
@@ -277,8 +324,11 @@ pub fn replay(
     if teams.len() != seats {
         return Err(LogError::VersionMismatch);
     }
-    let mut engine = Engine::new_with_teams(*cfg, log.meta.seed, map.clone(), rules.clone(), teams)
-        .map_err(|e| LogError::Io(io::Error::new(io::ErrorKind::InvalidInput, e.to_string())))?;
+    // PF6：回放只需要最后一条账本做逐 tick 比对，不在内存保留整局记录。
+    let replay_cfg = EngineConfig { keep_applied_log: false, ..*cfg };
+    let mut engine =
+        Engine::new_with_teams(replay_cfg, log.meta.seed, map.clone(), rules.clone(), teams)
+            .map_err(|e| LogError::Io(io::Error::new(io::ErrorKind::InvalidInput, e.to_string())))?;
     // 回放走唯一生效路径 `submit`（Task 6：submit 校验挂载会话）：日志只含合法
     // 参赛席位的生效指令，回放为每个出现的席位挂载 Bot 会话（宽限 0ms；回放逻辑
     // 时钟恒 0，不会触发迟到判定）——会话只做角色/slot 校验，不改变任何生效语义。
@@ -300,7 +350,7 @@ pub fn replay(
             engine.mark_disconnected(p);
         }
         engine.step();
-        let applied = engine.applied_log().last().expect("step() 必归档一条 TickRecord");
+        let applied = engine.last_tick_record().expect("step() 必归档一条 TickRecord");
         if applied.tick != rec.tick
             || applied.applied != rec.applied
             || applied.disconnected != rec.disconnected

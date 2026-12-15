@@ -58,7 +58,7 @@ fn world(tick: u64, seats: u8, entities: Vec<Entity>) -> WorldState {
         players,
         queues: BTreeMap::new(),
         entities: entities.into_iter().map(|e| (e.id, e)).collect(),
-        map: MapState { w: 32, h: 32, cells: vec![1; 32 * 32], ore_amounts: BTreeMap::new() },
+        map: MapState::new(32, 32, vec![1; 32 * 32], BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 100,

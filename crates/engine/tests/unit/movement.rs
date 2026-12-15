@@ -6,12 +6,15 @@
 
 use engine::{
     CommandKind, Engine, EngineConfig, Entity, EntityId, GridPos, InitialEntity, MapData, MapState,
-    MoveIntegrator, PlayerCommand, Ruleset, Session, COORD_SCALE,
+    MoveIntegrator, OrderSummary, PlayerCommand, Ruleset, Session, COORD_SCALE,
 };
 use protocol::Fixed;
 
 /// runner 条目（speed = 0.5 格/tick = 512 定点单位/tick，Q10）。
 const RULES_TOML: &str = r#"
+build_radius = 8
+max_queue_per_category = 100
+production_rate_permille = 4000
 [[items]]
 id = 1
 name = "runner"
@@ -108,7 +111,7 @@ fn test_unit_paths_around_buildings() {
         players,
         queues: BTreeMap::new(),
         entities,
-        map: MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() },
+        map: MapState::new(8, 8, vec![1; 64], BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 3,
@@ -231,7 +234,7 @@ fn test_entity_move_fields_compile_pin() {
         repairing: false,
     };
     let Entity { id: _, owner: _, kind: _, pos_x: _, pos_y: _, hp: _, move_int: _, order: _, deploy: _, miner: _, move_target: _, attack_target: _, attack_cooldown: _, .. } = &e;
-    let _m = MapState { w: 1, h: 1, cells: vec![1], ore_amounts: Default::default() };
+    let _m = MapState::new(1, 1, vec![1], Default::default());
     let _ = Fixed(0);
 }
 
@@ -254,7 +257,7 @@ fn test_cached_movement_matches_uncached_on_open_map() {
             players,
             queues: BTreeMap::new(),
             entities,
-            map: MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() },
+            map: MapState::new(8, 8, vec![1; 64], BTreeMap::new()),
             pending_placement: Vec::new(),
             primary_producer: BTreeMap::new(),
             next_entity_id: 2,
@@ -321,7 +324,7 @@ fn test_unreachable_movers_do_not_starve_repath_budget() {
         players,
         queues: BTreeMap::new(),
         entities,
-        map: MapState { w: 8, h: 8, cells: vec![1; 64], ore_amounts: BTreeMap::new() },
+        map: MapState::new(8, 8, vec![1; 64], BTreeMap::new()),
         pending_placement: Vec::new(),
         primary_producer: BTreeMap::new(),
         next_entity_id: 11,
@@ -334,4 +337,212 @@ fn test_unreachable_movers_do_not_starve_repath_budget() {
         start,
         "可达单位必须在第一 tick 起步（预算不能被不可达目标吃光）"
     );
+}
+
+/// 审查 B1：同一 id 重复 2 万次的 Move 只按 1 次处理；order 不携带选择集。
+#[test]
+fn test_move_with_duplicated_units_is_deduped_and_order_is_summary() {
+    let mut e = engine(7);
+    let seat = Session::human_player(0);
+    e.attach_session(seat.clone());
+    let id: EntityId = 0;
+    let to = GridPos { x: 5, y: 0 };
+    let t0 = std::time::Instant::now();
+    submit(&mut e, &seat, 1, CommandKind::Move { units: vec![id; 20_000], to });
+    e.step();
+    eprintln!("20000 重复 id 的 Move 应用耗时 {:?}", t0.elapsed()); // 只打印，不断言耗时
+    let u = &e.world().entities[&id];
+    assert_eq!(u.order, Some(OrderSummary::Move { to }), "order 只存摘要");
+    assert_eq!(u.move_target, Some(to), "语义与单个 id 相同");
+}
+
+/// 去重不改变语义：重复 id 与单个 id 两个世界逐 tick 哈希相同。
+#[test]
+fn test_duplicated_units_hash_equals_single_unit() {
+    let (mut a, mut b) = (engine(7), engine(7));
+    let seat = Session::human_player(0);
+    a.attach_session(seat.clone());
+    b.attach_session(seat.clone());
+    let to = GridPos { x: 5, y: 3 };
+    submit(&mut a, &seat, 1, CommandKind::Move { units: vec![0; 100], to });
+    submit(&mut b, &seat, 1, CommandKind::Move { units: vec![0], to });
+    for t in 0..12 {
+        a.step();
+        b.step();
+        assert_eq!(a.state_hash(), b.state_hash(), "tick {t} 哈希不同");
+    }
+}
+
+/// 越权 id 与重复 id 混在一起：只作用于自己的单位，且不 panic。
+#[test]
+fn test_move_ignores_foreign_and_unknown_ids() {
+    let mut e = engine(7);
+    let seat = Session::human_player(0);
+    e.attach_session(seat.clone());
+    submit(&mut e, &seat, 1, CommandKind::Move { units: vec![999, 0, 999, 0], to: GridPos { x: 2, y: 2 } });
+    e.step();
+    assert_eq!(e.world().entities[&0].move_target, Some(GridPos { x: 2, y: 2 }));
+    assert!(!e.world().entities.contains_key(&999));
+}
+
+// ===========================================================================
+// E7（审查 B16）：多席位寻路预算轮转 + 预算外沿旧 leg 前进
+// ===========================================================================
+
+fn many_units_world(ids: std::ops::RangeInclusive<u64>, map: MapState) -> engine::WorldState {
+    use engine::{PlayerState, RngState, WorldState};
+    use std::collections::BTreeMap;
+
+    let mut players = BTreeMap::new();
+    players.insert(0, PlayerState { funds: 0 });
+    let mut entities = BTreeMap::new();
+    for id in ids {
+        let x = (id % 4) as i64;
+        let y = (id / 4) as i64;
+        entities.insert(id, entity(id, 0, 1, x, y));
+    }
+    WorldState {
+        tick: 0,
+        rng: RngState(0),
+        players,
+        queues: BTreeMap::new(),
+        entities,
+        map,
+        pending_placement: Vec::new(),
+        primary_producer: BTreeMap::new(),
+        next_entity_id: 100,
+    }
+}
+
+/// 20 个单位每 tick 改目标：预算按 tick 轮转，40 tick 内每个单位都动过。
+#[test]
+fn test_repath_budget_rotates_across_ticks() {
+    use engine::{hash_state, step_movement_with_cache, MoveCache, PlayerState, RngState, WorldState};
+    use std::collections::BTreeMap;
+
+    let r = rules();
+    let build = || -> WorldState {
+        let mut players = BTreeMap::new();
+        players.insert(0, PlayerState { funds: 0 });
+        let mut entities = BTreeMap::new();
+        for id in 0..20u64 {
+            entities.insert(id, entity(id, 0, 1, (id % 4) as i64, (id / 4) as i64));
+        }
+        WorldState {
+            tick: 0,
+            rng: RngState(0),
+            players,
+            queues: BTreeMap::new(),
+            entities,
+            map: MapState::new(16, 16, vec![1; 256], BTreeMap::new()),
+            pending_placement: Vec::new(),
+            primary_producer: BTreeMap::new(),
+            next_entity_id: 20,
+        }
+    };
+    let run = || -> (WorldState, Vec<[u8; 32]>) {
+        let mut w = build();
+        let initial: Vec<(i64, i64)> = (0..20u64)
+            .map(|id| (w.entities[&id].pos_x.0, w.entities[&id].pos_y.0))
+            .collect();
+        let mut cache = MoveCache::default();
+        let mut hashes = Vec::new();
+        for t in 0..40usize {
+            let target = if t % 2 == 0 {
+                GridPos { x: 15, y: 15 }
+            } else {
+                GridPos { x: 0, y: 15 }
+            };
+            for id in 0..20u64 {
+                w.entities.get_mut(&id).unwrap().move_target = Some(target);
+            }
+            step_movement_with_cache(&mut w, &r, &mut cache);
+            w.tick += 1;
+            hashes.push(hash_state(&w));
+        }
+        for id in 0..20u64 {
+            let now = (w.entities[&id].pos_x.0, w.entities[&id].pos_y.0);
+            assert_ne!(now, initial[id as usize], "单位 {id} 在 40 tick 内必须动过");
+        }
+        (w, hashes)
+    };
+    let (_w1, h1) = run();
+    let (_w2, h2) = run();
+    assert_eq!(h1, h2, "轮转必须确定性（同初始逐 tick 哈希一致）");
+}
+
+/// 9 个单位同时需要重算：第 9 个本 tick 分不到预算，但旧 leg 下一路点可走 → 前进。
+#[test]
+fn test_over_budget_unit_continues_on_old_leg() {
+    use engine::{step_movement_with_cache, MoveCache};
+
+    let r = rules();
+    let mut w = many_units_world(1..=9, MapState::new(8, 8, vec![1; 64], std::collections::BTreeMap::new()));
+    // 先只让 id 9 走一 tick，建立缓存 leg。
+    w.entities.get_mut(&9).unwrap().move_target = Some(GridPos { x: 7, y: 1 });
+    let mut cache = MoveCache::default();
+    step_movement_with_cache(&mut w, &r, &mut cache);
+    w.tick += 1;
+    let pos9_before = (w.entities[&9].pos_x.0, w.entities[&9].pos_y.0);
+    assert_ne!(pos9_before, (0, 0), "预热：id 9 已沿缓存 leg 前进");
+
+    // 让 9 个单位同时需要重算，轮转起点对准 id 1（tick=9 → offset 0），
+    // 前 8 个吃光预算；id 9 只能沿旧 leg 前进。
+    w.tick = 9;
+    for id in 1..=9u64 {
+        let target = if id == 9 { GridPos { x: 7, y: 2 } } else { GridPos { x: 7, y: 0 } };
+        w.entities.get_mut(&id).unwrap().move_target = Some(target);
+    }
+    step_movement_with_cache(&mut w, &r, &mut cache);
+    let pos9_after = (w.entities[&9].pos_x.0, w.entities[&9].pos_y.0);
+    assert_ne!(pos9_after, pos9_before, "预算外单位应沿旧 leg 前进，不原地干等");
+    assert_eq!(w.entities[&9].move_target, Some(GridPos { x: 7, y: 2 }), "新目标保留");
+}
+
+/// 轮转确定性：同初始世界跑两次 40 tick，逐 tick hash_state 相同。
+#[test]
+fn test_rotation_is_deterministic() {
+    use engine::{hash_state, step_movement_with_cache, MoveCache, PlayerState, RngState, WorldState};
+    use std::collections::BTreeMap;
+
+    let r = rules();
+    let run = || -> Vec<[u8; 32]> {
+        let mut players = BTreeMap::new();
+        players.insert(0, PlayerState { funds: 0 });
+        let mut entities = BTreeMap::new();
+        for id in 1..=12u64 {
+            entities.insert(id, entity(id, 0, 1, (id % 4) as i64, (id / 4) as i64));
+        }
+        let mut w = WorldState {
+            tick: 0,
+            rng: RngState(0),
+            players,
+            queues: BTreeMap::new(),
+            entities,
+            map: MapState::new(12, 12, vec![1; 144], BTreeMap::new()),
+            pending_placement: Vec::new(),
+            primary_producer: BTreeMap::new(),
+            next_entity_id: 20,
+        };
+        let mut cache = MoveCache::default();
+        let mut hashes = Vec::new();
+        for t in 0..40usize {
+            let target = if t % 2 == 0 {
+                GridPos { x: 11, y: 11 }
+            } else {
+                GridPos { x: 1, y: 11 }
+            };
+            for id in 1..=12u64 {
+                w.entities.get_mut(&id).unwrap().move_target = Some(target);
+            }
+            step_movement_with_cache(&mut w, &r, &mut cache);
+            w.tick += 1;
+            hashes.push(hash_state(&w));
+        }
+        hashes
+    };
+    let a = run();
+    let b = run();
+    assert_eq!(a.len(), 40);
+    assert_eq!(a, b, "逐 tick 哈希必须一致");
 }
