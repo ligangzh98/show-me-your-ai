@@ -155,9 +155,7 @@ pub fn can_enqueue(
         Some(o) => o,
         None => return (false, "等待观察"),
     };
-    if obs.economy.funds < def.cost {
-        return (false, "资金不足");
-    }
+    // 欠款入队（引擎 0.30.0 起）：不再按手头资金置灰——按进度一点一点扣。
     // 生产前置：建筑要建造厂；步兵要兵营；载具要车厂（含矿车）。
     // **在建不算**（MCV → 建造厂施工过渡态）：引擎同口径拒绝，客户端必须提前
     // 置灰并给出原因，否则点击「看起来可用」但引擎静默拒，手感像点击失灵。
@@ -198,6 +196,16 @@ pub fn can_enqueue(
             || obs.pending_placement.iter().any(|i| *i == kind);
         if busy {
             return (false, "已在建造");
+        }
+    } else {
+        // 同类别队列上限 100（与引擎 MAX_QUEUE_PER_CATEGORY 一致）。
+        let want = match def.category {
+            ItemCategory::Infantry => ProductionCategory::Infantry,
+            _ => ProductionCategory::Vehicle,
+        };
+        let queued = obs.production.iter().filter(|q| q.category == want).count();
+        if queued >= 100 {
+            return (false, "队列已满");
         }
     }
     (true, "")
@@ -1573,6 +1581,7 @@ mod tests {
     const CONYARD: u32 = 1;
     const BARRACKS: u32 = 2;
     const POWER: u32 = 3;
+    const INFANTRY: u32 = 4;
 
     fn rules() -> Ruleset {
         let mut items = std::collections::BTreeMap::new();
@@ -1582,7 +1591,23 @@ mod tests {
             def((2, 2), ItemCategory::Building, false, Some(ItemCategory::Infantry), 500),
         );
         items.insert(POWER, def((2, 2), ItemCategory::Building, false, None, 600));
+        items.insert(INFANTRY, def((1, 1), ItemCategory::Infantry, false, None, 200));
         Ruleset { items, ..Ruleset::default() }
+    }
+
+    fn unit(kind: u32) -> EntityView {
+        EntityView {
+            id: 2,
+            owner: 0,
+            kind,
+            pos_x: 0,
+            pos_y: 0,
+            hp: 800,
+            repairing: false,
+            primary: false,
+            constructing: None,
+            turret: None,
+        }
     }
 
     fn conyard(constructing: Option<ConstructionView>) -> EntityView {
@@ -1683,5 +1708,29 @@ mod tests {
             can_enqueue(Some(&none), &r, 0, BARRACKS),
             (false, "缺少生产建筑")
         );
+    }
+
+    /// 欠款入队：资金 0 时只要有生产建筑仍可点；同类别排队满 100 条才置灰「队列已满」。
+    #[test]
+    fn test_can_enqueue_ignores_funds_and_caps_unit_queue_at_100() {
+        let r = rules();
+        let mut o = obs(vec![conyard(None), unit(BARRACKS)]);
+        o.economy.funds = 0;
+        assert_eq!(can_enqueue(Some(&o), &r, 0, BARRACKS), (true, ""), "0 元也能造建筑");
+        assert_eq!(can_enqueue(Some(&o), &r, 0, INFANTRY), (true, ""), "0 元也能训步兵");
+        o.production = (0..100)
+            .map(|_| protocol::QueueItemView {
+                item: INFANTRY,
+                category: ProductionCategory::Infantry,
+                progress: 0,
+                total: 1,
+            })
+            .collect();
+        assert_eq!(
+            can_enqueue(Some(&o), &r, 0, INFANTRY),
+            (false, "队列已满"),
+            "同类别 100 条封顶"
+        );
+        assert_eq!(can_enqueue(Some(&o), &r, 0, BARRACKS), (true, ""), "建筑不受单位队列上限影响");
     }
 }
