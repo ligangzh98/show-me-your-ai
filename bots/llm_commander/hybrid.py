@@ -184,6 +184,8 @@ def backoff_delay(fail_count):
 
 # 与引擎 `engine::map::BUILD_RADIUS` 保持一致（引擎改半径这里要同步）。
 BUILD_RADIUS = 8
+# 经济/出兵/部队调度的节拍（tick；20Hz 下 40 tick ≈ 2 秒）。
+EXEC_EVERY = 40
 
 
 def in_build_radius(x, y, fw, fh, own_buildings):
@@ -297,6 +299,26 @@ def find_place_cell(obs, rules, layers, item_id, tried):
     return None
 
 
+def desired_counts(train, army_target):
+    """配比 → 各类目标数量。`train` 是配比不是上限；`army_target` 是总量。"""
+    if army_target <= 0:
+        return {}
+    items = [(k, int(train.get(k, 0))) for k in ("infantry", "vehicle") if int(train.get(k, 0)) > 0]
+    total = sum(v for _, v in items)
+    if total <= 0:
+        return {}
+    desired = {k: army_target * v // total for k, v in items}
+    rem = army_target - sum(desired.values())
+    # 余数按小数部分大者补；并列时 infantry 先。
+    order = sorted(
+        items,
+        key=lambda kv: (-((army_target * kv[1]) % total), 0 if kv[0] == "infantry" else 1, kv[0]),
+    )
+    for i in range(rem):
+        desired[order[i % len(order)][0]] += 1
+    return desired
+
+
 class Executor:
     """指挥模式的确定性执行器：意图 → 每帧指令（部署/放置/派发/采矿/出兵/部队）。"""
 
@@ -306,6 +328,10 @@ class Executor:
         self.plan = plan
         self.intent = None
         self.last_build_order = None
+        self.deploy_sent = set()
+        self.tried_cells = set()
+        self.place_warned = set()
+        self.last_exec_tick = -10**9
 
     def apply_intent(self, intent):
         """新意图生效：同步计划队列（幂等），返回 `[I]` 行。"""
@@ -314,6 +340,162 @@ class Executor:
             self.plan.replace(intent.build_order)
             self.last_build_order = list(intent.build_order)
         return ["[I] " + intent_summary(intent)]
+
+    def _name_of(self, e):
+        return _item_name_by_id(self.rules, e["kind"])
+
+    def tick(self, obs):
+        """每帧（每次收到观察）调用一次。返回 `(kinds, notes)`，notes 已带前缀。"""
+        rules, layers = self.rules, self.layers
+        kinds, notes = [], []
+        you = obs["you"]
+        own = [e for e in obs.get("entities", []) if e["owner"] == you]
+        name_of = self._name_of
+
+        # ① 开局部署：己方有 MCV 且没有建造厂 → Deploy（同一 id 只发一次）
+        has_conyard = any(
+            (nm := name_of(e)) and rules.get(nm, {}).get("is_conyard") for e in own
+        )
+        if not has_conyard:
+            for e in own:
+                nm = name_of(e)
+                if nm and rules.get(nm, {}).get("can_deploy") and e["id"] not in self.deploy_sent:
+                    kinds.append(protocol.kind_deploy(e["id"]))
+                    self.deploy_sent.add(e["id"])
+                    notes.append("[E] 展开基地车 #%d" % e["id"])
+
+        # ③ 建造派发闸门：只有「已完工的己方建造厂」才进行，否则会把 PlanQueue 的重试次数烧光
+        conyard_done = any(
+            (nm := name_of(e))
+            and rules.get(nm, {}).get("is_conyard")
+            and e.get("constructing") is None
+            for e in own
+        )
+
+        # ② 放置：pending_placement 逐项找合法格
+        pending = list(obs.get("pending_placement", []) or [])
+        for item_id in pending:
+            cell = find_place_cell(obs, rules, layers, item_id, self.tried_cells)
+            if cell is not None:
+                x, y = cell
+                kinds.append(protocol.kind_place(item_id, x, y))
+                self.tried_cells.add((item_id, x, y))
+                notes.append("[E] 放置 %s@(%d,%d)" % (_item_name_by_id(rules, item_id), x, y))
+            elif item_id not in self.place_warned:
+                self.place_warned.add(item_id)
+                notes.append("[E] 找不到 %s 的合法位置" % _item_name_by_id(rules, item_id))
+        for item_id in list(self.place_warned):
+            if item_id not in pending:
+                self.place_warned.discard(item_id)
+        # 已不在待放置里的格子记忆清掉（同名重建时不至于只剩旧格子）
+        if not pending:
+            self.tried_cells.clear()
+
+        # ③ 建造队列派发（沿用 PlanQueue：槽空 + 钱够）
+        if conyard_done and self.intent is not None:
+            kind, note = self.plan.dispatch(obs, rules)
+            if note:
+                notes.append("[P] " + note)
+            if kind is not None:
+                kinds.append(kind)
+
+        # ④ 周期调度（经济/出兵/部队）
+        tick = obs["tick"]
+        if tick - self.last_exec_tick >= EXEC_EVERY:
+            self.last_exec_tick = tick
+            ek, en = self._economy(obs, own)
+            kinds.extend(ek)
+            notes.extend(en)
+        return kinds, notes
+
+    def _economy(self, obs, own):
+        rules = self.rules
+        kinds, notes = [], []
+        intent = self.intent
+        name_of = self._name_of
+        if intent is None:
+            return kinds, notes
+
+        # 采矿：所有矿车发 Mine（协议保证已自动时幂等）
+        miners = [e for e in own if (nm := name_of(e)) and rules.get(nm, {}).get("mine_ore")]
+        if miners:
+            kinds.append(protocol.kind_mine([e["id"] for e in miners]))
+
+        def has_producer(cat):
+            return any(
+                (nm := name_of(e))
+                and rules.get(nm, {}).get("produces") == cat
+                and e.get("constructing") is None
+                for e in own
+            )
+
+        queues = obs.get("production", []) or []
+        funds = obs["economy"]["funds"]
+
+        # 补矿车
+        miner_name = next((n for n, r in rules.items() if r.get("mine_ore")), None)
+        if miner_name and intent.miner_target > 0 and len(miners) < intent.miner_target:
+            miner_id = rules[miner_name]["id"]
+            queued_miners = sum(1 for q in queues if q.get("item") == miner_id)
+            if not queued_miners and has_producer("vehicle") and funds >= rules[miner_name]["cost"]:
+                kinds.append(protocol.kind_train(miner_id))
+                notes.append("[E] 补矿车")
+
+        # 出兵：按配比算 deficit，取最大者
+        desired = desired_counts(intent.train, intent.army_target)
+        if desired:
+            cur = {"infantry": 0, "vehicle": 0}
+            for e in own:
+                if e.get("constructing") is not None:
+                    continue
+                nm = name_of(e)
+                r = rules.get(nm, {}) if nm else {}
+                cat = r.get("category")
+                if cat == "infantry":
+                    cur["infantry"] += 1
+                elif cat == "vehicle" and not r.get("mine_ore"):
+                    cur["vehicle"] += 1
+            q_counts = {"infantry": 0, "vehicle": 0}
+            for q in queues:
+                nm = _item_name_by_id(rules, q.get("item"))
+                r = rules.get(nm, {}) if nm else {}
+                cat = r.get("category")
+                if cat in q_counts and not r.get("mine_ore"):
+                    q_counts[cat] += 1
+            best = None
+            for cat in ("infantry", "vehicle"):
+                if cat not in desired:
+                    continue
+                deficit = desired[cat] - (cur[cat] + q_counts[cat])
+                if deficit > 0 and (best is None or deficit > best[1]):
+                    best = (cat, deficit)
+            if best is not None:
+                cat = best[0]
+                item_name = next(
+                    (
+                        n
+                        for n in sorted(rules, key=lambda k: rules[k]["id"])
+                        if rules[n].get("category") == cat and not rules[n].get("mine_ore")
+                    ),
+                    None,
+                )
+                if (
+                    item_name
+                    and q_counts[cat] <= 2
+                    and has_producer(cat)
+                    and funds >= rules[item_name]["cost"]
+                ):
+                    kinds.append(protocol.kind_train(rules[item_name]["id"]))
+                    notes.append("[E] 出兵 %s" % item_name)
+
+        # 部队调度（Task 5 填充）
+        ak, an = self._army(obs, own)
+        kinds.extend(ak)
+        notes.extend(an)
+        return kinds, notes
+
+    def _army(self, obs, own):
+        return [], []
 
 
 def _layer8():
@@ -401,3 +583,77 @@ def selftest():
     assert cell2 is not None and cell2 != cell
     # 无己方建筑 → 没有合法位置
     assert find_place_cell({"you": 1, "entities": []}, rules, lay, 3, set()) is None
+
+    # ---- Task 4: Executor.tick 非部队部分 ----
+    def ent(i, kind, x, y, constructing=None):
+        return {"id": i, "owner": 1, "kind": kind, "gx": x, "gy": y, "hp": 100,
+                "constructing": constructing, "primary": False}
+
+    def obs_of(tick, ents, funds=10000, production=None, pending=None):
+        return {"you": 1, "tick": tick, "entities": ents,
+                "economy": {"funds": funds, "power_supply": 0, "power_demand": 0},
+                "production": production or [], "pending_placement": pending or [], "ore": []}
+
+    # ① 开局部署：有 MCV 无建造厂 → 发一次 Deploy（不重复）
+    obs0 = obs_of(1, [ent(7, 1, 3, 3)])
+    ex = Executor(rules, lay, commander.PlanQueue())
+    ex.apply_intent(Intent(build_order=["power_plant"]))
+    kinds, notes = ex.tick(obs0)
+    assert {"Deploy": {"unit": 7}} in kinds, kinds
+    assert any(n.startswith("[E]") for n in notes), notes
+    kinds, _ = ex.tick(obs0)
+    assert {"Deploy": {"unit": 7}} not in kinds, "同一 MCV 不得重复发 Deploy"
+
+    # ② 建造厂在建时不派发 Build（Review Focus 1）
+    busy = obs_of(2, [ent(7, 2, 3, 3, (50, 100))])
+    kinds, _ = ex.tick(busy)
+    assert not any("Build" in k for k in kinds), kinds
+    done = obs_of(120, [ent(7, 2, 3, 3)])
+    kinds, notes = ex.tick(done)
+    assert {"Build": {"item": 3}} in kinds and any(n.startswith("[P]") for n in notes), (kinds, notes)
+
+    # ③ build_order 为空 → 永不 Build（Review Focus 2）
+    ex2 = Executor(rules, lay, commander.PlanQueue())
+    ex2.apply_intent(Intent(build_order=[]))
+    kinds, _ = ex2.tick(done)
+    assert not any("Build" in k for k in kinds), kinds
+
+    # ④ 放置：pending_placement 非空 → Place 到合法格；同一格不重试
+    pend = obs_of(121, [ent(7, 2, 3, 3)], pending=[3])
+    kinds, notes = ex.tick(pend)
+    pk = [k for k in kinds if "Place" in k]
+    assert pk, (kinds, notes)
+    at1 = (pk[0]["Place"]["at"]["x"], pk[0]["Place"]["at"]["y"])
+    kinds2, _ = ex.tick(pend)
+    pk2 = [k for k in kinds2 if "Place" in k]
+    at2 = (pk2[0]["Place"]["at"]["x"], pk2[0]["Place"]["at"]["y"]) if pk2 else None
+    assert at2 is None or at2 != at1, (at1, at2)
+
+    # ⑤ 配比与出兵/采矿
+    assert desired_counts({"infantry": 3, "vehicle": 1}, 6) == {"infantry": 5, "vehicle": 1}
+    assert desired_counts({"infantry": 1, "vehicle": 1}, 3) == {"infantry": 2, "vehicle": 1}
+    assert desired_counts({"infantry": 1}, 0) == {}
+
+    # 基地完好 + 兵营 + 车厂 + 一台矿车
+    base = [ent(1, 2, 3, 3), ent(2, 6, 5, 3), ent(3, 7, 7, 3), ent(4, 5, 10, 10)]
+    o_mine = obs_of(200, base)
+    ex3 = Executor(rules, lay, commander.PlanQueue())
+    ex3.apply_intent(Intent(miner_target=2, train={"infantry": 1}, army_target=2))
+    kinds, notes = ex3.tick(o_mine)
+    assert {"Mine": {"units": [4], "target": None}} in kinds, kinds
+    assert any("Train" in k and k["Train"]["item"] == 5 for k in kinds), kinds  # 补第二台矿车
+    # 下一拍：矿车已达标（2 台）→ 只出兵
+    o_two = obs_of(240, base + [ent(5, 5, 11, 10)])
+    kinds, _ = ex3.tick(o_two)
+    assert not any("Train" in k and k["Train"]["item"] == 5 for k in kinds), kinds
+    assert any("Train" in k and k["Train"]["item"] == 8 for k in kinds), kinds  # 步兵
+    # army_target=0 → 不出兵
+    ex4 = Executor(rules, lay, commander.PlanQueue())
+    ex4.apply_intent(Intent(miner_target=0, train={"infantry": 5}, army_target=0))
+    kinds, _ = ex4.tick(obs_of(200, base))
+    assert not any("Train" in k for k in kinds), kinds
+    # 没有兵营 → 不出步兵
+    ex5 = Executor(rules, lay, commander.PlanQueue())
+    ex5.apply_intent(Intent(miner_target=0, train={"infantry": 5}, army_target=5))
+    kinds, _ = ex5.tick(obs_of(200, [ent(1, 2, 3, 3)]))
+    assert not any("Train" in k for k in kinds), kinds

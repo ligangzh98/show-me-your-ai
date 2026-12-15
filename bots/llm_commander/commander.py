@@ -115,6 +115,10 @@ def load_rules(map_path):
             "is_refinery": bool(it.get("is_refinery", False)),
             "mine_ore": it.get("mine_ore"),
             "weapon": it.get("weapon"),
+            # 混合执行器要用：MCV 部署 / 建造厂识别
+            "can_deploy": bool(it.get("can_deploy", False)),
+            "is_conyard": bool(it.get("is_conyard", False)),
+            "produces_conyard": bool(it.get("produces_conyard", False)),
         }
     return rules
 

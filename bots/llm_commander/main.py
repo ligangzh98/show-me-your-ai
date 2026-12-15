@@ -74,6 +74,8 @@ def selftest():
     assert rules["vehicle"]["weapon"]["damage"] == 30
     assert rules["infantry"]["weapon"]["cooldown_ticks"] == 24
     assert rules["power_plant"]["weapon"] is None
+    assert rules["mcv"]["can_deploy"] is True and rules["conyard"]["is_conyard"] is True
+    assert rules["infantry"]["can_deploy"] is False
     layers = commander.load_map_layers("data/maps/field_96.toml")
     assert layers["w"] == 96 and len(layers["build"]) == 96 and len(layers["build"][0]) == 96
     assert layers["walk"] != layers["build"], "build 层是读出来的，不是 walk 的拷贝"
