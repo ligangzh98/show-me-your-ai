@@ -6,6 +6,7 @@
 
 import json
 import socket
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -185,10 +186,39 @@ def backoff_delay(fail_count):
     return float(seq[idx])
 
 
+def next_wait(cadence, elapsed, backoff):
+    """本轮结束后的等待秒数。
+
+    失败（`backoff` 非 None）→ **完整等退避**，不被本轮耗时抵扣（超时 60s 后再等 2/4/8/15s）；
+    正常 → cadence 减去本轮已花时间（至少 0.05s）。
+    """
+    if backoff is not None:
+        return float(backoff)
+    return max(0.05, float(cadence) - float(elapsed))
+
+
+def classify_content(text, rules, map_size):
+    """模型回复归类：`("ok", intent)` / `("parse", 非 JSON) / ("schema", 结构不合法)`。"""
+    if not isinstance(text, str) or not text.strip() or commander._extract_json_obj(text) is None:
+        return None, ["输出里没有可解析的 JSON 对象"], "parse"
+    intent, errs = parse_intent(text, rules, map_size)
+    if intent is None:
+        return None, errs, "schema"
+    return intent, [], "ok"
+
+
+def push_history(history, text):
+    """回喂用的「上一轮」历史（只留最近 3 条）。"""
+    history.append(text)
+    return history[-3:]
+
+
 # 与引擎 `engine::map::BUILD_RADIUS` 保持一致（引擎改半径这里要同步）。
 BUILD_RADIUS = 8
 # 经济/出兵/部队调度的节拍（tick；20Hz 下 40 tick ≈ 2 秒）。
 EXEC_EVERY = 40
+# 发出 Place 后等引擎确认的 tick 数；超过仍未生效才把该格记为失败、换下一格。
+PLACE_TIMEOUT_TICKS = 15
 
 
 def in_build_radius(x, y, fw, fh, own_buildings):
@@ -232,7 +262,7 @@ def _own_building_rects(obs, rules):
     return out
 
 
-def find_place_cell(obs, rules, layers, item_id, tried):
+def find_place_cell(obs, rules, layers, item_id, tried, extra_rects=()):
     """给待放置建筑找第一个合法格（螺旋由近到远）；无解 → None。
 
     合法 = 界内 + footprint 每格 `walk!=0 && build!=0` + 不与任何实体重叠 +
@@ -264,7 +294,7 @@ def find_place_cell(obs, rules, layers, item_id, tried):
         bx0, by0, bw0, bh0 = buildings[0]
         cy = (bx0 + bw0 // 2, by0 + bh0 // 2)
     ox, oy = cy
-    rects = _entity_rects(obs, rules)
+    rects = _entity_rects(obs, rules) + list(extra_rects)
 
     cands = []
     rmax = min(max(w, h), 26)
@@ -329,19 +359,25 @@ class Executor:
         self.rules = rules
         self.layers = layers
         self.plan = plan
+        # 决策线程（apply_intent）与读线程（tick）共享 intent/plan/队列状态：
+        # 这把锁保证「新意图 + 队列替换 + last_build_order」对读线程原子可见。
+        self.lock = threading.Lock()
         self.intent = None
         self.last_build_order = None
         self.deploy_sent = set()
         self.tried_cells = set()
         self.place_warned = set()
+        self.place_wait = {}  # item_id -> (x, y, sent_tick)：已发 Place、等引擎确认
+        self.place_none = {}  # item_id -> 上次找不到格子的 tick（避免每帧重扫）
         self.last_exec_tick = -10**9
 
     def apply_intent(self, intent):
         """新意图生效：同步计划队列（幂等），返回 `[I]` 行。"""
-        self.intent = intent
-        if self.last_build_order is None or intent.build_order != self.last_build_order:
-            self.plan.replace(intent.build_order)
-            self.last_build_order = list(intent.build_order)
+        with self.lock:
+            self.intent = intent
+            if self.last_build_order is None or intent.build_order != self.last_build_order:
+                self.plan.replace(intent.build_order)
+                self.last_build_order = list(intent.build_order)
         return ["[I] " + intent_summary(intent)]
 
     def _name_of(self, e):
@@ -349,6 +385,10 @@ class Executor:
 
     def tick(self, obs):
         """每帧（每次收到观察）调用一次。返回 `(kinds, notes)`，notes 已带前缀。"""
+        with self.lock:
+            return self._tick_locked(obs)
+
+    def _tick_locked(self, obs):
         rules, layers = self.rules, self.layers
         kinds, notes = [], []
         you = obs["you"]
@@ -375,24 +415,48 @@ class Executor:
             for e in own
         )
 
-        # ② 放置：pending_placement 逐项找合法格
+        # ② 放置：pending_placement 逐项找合法格；发 Place 后等 PLACE_TIMEOUT_TICKS 确认
+        tick = obs["tick"]
         pending = list(obs.get("pending_placement", []) or [])
-        for item_id in pending:
-            cell = find_place_cell(obs, rules, layers, item_id, self.tried_cells)
-            if cell is not None:
-                x, y = cell
-                kinds.append(protocol.kind_place(item_id, x, y))
-                self.tried_cells.add((item_id, x, y))
-                notes.append("[E] 放置 %s@(%d,%d)" % (_item_name_by_id(rules, item_id), x, y))
-            elif item_id not in self.place_warned:
-                self.place_warned.add(item_id)
-                notes.append("[E] 找不到 %s 的合法位置" % _item_name_by_id(rules, item_id))
+        for item_id in list(self.place_wait):
+            if item_id not in pending:
+                del self.place_wait[item_id]
         for item_id in list(self.place_warned):
             if item_id not in pending:
                 self.place_warned.discard(item_id)
-        # 已不在待放置里的格子记忆清掉（同名重建时不至于只剩旧格子）
+                self.place_none.pop(item_id, None)
         if not pending:
             self.tried_cells.clear()
+        extra_rects = []
+        for item_id in pending:
+            wait = self.place_wait.get(item_id)
+            if wait is not None:
+                wx, wy, sent = wait
+                if tick - sent <= PLACE_TIMEOUT_TICKS:
+                    continue  # 还在等引擎确认这一格
+                # 超时仍未生效：这一格算失败，换下一格
+                self.tried_cells.add((item_id, wx, wy))
+                del self.place_wait[item_id]
+            last_none = self.place_none.get(item_id)
+            if last_none is not None and tick - last_none < EXEC_EVERY:
+                continue  # 刚才扫过全图没找到，别每帧重扫
+            cell = find_place_cell(
+                obs, rules, layers, item_id, self.tried_cells, extra_rects
+            )
+            if cell is not None:
+                x, y = cell
+                kinds.append(protocol.kind_place(item_id, x, y))
+                self.place_wait[item_id] = (x, y, tick)
+                self.place_none.pop(item_id, None)
+                nm = _item_name_by_id(rules, item_id)
+                notes.append("[E] 放置 %s@(%d,%d)" % (nm, x, y))
+                fp = rules.get(nm, {}).get("footprint", [1, 1])
+                extra_rects.append((x, y, int(fp[0]), int(fp[1])))
+            else:
+                self.place_none[item_id] = tick
+                if item_id not in self.place_warned:
+                    self.place_warned.add(item_id)
+                    notes.append("[E] 找不到 %s 的合法位置" % _item_name_by_id(rules, item_id))
 
         # ③ 建造队列派发（沿用 PlanQueue：槽空 + 钱够）
         if conyard_done and self.intent is not None:
@@ -403,7 +467,6 @@ class Executor:
                 kinds.append(kind)
 
         # ④ 周期调度（经济/出兵/部队）
-        tick = obs["tick"]
         if tick - self.last_exec_tick >= EXEC_EVERY:
             self.last_exec_tick = tick
             ek, en = self._economy(obs, own)
@@ -452,19 +515,13 @@ class Executor:
                 if e.get("constructing") is not None:
                     continue
                 nm = name_of(e)
-                r = rules.get(nm, {}) if nm else {}
-                cat = r.get("category")
-                if cat == "infantry":
-                    cur["infantry"] += 1
-                elif cat == "vehicle" and not r.get("mine_ore"):
-                    cur["vehicle"] += 1
+                if is_combat_unit(nm, rules):
+                    cur[rules[nm]["category"]] += 1
             q_counts = {"infantry": 0, "vehicle": 0}
             for q in queues:
                 nm = _item_name_by_id(rules, q.get("item"))
-                r = rules.get(nm, {}) if nm else {}
-                cat = r.get("category")
-                if cat in q_counts and not r.get("mine_ore"):
-                    q_counts[cat] += 1
+                if is_combat_unit(nm, rules):
+                    q_counts[rules[nm]["category"]] += 1
             best = None
             for cat in ("infantry", "vehicle"):
                 if cat not in desired:
@@ -478,7 +535,7 @@ class Executor:
                     (
                         n
                         for n in sorted(rules, key=lambda k: rules[k]["id"])
-                        if rules[n].get("category") == cat and not rules[n].get("mine_ore")
+                        if is_combat_unit(n, rules) and rules[n].get("category") == cat
                     ),
                     None,
                 )
@@ -564,15 +621,26 @@ def threat_score(name, rules):
     return int(w.get("damage", 0)) * 1000 // cd
 
 
+def is_combat_unit(name, rules):
+    """可作战单位：infantry/vehicle，且排除矿车、基地车（MCV）与任何建造手段。"""
+    r = rules.get(name, {}) if name else {}
+    if r.get("category") not in ("infantry", "vehicle"):
+        return False
+    return not (
+        r.get("mine_ore")
+        or r.get("can_deploy")
+        or r.get("produces_conyard")
+        or r.get("is_conyard")
+    )
+
+
 def core_units(obs, rules):
-    """己方作战单位：infantry / vehicle 且不是矿车、不在施工。"""
+    """己方作战单位：is_combat_unit 且不在施工（MCV / 矿车不算）。"""
     out = []
     for e in obs.get("entities", []):
         if e["owner"] != obs["you"] or e.get("constructing") is not None:
             continue
-        nm = _item_name_by_id(rules, e["kind"])
-        r = rules.get(nm, {}) if nm else {}
-        if r.get("category") in ("infantry", "vehicle") and not r.get("mine_ore"):
+        if is_combat_unit(_item_name_by_id(rules, e["kind"]), rules):
             out.append(e)
     return out
 
@@ -773,6 +841,7 @@ def run_hybrid(args):
 
     fail = 0
     last_tick = -1
+    history = []
     key = protocol.api_key_from_env()
     cadence = float(args.cadence)
     timeout = float(getattr(args, "timeout", 60.0))
@@ -781,10 +850,10 @@ def run_hybrid(args):
     while not link.closed:
         started = time.time()
         obs = link.snapshot()
-        delay = cadence
+        wait_backoff = None
         if obs is not None and obs["tick"] != last_tick:
             last_tick = obs["tick"]
-            digest = commander.build_digest(obs, rules, layers["walk"], [], (w, h), plan)
+            digest = commander.build_digest(obs, rules, layers["walk"], history, (w, h), plan)
             cur = "\n\n== 当前生效的意图 ==\n" + (
                 _intent_to_json(ex.intent) if ex.intent is not None else "（无）"
             )
@@ -804,22 +873,40 @@ def run_hybrid(args):
             )
             elapsed = time.time() - started_call
             if err:
+                # 传输/超时：计入退避，继续执行上一份意图
                 fail += 1
-                delay = backoff_delay(fail)
+                wait_backoff = backoff_delay(fail)
                 commander.safe_print(
                     "[I] 模型超时/无响应：%s（继续执行上一份意图）" % err
                 )
+                history = push_history(history, "上一轮请求失败：%s" % err[:120])
                 commander._log(
                     args.log,
                     "== tick %d ==\nERR %s\nPROMPT\n%s\n"
                     % (last_tick, err, digest[:4000]),
                 )
             else:
-                intent, errs = parse_intent(content, rules, (w, h))
-                if intent is None:
-                    # schema 不合法：按正常节奏重跑，不进入退避
+                intent, errs, kind = classify_content(content, rules, (w, h))
+                if kind == "parse":
+                    # 不是 JSON：同样算失败、进入退避
+                    fail += 1
+                    wait_backoff = backoff_delay(fail)
+                    commander.safe_print(
+                        "[I] 模型没有返回 JSON：%s（继续执行上一份意图）" % errs[0]
+                    )
+                    history = push_history(history, "上一轮没有 JSON：%s" % errs[0][:120])
+                    commander._log(
+                        args.log,
+                        "== tick %d ==\nRESPONSE\n%s\nINTENT_PARSE_ERROR %s\n"
+                        % (last_tick, content[:4000], errs),
+                    )
+                elif kind == "schema":
+                    # JSON 能解析但结构不合法：正常 cadence 重跑，错误回喂下一轮
                     commander.safe_print(
                         "[I] 意图不合法：%s（继续执行上一份意图）" % errs[0]
+                    )
+                    history = push_history(
+                        history, "上一轮意图不合法：%s" % "；".join(errs[:3])
                     )
                     commander._log(
                         args.log,
@@ -828,8 +915,14 @@ def run_hybrid(args):
                     )
                 else:
                     fail = 0
+                    tick_hz = max(1, int(hs.get("tick_hz", 20)))
+                    tick_tag = "[T=%d %ds] " % (last_tick, last_tick // tick_hz)
                     for n in ex.apply_intent(intent):
-                        commander.safe_print(n)
+                        # 带 tick 前缀：面板与 --report 都能按 [T=…] 定位这一轮
+                        commander.safe_print(tick_tag + n)
+                    history = push_history(
+                        history, "上一轮意图已生效：%s" % intent_summary(intent)
+                    )
                     commander._log(
                         args.log,
                         "== tick %d ==\nPROMPT\n%s\nRESPONSE\n%s\nINTENT (%s) %s\n"
@@ -845,7 +938,7 @@ def run_hybrid(args):
             if not commander.stdout_ok():
                 link.closed = True
                 break
-        time.sleep(max(0.05, delay - (time.time() - started)))
+        time.sleep(next_wait(cadence, time.time() - started, wait_backoff))
 
     commander.safe_print("[I] 对端关闭，正常收尾")
     try:
@@ -1064,6 +1157,112 @@ def selftest():
     assert not [x for x in k if "Attack" in x or "Move" in x], k
     k, _ = exd.tick(obs_of(280, [u(1, 2, 5, 5), u(2, 8, 15, 15)]))  # 离集结点远 → 集结
     assert [x for x in k if "Move" in x] == [{"Move": {"units": [2], "to": {"x": 9, "y": 9}}}], k
+
+    # ---- Fix pass #1: MCV 不是作战单位/不能当坦克训 ----
+    assert is_combat_unit("vehicle", rules) is True
+    assert is_combat_unit("infantry", rules) is True
+    assert is_combat_unit("mcv", rules) is False
+    assert is_combat_unit("miner", rules) is False
+    assert is_combat_unit("conyard", rules) is False
+    assert [e["id"] for e in core_units(obs_of(200, [u(1, 1, 3, 3), u(2, 9, 5, 5), u(3, 8, 6, 6)]), rules)] == [2, 3]
+
+    exv = Executor(rules, lay20, commander.PlanQueue())
+    exv.apply_intent(Intent(miner_target=0, train={"vehicle": 1}, army_target=1))
+    kv, _ = exv.tick(obs_of(200, [u(1, 2, 5, 5), u(2, 7, 8, 5)]))  # 建造厂 + 车厂
+    trains = [k["Train"]["item"] for k in kv if "Train" in k]
+    assert trains == [9], trains  # vehicle（坦克）id=9，不是 mcv(1)
+    # MCV 在场时：不计入 cur["vehicle"]（否则 army_target=1 会认为已达标不出兵）
+    kv, _ = exv.tick(obs_of(240, [u(1, 2, 5, 5), u(2, 7, 8, 5), u(3, 1, 9, 9)]))
+    trains = [k["Train"]["item"] for k in kv if "Train" in k]
+    assert trains == [9], trains
+    # 敌军 MCV 不算高威胁：威胁分 0
+    assert threat_score("mcv", rules) == 0
+
+    # ---- Fix pass #2/#3/#4: 退避不被耗时抵扣 / 非 JSON 归类 / 错误回喂 ----
+    assert next_wait(5, 60.0, 2) == 2.0
+    assert next_wait(5, 1.0, None) == 4.0
+    assert next_wait(5, 9.0, None) == 0.05
+    it, errs, kind = classify_content("not json at all", rules, (96, 96))
+    assert it is None and kind == "parse", (kind, errs)
+    it, errs, kind = classify_content("", rules, (96, 96))
+    assert it is None and kind == "parse"
+    it, errs, kind = classify_content('{"unknown":1}', rules, (96, 96))
+    assert it is None and kind == "schema" and "未知字段" in errs[0], errs
+    it, errs, kind = classify_content(good, rules, (96, 96))
+    assert kind == "ok" and it is not None and errs == []
+    h = push_history(["a", "b", "c"], "d")
+    assert h == ["b", "c", "d"], h
+    d_h = commander.build_digest(
+        obs_of(200, [ent(1, 2, 3, 3)]),
+        rules,
+        _layer8()["walk"],
+        ["上一轮意图不合法：未知字段：foo"],
+        (8, 8),
+    )
+    assert "上一轮" in d_h and "未知字段：foo" in d_h, d_h[-300:]
+
+    # ---- Fix pass #5: Executor 并发安全（基础冒烟） ----
+    import threading as _th
+
+    exc = Executor(rules, lay20, commander.PlanQueue())
+    errs_box = []
+
+    def _writer():
+        try:
+            for i in range(300):
+                exc.apply_intent(
+                    Intent(build_order=["power_plant"] if i % 2 else ["barracks"])
+                )
+        except Exception as e:  # noqa: BLE001
+            errs_box.append(e)
+
+    def _reader():
+        try:
+            o = obs_of(200, [u(1, 2, 5, 5), u(2, 8, 8, 8), u(3, 7, 9, 5)])
+            for i in range(300):
+                o2 = dict(o)
+                o2["tick"] = 200 + i
+                exc.tick(o2)
+        except Exception as e:  # noqa: BLE001
+            errs_box.append(e)
+
+    th1 = _th.Thread(target=_writer)
+    th2 = _th.Thread(target=_reader)
+    th1.start()
+    th2.start()
+    th1.join()
+    th2.join()
+    assert errs_box == [], errs_box
+    assert all(n in ("power_plant", "barracks") for n in exc.plan.snapshot())
+
+    # ---- Fix pass #6: 放置等待确认 / 超时换格 / 同帧多栋不重叠 ----
+    ex6 = Executor(rules, lay, commander.PlanQueue())
+    p1 = obs_of(100, [ent(7, 2, 3, 3)], pending=[3])
+    k1, _ = ex6.tick(p1)
+    pk1 = [k for k in k1 if "Place" in k]
+    assert pk1
+    a1 = (pk1[0]["Place"]["at"]["x"], pk1[0]["Place"]["at"]["y"])
+    p2 = obs_of(105, [ent(7, 2, 3, 3)], pending=[3])
+    assert not [k for k in ex6.tick(p2)[0] if "Place" in k], "等待确认期间不得重发 Place"
+    p3 = obs_of(121, [ent(7, 2, 3, 3)], pending=[3])
+    k3, _ = ex6.tick(p3)
+    pk3 = [k for k in k3 if "Place" in k]
+    assert pk3 and (pk3[0]["Place"]["at"]["x"], pk3[0]["Place"]["at"]["y"]) != a1, pk3
+
+    ex7 = Executor(rules, lay, commander.PlanQueue())
+    p_two = obs_of(100, [ent(7, 2, 3, 3)], pending=[3, 4])
+    kt, _ = ex7.tick(p_two)
+    rects = []
+    for k in kt:
+        if "Place" in k:
+            at = k["Place"]["at"]
+            itid = k["Place"]["item"]
+            nm = _item_name_by_id(rules, itid)
+            fp = rules[nm]["footprint"]
+            rects.append((at["x"], at["y"], int(fp[0]), int(fp[1])))
+    assert len(rects) == 2, rects
+    (ax, ay, aw, ah), (bx, by, bw, bh) = rects
+    assert not (ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah), rects
 
     # ---- Task 6: 指挥模式手册 ----
     sysmsg = render_system_hybrid(rules)

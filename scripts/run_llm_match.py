@@ -15,6 +15,7 @@
 """
 
 import argparse
+import json
 import pathlib
 import re
 import socket
@@ -45,6 +46,26 @@ def wait_port(port, timeout=30.0):
         except OSError:
             time.sleep(0.05)
     return False
+
+
+def kinds_for_seat(log_path, seat=1):
+    """从对局日志（ndjson）里读出某席位真发出去的指令种类名。"""
+    names = []
+    try:
+        with open(log_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                for c in rec.get("cmds", []) or []:
+                    if c.get("player") == seat:
+                        k = c.get("kind")
+                        if isinstance(k, dict) and len(k) == 1:
+                            names.append(next(iter(k)))
+    except OSError:
+        pass
+    return names
 
 
 def pump(proc, sink, tag):
@@ -163,21 +184,23 @@ def run_one(seed, args, base_url, model, tag):
     joined_host = "\n".join(host_lines)
     joined_bot = "\n".join(bot_lines)
     kicked = "踢" in joined_host or "踢" in joined_bot
-    # 「请求模型…」是进度行，不算一轮决策。
+    # 「请求模型…」是进度行，不算一轮决策。两种模式每轮都有一行带 `[T=…]` 的输出
+    # （全权 = 状态行，指挥 = `[T=… ] [I] 造 …`）。
     commands = [
         ln
         for ln in bot_lines
-        if re.match(r"\[T=\d+", ln.strip()) and "请求模型" not in ln
+        if re.search(r"\[T=\d+", ln) and "请求模型" not in ln
     ]
-    if args.mode == "hybrid":
-        # 指挥模式每轮输出一行 `[I] 造 …`（意图摘要）
-        commands = [ln for ln in bot_lines if ln.strip().startswith("[I] 造 ")]
     built = any("造" in ln for ln in commands)
     placed = any("放置" in ln for ln in commands)
     # 计划队列自动派发（`[P]` 行）——证明 Bot 不用等模型下一轮就会发 Build
     dispatched = any(ln.strip().startswith("[P] ") for ln in bot_lines)
-    has_intent = any(ln.strip().startswith("[I] 造 ") for ln in bot_lines)
+    has_intent = any("[I] 造" in ln for ln in bot_lines)
     has_exec = any(ln.strip().startswith("[E] ") for ln in bot_lines)
+    # 直接看对局日志里席位 1 真发出去的指令种类（不靠文本猜）
+    kinds_seat1 = kinds_for_seat(log, seat=1)
+    need_kinds = {"Deploy", "Build", "Place", "Mine", "Train", "Move"}
+    have_kinds = need_kinds <= set(kinds_seat1)
     ticks = 0
     m = re.search(r"ticks: (\d+)", joined_host)
     if m:
@@ -191,6 +214,7 @@ def run_one(seed, args, base_url, model, tag):
             and has_intent
             and has_exec
             and (dispatched or not args.mock)
+            and (have_kinds or not args.mock)
             and ticks > 200
             and log_ok
             and host.returncode == 0
@@ -213,7 +237,7 @@ def run_one(seed, args, base_url, model, tag):
         "why": ""
         if ok
         else (
-            "kicked=%s crashed=%s rounds=%d built=%s placed=%s dispatched=%s intent=%s exec=%s ticks=%d log_ok=%s host_rc=%s"
+            "kicked=%s crashed=%s rounds=%d built=%s placed=%s dispatched=%s intent=%s exec=%s kinds=%s ticks=%d log_ok=%s host_rc=%s"
             % (
                 kicked,
                 crashed,
@@ -223,6 +247,7 @@ def run_one(seed, args, base_url, model, tag):
                 dispatched,
                 has_intent,
                 has_exec,
+                sorted(set(kinds_seat1)),
                 ticks,
                 log_ok,
                 host.returncode,
@@ -254,19 +279,20 @@ def report(bot_lines):
     idle = 0
     rounds = 0
     for line in bot_lines:
-        m = re.match(r"\[T=(\d+)[^\]]*\]\s*(.*)", line.strip())
+        s = line.strip()
+        if "请求模型" in s:
+            continue
+        m = re.search(r"\[T=(\d+)", s)
         if not m:
             continue
         rounds += 1
         tick = int(m.group(1))
-        text = m.group(2)
+        text = s[m.end():]
         for name in MILESTONES:
             if name in text and name not in first:
                 first[name] = tick
-        if "攻击" in text and first_attack is None:
+        if ("攻击" in text or "进攻" in text) and first_attack is None:
             first_attack = tick
-        if "请求模型" in text:
-            continue
         if "本轮不动" in text:
             idle += 1
     return first, first_attack, idle, rounds
@@ -301,8 +327,9 @@ def main():
         if args.mode == "hybrid":
             # 指挥模式：固定一份意图 JSON（电厂+精炼排队、步兵配比、守家）
             hybrid_intent = (
-                '{"reasoning":"mock","build_order":["power_plant","refinery"],'
-                '"miner_target":2,"train":{"infantry":1},"army_target":2,"stance":"defend"}'
+                '{"reasoning":"mock","build_order":["power_plant","barracks","war_factory"],'
+                '"miner_target":1,"train":{"infantry":1},"army_target":1,'
+                '"stance":"attack","attack_target":"NE"}'
             )
 
             def mock_body(n):
@@ -330,7 +357,7 @@ def main():
     fail = 0
     try:
         for seed in args.seeds:
-            tag = "mock" if args.mock else "live"
+            tag = ("mock" if args.mock else "live") + "-" + args.mode
             res = run_one(seed, args, base_url, model, tag)
             status = "OK" if res["ok"] else "FAIL"
             print("[%s] seed=%d %s" % (tag, seed, status))
