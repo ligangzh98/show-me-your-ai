@@ -307,7 +307,7 @@ fn tick_miner(world: &mut WorldState, rules: &Ruleset, id: EntityId) {
                         .items
                         .get(&e.kind)
                         .filter(|d| d.is_refinery)
-                        .map(|_| (rid, cell_at(e.pos_x, e.pos_y)))
+                        .map(|d| (rid, entry_cell(e, d, &world.map)))
                 })
             });
             match refinery_cell {
@@ -417,10 +417,11 @@ fn select_refinery(
         if e.owner != owner {
             continue;
         }
-        if !rules.items.get(&e.kind).map_or(false, |d| d.is_refinery) {
+        let Some(def) = rules.items.get(&e.kind) else { continue };
+        if !def.is_refinery {
             continue;
         }
-        let cell = cell_at(e.pos_x, e.pos_y);
+        let cell = entry_cell(e, def, &world.map);
         let d = grid_dist(from.x, from.y, cell.x, cell.y);
         candidates.push((d, e.id, cell));
     }
@@ -432,6 +433,36 @@ fn select_refinery(
         .find(|(_, cell)| {
             find_path_blocked(&world.map, from.clone(), cell.clone(), &blocked).is_some()
         })
+}
+
+/// 建筑「卸货入口格」：占地矩形内**最靠近地图中心**的格（×2 比较避免浮点）。
+/// 用锚点左上角格会导致 3×2 精炼厂在镜像地图上距离/寻路差 1–2 格（一侧贴矿、
+/// 一侧远矿 → 明显经济座位优势）；取靠中心的入口格在点对称地图上互为镜像。
+/// `map.w`/`map.h` 为 0 的夹具退化为锚点格。
+fn entry_cell(e: &crate::state::Entity, def: &ItemDef, map: &crate::state::MapState) -> GridPos {
+    let x0 = grid_of(e.pos_x.0);
+    let y0 = grid_of(e.pos_y.0);
+    let fw = def.footprint.0.max(1) as i32;
+    let fh = def.footprint.1.max(1) as i32;
+    if map.w == 0 || map.h == 0 {
+        return GridPos { x: x0, y: y0 };
+    }
+    let cx2 = i64::from(map.w) - 1;
+    let cy2 = i64::from(map.h) - 1;
+    let pick = |base: i32, len: i32, c2: i64| -> i32 {
+        let mut best = base;
+        let mut best_d = i64::MAX;
+        for off in 0..len {
+            let v = base + off;
+            let d = (2 * i64::from(v) - c2).abs();
+            if d < best_d {
+                best_d = d;
+                best = v;
+            }
+        }
+        best
+    };
+    GridPos { x: pick(x0, fw, cx2), y: pick(y0, fh, cy2) }
 }
 
 /// 实体定点坐标 → 锚点格（占地矩形左上角格，与 [`crate::map`] / [`crate::deploy`] 同源）。

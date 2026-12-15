@@ -164,6 +164,15 @@ impl AiLevel {
     }
 }
 
+/// 条目占地（与 `data/factions/first.toml` 对应；放置候选排序/居中用）。
+fn footprint_of(item: ItemId) -> (i32, i32) {
+    match item {
+        CONYARD | REFINERY | WAR_FACTORY => (3, 2),
+        MCV | POWER_PLANT | BARRACKS => (2, 2),
+        _ => (1, 1),
+    }
+}
+
 /// 矿车造价（`first.toml`）。
 const MINER_COST: i64 = 1400;
 /// 步兵 / 载具造价（`first.toml`）。
@@ -536,7 +545,7 @@ impl OfficialBot {
                     || obs.tick >= st.ready_est)
                     && obs.tick >= st.next_action
                 {
-                    let at = self.next_cell(self.base_anchor(obs));
+                    let at = self.next_cell(self.base_anchor(obs), item);
                     out.push(self.cmd(obs.tick, CommandKind::Place { item, at }));
                     st.place_attempts += 1;
                     st.next_action = obs.tick + PLACE_EVERY;
@@ -795,34 +804,84 @@ impl OfficialBot {
             .unwrap_or((0, 0))
     }
 
-    /// 放置候选格：锚点周围 [-6..=6] 步长 3 的 24 格确定性序列（间距 3 ≥ 最大
-    /// footprint 3×2），按曼哈顿距离、(y, x) 字典序稳定排序，游标循环。
+    /// 放置候选格：以建造厂**中心**为原点、按建筑占地中心偏移生成对称候选
+    /// 网格（不同 footprint 宽度导致锚点偏移不齐，不能直接对锚点套同一偏移），
+    /// 按「建筑中心到地图中心距离」排序；平局用朝向地图中心的归一化偏移
+    /// `(oy, ox)` 决胜——点对称/左右镜像地图上两侧会选出互为镜像的候选。
     /// 地形/占地非法的格由引擎拒绝（保留待放条目），换格重试即收敛。
-    fn next_cell(&mut self, (ax, ay): (i32, i32)) -> GridPos {
-        // 2 格步长铺满 ±6（49 个候选）：5 席基地要放 5 栋建筑，±3/±6 的
-        // 24 个稀疏候选容易全部撞在一起，精炼/车厂会永远放不下。
-        let mut cells = Vec::with_capacity(49);
-        for dy in -3i32..=3 {
-            for dx in -3i32..=3 {
-                if dx == 0 && dy == 0 {
+    fn next_cell(&mut self, (ax, ay): (i32, i32), item: ItemId) -> GridPos {
+        let (fw, fh) = footprint_of(item);
+        let (cw, ch) = footprint_of(CONYARD);
+        if self.map_w == 0 || self.map_h == 0 {
+            // 地图尺寸未知的夹具退化：锚点周围 ±6 步长 2 的候选。
+            let mut cells: Vec<(i32, i32)> = Vec::new();
+            for dy in -3i32..=3 {
+                for dx in -3i32..=3 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    cells.push((ax + dx * 2, ay + dy * 2));
+                }
+            }
+            cells.sort_by_key(|&(x, y)| ((x - ax).abs() + (y - ay).abs(), y, x));
+            let (x, y) = cells[self.cell_cursor % cells.len()];
+            self.cell_cursor += 1;
+            return GridPos { x, y };
+        }
+        let bcx2 = 2 * i64::from(ax) + i64::from(cw);
+        let bcy2 = 2 * i64::from(ay) + i64::from(ch);
+        let w = i64::from(self.map_w);
+        let h = i64::from(self.map_h);
+        // 候选中心相对建造厂中心的偏移（×2 坐标）：奇偶性与 footprint 宽度差一致，
+        // 范围对称（±16 / ±15），保证镜像格总是成对出现。
+        let offs = |diff: i64| -> Vec<i64> {
+            let p = diff.rem_euclid(2);
+            let hi = if p == 0 { 16 } else { 15 };
+            let mut v = Vec::new();
+            let mut d = -hi;
+            while d <= hi {
+                v.push(d);
+                d += 2;
+            }
+            v
+        };
+        let x_offs = offs(i64::from(fw - cw));
+        let y_offs = offs(i64::from(fh - ch));
+        let mut cells: Vec<(i32, i32, i64, i64)> = Vec::new();
+        for &oy in &y_offs {
+            for &ox in &x_offs {
+                // 由「目标中心 = 建造厂中心 + 偏移」反推锚点。
+                let cx2 = bcx2 + ox;
+                let cy2 = bcy2 + oy;
+                let nx = (cx2 - i64::from(fw)).div_euclid(2);
+                let ny = (cy2 - i64::from(fh)).div_euclid(2);
+                if nx < 0 || ny < 0 || nx + i64::from(fw) > w || ny + i64::from(fh) > h {
                     continue;
                 }
-                cells.push((ax + dx * 2, ay + dy * 2));
+                // 排除与己方建造厂重叠的格。
+                let overlap = nx < i64::from(ax) + i64::from(cw)
+                    && nx + i64::from(fw) > i64::from(ax)
+                    && ny < i64::from(ay) + i64::from(ch)
+                    && ny + i64::from(fh) > i64::from(ay);
+                if overlap {
+                    continue;
+                }
+                cells.push((nx as i32, ny as i32, ox, oy));
             }
         }
-        if self.map_w > 0 && self.map_h > 0 {
-            // 两家 AI 都往地图中心方向扩建：点对称地图上布局镜像，
-            // 不再出现「一方往中心、一方往地图边缘」的座位偏差。
-            let (w, h) = (i64::from(self.map_w), i64::from(self.map_h));
-            cells.sort_by_key(|&(x, y)| {
-                let mx = 2 * i64::from(x) - (w - 1);
-                let my = 2 * i64::from(y) - (h - 1);
-                (mx * mx + my * my, y, x)
-            });
-        } else {
-            cells.sort_by_key(|&(x, y)| ((x - ax).abs() + (y - ay).abs(), y, x));
+        if cells.is_empty() {
+            return GridPos { x: ax, y: ay };
         }
-        let (x, y) = cells[self.cell_cursor % cells.len()];
+        let sx = if w >= bcx2 { 1 } else { -1 };
+        let sy = if h >= bcy2 { 1 } else { -1 };
+        cells.sort_by_key(|&(x, y, ox, oy)| {
+            let cx2 = 2 * i64::from(x) + i64::from(fw);
+            let cy2 = 2 * i64::from(y) + i64::from(fh);
+            let mx = cx2 - w;
+            let my = cy2 - h;
+            (mx * mx + my * my, oy * sy, ox * sx)
+        });
+        let (x, y, _, _) = cells[self.cell_cursor % cells.len()];
         self.cell_cursor += 1;
         GridPos { x, y }
     }

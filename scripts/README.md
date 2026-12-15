@@ -81,6 +81,10 @@ python3 scripts/run_multi_matches.py --seeds 141 142 --speed 0 --jobs 2
 | `--speed` | `20` | 实时倍速；`0` = `--fast` 不限速 |
 | `--level` | `weak` | 两边官方 AI 等级：`rookie/weak/medium/master` |
 | `--level0` / `--level1` | — | 分别覆盖两席等级（跨档对比） |
+| `--levels` | — | 逐席位等级 CSV（如 `rookie,weak,medium,master,weak`） |
+| `--players` | 2 | 席位数 2–5（缺省由 `--mode` 推断） |
+| `--mode` | 按席位数 | `ffa` / `1v1` / `1v2` / `1v3` / `1v4` |
+| `--teams` | — | 自定义队伍 CSV（覆盖 `--mode` 推导） |
 | `--opponent` | `official` | 席位 1 用 `official` 或 `python` |
 | `--tag` | `batch` | 输出目录前缀 |
 | `--out-dir` | `out/analysis` | 输出根目录 |
@@ -157,14 +161,19 @@ python3 scripts/spectate.py \
 
 > 旁观席位号必须 >= 对局席位数（默认 `--slot 99`）；只读，不能发指令。
 
-## 多席位（2–5）/ 1v4
+## 多席位（2–5）/ 1v1–1v4 / FFA
 
 ```bash
-# 5 席自由混战（默认 arena_128_5p）
+# 1v1 / 1v2 / 1v3 / 1v4（席位 0 对 N 个结盟 AI）
+python3 scripts/run_multi_matches.py --mode 1v1 --seeds 1 --jobs 1 --speed 20
+python3 scripts/run_multi_matches.py --mode 1v2 --seeds 1 --jobs 1 --speed 20
+python3 scripts/run_multi_matches.py --mode 1v3 --seeds 1 --jobs 1 --speed 20
+python3 scripts/run_multi_matches.py --mode 1v4 --seeds 1 --jobs 1 --speed 20
+# 5 席自由混战（默认 arena_128_5p；3/4 席地图为 arena_128_3p/4p）
 python3 scripts/run_multi_matches.py --players 5 --mode ffa --seeds 1 2 3 --jobs 3 --speed 20
-# 1v4：席位 0 是「真人位」（用官方 Bot 代打做端到端），1–4 同队
-python3 scripts/run_multi_matches.py --players 5 --mode 1v4 --seeds 1 --jobs 1 --speed 20
-# 旧 1v1 不变
+# 逐席位难度（所有机器人 NPC 混战）
+python3 scripts/run_multi_matches.py --players 5 --mode ffa --levels rookie,weak,medium,master,weak --seeds 1 --jobs 1 --speed 20
+# 旧 1v1 写法不变
 python3 scripts/run_multi_matches.py --players 2 --seeds 1 --jobs 1 --speed 20
 ```
 

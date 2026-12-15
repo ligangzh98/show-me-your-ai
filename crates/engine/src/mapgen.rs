@@ -16,7 +16,7 @@ use crate::ruleset::Ruleset;
 
 /// 生成器版本：改动算法（噪声/阈值/矿田布局/出生点规则）必须 +1。
 /// 版本进入回放复现约定，升级 = 旧种子不再得到同一张图。
-pub const MAPGEN_VERSION: u32 = 2;
+pub const MAPGEN_VERSION: u32 = 3;
 
 /// 边框宽度（格）：不可走、不可建（渲染器视为水域边框）。
 const BORDER: i64 = 2;
@@ -39,7 +39,7 @@ pub struct MapGenParams {
     pub seed: u64,
     /// 初始实体条目（两席各 1 个，点对称放置；5 席图每席 1 个）。
     pub start_item: ItemId,
-    /// 席位数（2 = 旧点对称图；5 = 中心 + 四向中点，启发式公平）。
+    /// 席位数（2 = 旧点对称图；3–5 = 中心 + 环点，启发式公平）。
     pub players: u8,
 }
 
@@ -60,8 +60,8 @@ pub fn generate(p: &MapGenParams, rules: &Ruleset) -> Result<MapData, MapError> 
     for salt in 0..MAX_TRIES {
         let got = match p.players {
             2 => generate_two(p, rules, salt),
-            5 => generate_five(p, rules, salt),
-            n => Err(MapError::Parse(format!("mapgen: 不支持的席位数 {n}（仅 2/5）"))),
+            3..=5 => generate_arena(p, rules, salt),
+            n => Err(MapError::Parse(format!("mapgen: 不支持的席位数 {n}（仅 2..=5）"))),
         };
         match got {
             Ok(m) => return Ok(m),
@@ -128,9 +128,11 @@ fn generate_two(p: &MapGenParams, rules: &Ruleset, salt: u64) -> Result<MapData,
     Ok(map)
 }
 
-/// 5 席图：中心 + 四向中点附近各搜一个 15×15 净区；每席一块等量矿区；
+/// 3–5 席竞技场图：中心 + 环点附近各搜一个 16×16 净区；每席一块等量矿区；
 /// 地形沿用现有噪声（保留原有 180° 点对称；不额外做对称工程），靠净区/矿量/连通性保证启发式公平。
-fn generate_five(p: &MapGenParams, rules: &Ruleset, salt: u64) -> Result<MapData, MapError> {
+///
+/// 5 席：中心 + 上/右/下/左中点；4 席：中心 + 上方/右下/左下；3 席：中心 + 上/下。
+fn generate_arena(p: &MapGenParams, rules: &Ruleset, salt: u64) -> Result<MapData, MapError> {
     let (w, h) = (p.w as i64, p.h as i64);
     let n = (p.w * p.h) as usize;
     let (mut walk, mut build) = terrain(p.seed, salt, w, h);
@@ -139,43 +141,95 @@ fn generate_five(p: &MapGenParams, rules: &Ruleset, salt: u64) -> Result<MapData
         at: GridPos { x: 0, y: 0 },
     })?;
     let (fw, fh) = (i64::from(def.footprint.0), i64::from(def.footprint.1));
-
-    // 中心先，环点后：seat0 中心、seat1..4 环（上/右/下/左）。
-    let anchors = [
-        (w / 2, h / 2),
-        (w / 2, h / 4),
-        (3 * w / 4, h / 2),
-        (w / 2, 3 * h / 4),
-        (w / 4, h / 2),
-    ];
-    // 5 席基地需要放下建造厂 + 电厂 + 精炼 + 兵营 + 车厂：给 15×15 净区，
-    // 否则 AI 的摆放候选会撞到矿格/岩地，精炼厂永远放不下去（实测卡死建造序）。
-    let mut spawns = Vec::with_capacity(5);
-    for &(ax, ay) in &anchors {
-        let (sx, sy) = find_clear_near(&walk, &build, w, h, (ax, ay), fw, fh, 15)?;
-        spawns.push((sx, sy));
+    let (cx, cy) = (w / 2, h / 2);
+    let r = w.min(h) / 4;
+    // 上/下镜像对故意偏离中轴 4 格：2×2 MCV 落在偶数宽地图正中时是自镜像，
+    // 部署 3×2 建造厂会出现半格平局无法互为镜像；错开后可严格点对称。
+    let off = (r / 8).max(1);
+    let (anchors, dirs): (Vec<(i64, i64)>, Vec<(i64, i64)>) = match p.players {
+        3 => (
+            vec![(cx, cy), (cx - off, cy - r), (cx + off, cy + r)],
+            vec![(1, 0), (0, -1), (0, 1)],
+        ),
+        4 => {
+            let (dx, dy) = (r * 7 / 8, r / 2);
+            (
+                vec![
+                    (cx, cy),
+                    (cx, cy - r),
+                    (cx + dx, cy + dy),
+                    (cx - dx, cy + dy),
+                ],
+                vec![(1, 0), (0, -1), (1, 0), (-1, 0)],
+            )
+        }
+        _ => (
+            vec![
+                (cx, cy),
+                (cx - off, h / 4),
+                (3 * w / 4, cy),
+                (cx + off, 3 * h / 4),
+                (w / 4, cy),
+            ],
+            vec![(1, 0), (0, -1), (1, 0), (0, 1), (-1, 0)],
+        ),
+    };
+    // 多席基地需要放下建造厂 + 电厂 + 精炼 + 兵营 + 车厂：给 16×16 净区（偶数尺寸
+    // 在 2×2 MCV 锚点下镜像仍轴对称），否则 AI 的摆放候选会撞到矿格/岩地导致建造序卡死。
+    // 3/5 席是中心 + 镜像对：只搜半边，另一半按点对称镜像，保证两两公平；
+    // 4 席保持中心 + 三环（1v3 夹具，启发式布局）。
+    let mirrored = matches!(p.players, 3 | 5);
+    let search_n = match p.players {
+        3 => 2,
+        5 => 3,
+        _ => anchors.len(),
+    };
+    let mut spawns: Vec<(i64, i64)> = Vec::with_capacity(anchors.len());
+    for &(ax, ay) in anchors.iter().take(search_n) {
+        spawns.push(find_clear_near(&walk, &build, w, h, (ax, ay), fw, fh, 16)?);
+    }
+    let mirror = |(x, y): (i64, i64)| (w - fw - x, h - fh - y);
+    if p.players == 3 {
+        spawns.push(mirror(spawns[1]));
+    } else if p.players == 5 {
+        // seat1<->seat3（上/下）、seat2<->seat4（右/左）。
+        spawns.push(mirror(spawns[1]));
+        spawns.push(mirror(spawns[2]));
     }
 
-    // 每席一块半径 3 的等量矿：从出生点向外偏移 18 格，保证全圆在边框内且不压净区。
+    // 每席一块半径 3 的等量矿：从出生点向外偏移 16 格（统一距离，不因贴边
+    // 钳位出现「某席矿更近」的偏差）。3/5 席镜像对同样按点对称取矿心。
+    const ORE_OFFSET: i64 = 16;
+    let mut centers: Vec<(i64, i64)> = Vec::with_capacity(spawns.len());
+    if mirrored {
+        let n_half = spawns.len().div_ceil(2);
+        for i in 0..n_half {
+            let (sx, sy) = spawns[i];
+            let (dx, dy) = dirs[i];
+            let c = (sx + dx * ORE_OFFSET, sy + dy * ORE_OFFSET);
+            centers.push(c);
+            if centers.len() < spawns.len() && i > 0 {
+                centers.push((w - 1 - c.0, h - 1 - c.1));
+            }
+        }
+    } else {
+        for (i, &(sx, sy)) in spawns.iter().enumerate() {
+            let (dx, dy) = dirs[i];
+            centers.push((sx + dx * ORE_OFFSET, sy + dy * ORE_OFFSET));
+        }
+    }
     let mut ore = vec![0u32; n];
-    for (i, &(sx, sy)) in spawns.iter().enumerate() {
-        // 固定轴向**向外**偏：矿田离自己出生点比离其他席位更近（中心 +x）。
-        let (dx, dy) = match i {
-            0 => (1i64, 0i64),
-            1 => (0, -1),
-            2 => (1, 0),
-            3 => (0, 1),
-            _ => (-1, 0),
-        };
-        // 矿田离基地 18 格，避免压住 15×15 净区里 ±6 的摆放候选。
-        let cx = (sx + dx * 18).clamp(BORDER + 3, w - BORDER - 4);
-        let cy = (sy + dy * 18).clamp(BORDER + 3, h - BORDER - 4);
+    for (ox0, oy0) in centers {
+        // 钳位只作为越界兜底；正常应落在矿心合法区，否则重试本 salt 的布局。
+        if ox0 < BORDER + 3 || oy0 < BORDER + 3 || ox0 > w - BORDER - 4 || oy0 > h - BORDER - 4 {
+            return Err(MapError::Parse(format!("mapgen: {} 席矿田越界", p.players)));
+        }
         for oy in -3..=3i64 {
             for ox in -3..=3i64 {
                 if ox * ox + oy * oy > 9 {
                     continue;
                 }
-                let (x, y) = (cx + ox, cy + oy);
+                let (x, y) = (ox0 + ox, oy0 + oy);
                 let idx = (y * w + x) as usize;
                 ore[idx] = ORE_PER_CELL;
                 walk[idx] = 1;
@@ -186,23 +240,26 @@ fn generate_five(p: &MapGenParams, rules: &Ruleset, salt: u64) -> Result<MapData
 
     // 矿田刻完后重新校验基地净区（矿格 build=0，若钳位后压进净区必须重试）。
     for &(sx, sy) in &spawns {
-        for dy in -6..=8i64 {
-            for dx in -6..=8i64 {
+        for dy in -7..=8i64 {
+            for dx in -7..=8i64 {
                 let (x, y) = (sx + dx, sy + dy);
                 if x < 0 || y < 0 || x >= w || y >= h {
-                    return Err(MapError::Parse("mapgen: 5 席基地净区越界".to_string()));
+                    return Err(MapError::Parse(format!("mapgen: {} 席基地净区越界", p.players)));
                 }
                 let idx = (y * w + x) as usize;
                 if walk[idx] != 1 || build[idx] != 1 {
-                    return Err(MapError::Parse("mapgen: 5 席基地净区被矿/岩地占用".to_string()));
+                    return Err(MapError::Parse(format!(
+                        "mapgen: {} 席基地净区被矿/岩地占用",
+                        p.players
+                    )));
                 }
             }
         }
     }
 
-    // 5 个出生点两两连通（洪泛从 seat0 出发）。
+    // 所有出生点两两连通（洪泛从 seat0 出发）。
     if !all_connected(&walk, w, h, &spawns) {
-        return Err(MapError::Parse("mapgen: 5 席无法保证连通".to_string()));
+        return Err(MapError::Parse(format!("mapgen: {} 席无法保证连通", p.players)));
     }
 
     let map = MapData {

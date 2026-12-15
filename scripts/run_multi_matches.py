@@ -11,7 +11,9 @@
     python3 scripts/run_multi_matches.py --seeds 1 2 3 4 --jobs 4
     python3 scripts/run_multi_matches.py --seeds 11 12 --level medium
     python3 scripts/run_multi_matches.py --seeds 21 22 --level0 weak --level1 master
-    python3 scripts/run_multi_matches.py --seeds 31 --opponent python --speed 20
+    python3 scripts/run_multi_matches.py --mode 1v2 --seeds 31 32 --jobs 2
+    python3 scripts/run_multi_matches.py --players 5 --mode ffa --levels rookie,weak,medium,master,weak --seeds 41
+    python3 scripts/run_multi_matches.py --seeds 51 --opponent python --speed 20
 
 产物（默认 `out/analysis/<tag>_<seed>/`）：
     host.log / official0.log / official1.log / spectate.log
@@ -126,12 +128,12 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
     log = d / "match.ndjson"
     meta = d / "match.handshake.json"
     port = free_port()
-    if args.players == 2:
-        teams_csv = "0,1"
-    elif args.mode == "1v4":
-        teams_csv = "0,1,1,1,1"
+    if args.teams:
+        teams_csv = args.teams
+    elif args.mode == "ffa":
+        teams_csv = ",".join(str(i) for i in range(args.players))
     else:
-        teams_csv = "0,1,2,3,4"
+        teams_csv = "0," + ",".join(["1"] * (args.players - 1))
     host = spec = None
     bots: list[subprocess.Popen] = []
     handles = []
@@ -196,11 +198,14 @@ def run_one(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
                 ]
                 name = "python1.log"
             else:
-                level = (
-                    args.level0 if slot == 0 and args.level0
-                    else args.level1 if slot == 1 and args.level1
-                    else args.level
-                )
+                if args.levels:
+                    level = args.levels[slot]
+                else:
+                    level = (
+                        args.level0 if slot == 0 and args.level0
+                        else args.level1 if slot == 1 and args.level1
+                        else args.level
+                    )
                 cmd = [
                     str(BIN / "official"),
                     "--addr", "127.0.0.1:%d" % port,
@@ -258,10 +263,12 @@ def main() -> int:
     )
     ap.add_argument("--seeds", nargs="+", type=int, required=True, help="对局种子（每局一个）")
     ap.add_argument("--ticks", type=int, default=24000, help="宿主 tick 上限（默认 24000）")
-    ap.add_argument("--players", type=int, choices=(2, 5), default=2,
-                    help="席位数（2 或 5；5 默认用 arena_128_5p）")
-    ap.add_argument("--mode", choices=["ffa", "1v4"], default="ffa",
-                    help="5 席模式：自由混战 / 1v4（4 个 AI 同队）")
+    ap.add_argument("--players", type=int, choices=(2, 3, 4, 5), default=None,
+                    help="席位数（2–5；缺省由 --mode 推断，否则 2；5 默认 arena_128_5p）")
+    ap.add_argument("--mode", choices=["ffa", "1v1", "1v2", "1v3", "1v4"], default=None,
+                    help="对战模式：ffa 自由混战 / 1vN 席位 0 对 N 个结盟 AI（缺省 2 席为 1v1，其余 ffa）")
+    ap.add_argument("--teams", default="",
+                    help="自定义队伍 CSV（如 0,1,1）；给出时覆盖 --mode 推导")
     ap.add_argument("--map", default="", help="data/maps/<name>.toml 的 name（缺省按席位数选）")
     ap.add_argument("--tag", default="batch", help="输出目录前缀")
     ap.add_argument("--jobs", type=int, default=4, help="并发局数（默认 4）")
@@ -277,14 +284,45 @@ def main() -> int:
                     help="只覆盖席位 0 等级（跨档对比用）")
     ap.add_argument("--level1", choices=["rookie", "weak", "medium", "master"],
                     help="只覆盖席位 1 等级（跨档对比用）")
+    ap.add_argument("--levels", default="",
+                    help="逐席位等级 CSV（如 rookie,weak,medium,master,weak）；覆盖 --level/--level0/--level1")
     ap.add_argument("--out-dir", type=pathlib.Path, default=DEFAULT_OUT,
                     help="输出根目录（默认 out/analysis）")
     ap.add_argument("--stats", action="store_true", help="宿主打印每 tick p50/p95/max 耗时")
     ap.add_argument("--no-build", action="store_true", help="跳过 cargo build（假定已构建）")
     args = ap.parse_args()
 
+    mode_players = {"1v1": 2, "1v2": 3, "1v3": 4, "1v4": 5}
+    if args.mode is None:
+        args.mode = "1v1" if args.players in (None, 2) else "ffa"
+    if args.mode in mode_players:
+        expected = mode_players[args.mode]
+        if args.players is not None and args.players != expected:
+            print("--mode %s 需要 --players %d" % (args.mode, expected), file=sys.stderr)
+            return 2
+        args.players = expected
+    if args.players is None:
+        args.players = 2
+    if args.teams:
+        parts = [p for p in args.teams.replace(" ", "").split(",") if p != ""]
+        if len(parts) != args.players:
+            print("--teams 长度 %d 与 --players %d 不一致" % (len(parts), args.players),
+                  file=sys.stderr)
+            return 2
+    if args.levels:
+        args.levels = [p.strip() for p in args.levels.split(",") if p.strip()]
+        valid = {"rookie", "weak", "medium", "master"}
+        if len(args.levels) != args.players or any(x not in valid for x in args.levels):
+            print("--levels 须为 %d 个 rookie/weak/medium/master，得到 %r"
+                  % (args.players, args.levels), file=sys.stderr)
+            return 2
     if not args.map:
-        args.map = "arena_128_5p" if args.players == 5 else "field_96"
+        args.map = {
+            2: "field_96",
+            3: "arena_128_3p",
+            4: "arena_128_4p",
+            5: "arena_128_5p",
+        }[args.players]
     map_path = ROOT / "data" / "maps" / (args.map + ".toml")
     if not map_path.exists():
         print("地图不存在: %s" % map_path, file=sys.stderr)
@@ -314,11 +352,17 @@ def main() -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     map_size = read_map_size(map_path)
     jobs = max(1, min(args.jobs, len(args.seeds)))
-    print("[batch] seeds=%s jobs=%d players=%d mode=%s map=%s speed=%s level=%s%s" % (
-        args.seeds, jobs, args.players, args.mode, args.map,
+    level_desc = (
+        ",".join(args.levels) if args.levels
+        else args.level + (" (l0=%s l1=%s)" % (args.level0, args.level1)
+                           if args.level0 or args.level1 else "")
+    )
+    print("[batch] seeds=%s jobs=%d players=%d mode=%s teams=%s map=%s speed=%s level=%s" % (
+        args.seeds, jobs, args.players, args.mode,
+        args.teams or ("ffa" if args.mode == "ffa" else "0," + ",".join(["1"] * (args.players - 1))),
+        args.map,
         "fast" if args.speed <= 0 else ("%gx" % args.speed),
-        args.level, (" (l0=%s l1=%s)" % (args.level0, args.level1)
-                     if args.level0 or args.level1 else ""),
+        level_desc,
     ), flush=True)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:

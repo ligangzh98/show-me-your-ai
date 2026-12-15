@@ -38,7 +38,7 @@
 
 use std::fmt;
 
-use protocol::{EntityId, GridPos, ItemId, PlayerId, COORD_SCALE};
+use protocol::{EntityId, Fixed, GridPos, ItemId, PlayerId, COORD_SCALE};
 
 use crate::map::{can_place, MapData, PlaceError};
 use crate::ruleset::{BuildMethod, ItemDef, Ruleset};
@@ -180,21 +180,73 @@ pub fn apply_deploy(
     let target = conyard_target(rules).ok_or(CmdError::NoDeployTarget { id })?;
     // 地形/占地合法：新条目 footprint @ pos 左上角格须可建且无碰撞。
     // 自碰撞排除：把自身移出探针世界后调 Task 8 同源校验（只读探针，失败即整体拒绝）。
-    let at = GridPos {
+    let orig = GridPos {
         x: e.pos_x.0.div_euclid(COORD_SCALE) as i32,
         y: e.pos_y.0.div_euclid(COORD_SCALE) as i32,
     };
+    // 部署 2×2 MCV → 3×2 建造厂时宽度差 1 格：把建造厂尽量居中于 MCV，
+    // 平局朝地图中心偏半格（点对称/镜像地图上两侧部署结果保持镜像，避免
+    // 旧口径「统一向右多占一格」造成的座位优势）。首选格不可放时回退旧锚点。
+    let from_def = rules.items.get(&from_item);
+    let to_def = rules.items.get(&target);
+    let preferred = match (from_def, to_def) {
+        (Some(fd), Some(td)) => deploy_anchor(
+            map,
+            orig,
+            fd.footprint.0 as i32,
+            td.footprint.0 as i32,
+        ),
+        _ => orig,
+    };
     let mut probe = world.clone();
     probe.entities.remove(&id);
-    can_place(map, &probe, rules, target, at).map_err(CmdError::Placement)?;
+    let mut at = preferred;
+    if let Err(err) = can_place(map, &probe, rules, target, at) {
+        if at == orig {
+            return Err(CmdError::Placement(err));
+        }
+        at = orig;
+        can_place(map, &probe, rules, target, at).map_err(CmdError::Placement)?;
+    }
 
     // 原子转移：校验全过才动状态（唯一写点）——kind 翻转 + hp 钳制 + 部署态同一写点。
     let conyard_hp = rules.items.get(&target).map(|d| d.hp).unwrap_or(i64::MAX);
     let e = world.entities.get_mut(&id).expect("实体已存在");
     e.kind = target;
     e.hp = e.hp.min(conyard_hp);
+    e.pos_x = Fixed(at.x as i64 * COORD_SCALE);
+    e.pos_y = Fixed(at.y as i64 * COORD_SCALE);
     e.deploy = Some(DeployState::BuildingUnderConstruction { progress: 0, from_item });
     Ok(())
+}
+
+/// 部署锚点：目标占地宽度 `tw` 与源宽度 `sw` 不同（通常 3 vs 2）时，选
+/// 让新占地中心最接近旧中心的一侧；两侧偏移等距（`tw-sw` 为奇数）时朝地图
+/// 中心偏半格，保证点对称/左右镜像地图两侧结果互为镜像。
+fn deploy_anchor(map: &MapData, orig: GridPos, sw: i32, tw: i32) -> GridPos {
+    let diff = tw - sw;
+    if diff == 0 {
+        return orig;
+    }
+    let mut best: Option<(i64, i32)> = None;
+    // 候选：floor(diff/2) 与 ceil(diff/2) 两个偏移（含符号）。
+    let lo = diff.div_euclid(2);
+    let hi = diff - lo;
+    let map_center2 = i64::from(map.w); // 地图中心 ×2
+    for shift in [lo, hi] {
+        let nx = orig.x - shift;
+        let new_center2 = 2 * i64::from(nx) + i64::from(tw);
+        let d = (new_center2 - map_center2).abs();
+        let better = match best {
+            None => true,
+            Some((bd, _)) => d < bd,
+        };
+        if better {
+            best = Some((d, nx));
+        }
+    }
+    let nx = best.map(|(_, x)| x).unwrap_or(orig.x);
+    GridPos { x: nx, y: orig.y }
 }
 
 /// 边 3：建造厂（在建） --玩家取消（非致命中断）--> 可机动 MCV，**带当前血量回退**。

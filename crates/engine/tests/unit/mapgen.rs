@@ -186,8 +186,8 @@ fn all_connected(m: &MapData) -> bool {
 }
 
 #[test]
-fn test_mapgen_version_is_two() {
-    assert_eq!(engine::MAPGEN_VERSION, 2);
+fn test_mapgen_version_is_three() {
+    assert_eq!(engine::MAPGEN_VERSION, 3);
 }
 
 #[test]
@@ -226,15 +226,15 @@ fn test_mapgen_five_players_layout() {
     }
 }
 
-/// 15×15 基地净区 + AI 的 49 个 ±6 摆放候选（3×2）必须全部可建。
+/// 16×16 基地净区 + AI 的 ±6 摆放候选（3×2）必须全部可建（净区 [-7..=8]）。
 /// 这条测试是「5 席 AI 不会卡在精炼厂」的回归锁：clear 改回 5×5 会立刻失败。
 #[test]
 fn test_mapgen_five_pads_cover_ai_placement_candidates() {
     for seed in 1..=40u64 {
         let m = gen5(seed);
         for e in &m.initial {
-            for dy in -6..=8i32 {
-                for dx in -6..=8i32 {
+            for dy in -7..=8i32 {
+                for dx in -7..=8i32 {
                     let (x, y) = (e.at.x + dx, e.at.y + dy);
                     let idx = (y as usize) * m.w as usize + x as usize;
                     assert_eq!(m.walk[idx], 1, "基地净区不可走 seed={seed} ({x},{y})");
@@ -293,14 +293,69 @@ fn test_mapgen_five_players_equal_ore_per_seat() {
     }
 }
 
-#[test]
-fn test_mapgen_rejects_unsupported_player_count() {
-    let err = generate(
-        &MapGenParams { players: 3, ..Default::default() },
+fn gen_arena(seed: u64, players: u8) -> MapData {
+    generate(
+        &MapGenParams { w: 128, h: 128, seed, players, ..Default::default() },
         &rules(),
     )
-    .expect_err("3 席无内容，必须拒绝");
-    assert!(matches!(err, engine::MapError::Parse(_)), "应为 Parse，得到 {err:?}");
+    .unwrap_or_else(|e| panic!("生成 {players} 席图失败: {e}"))
+}
+
+#[test]
+fn test_mapgen_three_and_four_players_layout() {
+    for players in [3u8, 4] {
+        for seed in 1..=40u64 {
+            let m = gen_arena(seed, players);
+            engine::validate_map(&m, &rules()).unwrap_or_else(|e| panic!("{players} 席 seed={seed}: {e}"));
+            let owners: Vec<u8> = m.initial.iter().map(|e| e.owner).collect();
+            let expected: Vec<u8> = (0..players).collect();
+            assert_eq!(owners, expected, "{players} 席各 1 台 MCV seed={seed}");
+            for e in &m.initial {
+                for dy in -7..=8i32 {
+                    for dx in -7..=8i32 {
+                        let (x, y) = (e.at.x + dx, e.at.y + dy);
+                        let idx = (y as usize) * m.w as usize + x as usize;
+                        assert_eq!(m.walk[idx], 1, "{players} 席净区不可走 seed={seed} ({x},{y})");
+                        assert_eq!(m.build[idx], 1, "{players} 席净区不可建 seed={seed} ({x},{y})");
+                    }
+                }
+                let near = (0..m.h as i32).any(|y| (0..m.w as i32).any(|x| {
+                    m.ore[(y as usize) * m.w as usize + x as usize] > 0
+                        && (x - e.at.x).abs() + (y - e.at.y).abs() <= 24
+                }));
+                assert!(near, "{players} 席 {} 出生附近无矿 seed={seed}", e.owner);
+            }
+            assert!(all_connected(&m), "{players} 席不连通 seed={seed}");
+        }
+    }
+}
+
+#[test]
+fn test_committed_arena_3p_4p_match_generator() {
+    for (players, seed, file) in [
+        (3u8, 0x5EED_0003u64, "arena_128_3p.toml"),
+        (4u8, 0x5EED_0004u64, "arena_128_4p.toml"),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/maps")
+            .join(file);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读 {file}: {e}"));
+        let committed = MapData::from_toml(&text).expect("解析基准图");
+        let generated = gen_arena(seed, players);
+        assert_eq!(committed.hash(), generated.hash(), "{file} 与生成器不一致，需重跑 ignored writer");
+    }
+}
+
+#[test]
+fn test_mapgen_rejects_unsupported_player_count() {
+    for players in [0u8, 1, 6] {
+        let err = generate(
+            &MapGenParams { players, ..Default::default() },
+            &rules(),
+        )
+        .expect_err("非法席位数必须拒绝");
+        assert!(matches!(err, engine::MapError::Parse(_)), "应为 Parse，得到 {err:?}");
+    }
 }
 
 #[test]
@@ -310,4 +365,14 @@ fn test_write_arena_map() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../data/maps/arena_128_5p.toml");
     std::fs::write(&path, m.to_toml("arena-128-5p")).expect("写 5 席基准图");
+    for (players, seed, file, name) in [
+        (3u8, 0x5EED_0003u64, "arena_128_3p.toml", "arena-128-3p"),
+        (4u8, 0x5EED_0004u64, "arena_128_4p.toml", "arena-128-4p"),
+    ] {
+        let m = gen_arena(seed, players);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/maps")
+            .join(file);
+        std::fs::write(&path, m.to_toml(name)).expect("写基准图");
+    }
 }

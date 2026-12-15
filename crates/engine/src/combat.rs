@@ -392,15 +392,33 @@ fn attack_slot(
     if ring.is_empty() {
         return target_cell;
     }
-    ring.sort_by(|a, b| (a.x, a.y).cmp(&(b.x, b.y)));
-    let start = (id as usize) % ring.len();
-    for k in 0..ring.len() {
-        let c = ring[(start + k) % ring.len()].clone();
-        if !claimed_by_lower_id(world, id, &c) {
-            return c;
+    // 选**离自己最近**的可站槽位（按「目标方向」的投影/叉积做无方向偏置 tie-break：
+    // 点对称地图上镜像单位的槽位也严格镜像），不再用 `id % len` 抽槽——否则
+    // 席位间实体 id 奇偶差异会让一侧多绕路，形成系统性战斗座位优势。
+    let (sx, sy) = world
+        .entities
+        .get(&id)
+        .map(|e| {
+            let c = cell_at(e.pos_x, e.pos_y);
+            (i64::from(c.x), i64::from(c.y))
+        })
+        .unwrap_or((i64::from(target_cell.x), i64::from(target_cell.y)));
+    let vx = i64::from(target_cell.x) - sx;
+    let vy = i64::from(target_cell.y) - sy;
+    ring.sort_by_key(|c| {
+        let ux = i64::from(c.x) - sx;
+        let uy = i64::from(c.y) - sy;
+        let d2 = ux * ux + uy * uy;
+        let dot = vx * ux + vy * uy;
+        let cross = vx * uy - vy * ux;
+        (d2, dot, cross)
+    });
+    for c in ring.iter() {
+        if !claimed_by_lower_id(world, id, c) {
+            return c.clone();
         }
     }
-    ring[start].clone()
+    ring[0].clone()
 }
 
 fn walkable(world: &WorldState, c: &protocol::GridPos) -> bool {
