@@ -496,14 +496,13 @@ class Executor:
             )
 
         queues = obs.get("production", []) or []
-        funds = obs["economy"]["funds"]
 
-        # 补矿车
+        # 补矿车（欠款入队：不再看手头资金；无队列矿车才补，防刷屏）
         miner_name = next((n for n, r in rules.items() if r.get("mine_ore")), None)
         if miner_name and intent.miner_target > 0 and len(miners) < intent.miner_target:
             miner_id = rules[miner_name]["id"]
             queued_miners = sum(1 for q in queues if q.get("item") == miner_id)
-            if not queued_miners and has_producer("vehicle") and funds >= rules[miner_name]["cost"]:
+            if not queued_miners and has_producer("vehicle"):
                 kinds.append(protocol.kind_train(miner_id))
                 notes.append("执行：补矿车")
 
@@ -539,12 +538,8 @@ class Executor:
                     ),
                     None,
                 )
-                if (
-                    item_name
-                    and q_counts[cat] <= 2
-                    and has_producer(cat)
-                    and funds >= rules[item_name]["cost"]
-                ):
+                if item_name and q_counts[cat] <= 2 and has_producer(cat):
+                    # 欠款入队：是否买得起交给引擎按进度扣款（断钱即停滞）
                     kinds.append(protocol.kind_train(rules[item_name]["id"]))
                     notes.append("执行：出兵 %s" % item_name)
 
@@ -1111,6 +1106,16 @@ def selftest():
     ex5.apply_intent(Intent(miner_target=0, train={"infantry": 5}, army_target=5))
     kinds, _ = ex5.tick(obs_of(200, [ent(1, 2, 3, 3)]))
     assert not any("Train" in k for k in kinds), kinds
+
+    # 欠款入队：0 资金也照常下单（补矿车 / 出兵 / 开始建造），不必等攒够钱
+    ex_zero = Executor(rules, lay, commander.PlanQueue())
+    ex_zero.apply_intent(Intent(miner_target=2, train={"infantry": 1}, army_target=3))
+    kz, _ = ex_zero.tick(obs_of(200, base, funds=0))
+    assert any("Train" in k and k["Train"]["item"] == 5 for k in kz), kz
+    assert any("Train" in k and k["Train"]["item"] == 8 for k in kz), kz
+    ex_zero.apply_intent(Intent(build_order=["refinery"]))
+    kb, nb = ex_zero.tick(obs_of(240, [ent(1, 2, 3, 3)], funds=0))
+    assert {"Build": {"item": 4}} in kb, (kb, nb)
 
     # ---- Task 5: 部队调度 ----
     def u(i, kind, x, y):

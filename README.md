@@ -225,7 +225,8 @@ flowchart TB
 
 - **⓪ 先于 ①② 是结构性事实**：因此「放置完成的建筑」从**下一 tick** 起才计入电力供需；
 - **战斗先于移动**：① 里下的 `Attack` 同 tick 就开始追击/开火；
-- **渐进扣款**在 ② 的生产队列里推进：`paid = cost × progress / total`，**断钱即停滞**；
+- **欠款入队 + 渐进扣款**：`Build`/`Train` 入队**不验资金、不扣款**（同类别队列上限 100 条，建筑仍单槽）；
+  ② 的生产队列按 `paid = cost × progress / total` 逐 tick 扣，**断钱即停滞、钱到继续**；
 - **终局只在 ③ 评估**：投降/击溃/断线/超时在同一稳定点上**齐套裁决**，不抢跑。
 
 ---
@@ -286,8 +287,8 @@ sequenceDiagram
     participant E as Engine · 生产队列
     U->>C: 点击「电厂」图标
     C->>E: Build { item: power_plant }
-    E->>E: 校验：建造厂已完成（在建不算）· 可负担 · 建筑单槽
-    E-->>C: 入队（不扣全款）；观察出现 production 条目
+    E->>E: 校验：建造厂已完成（在建不算）· 建筑单槽 / 同类别队列 < 100（不验资金）
+    E-->>C: 入队（不扣款）；观察出现 production 条目
     loop 每 tick（② 生产队列）
         E->>E: progress += 本 tick 速度（电力调制）
         E->>E: paid = cost × progress / total（断钱即停滞）

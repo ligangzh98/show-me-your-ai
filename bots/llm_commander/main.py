@@ -211,10 +211,16 @@ def selftest():
     assert pq3.snapshot() == ["refinery", "barracks"]
     assert pq3.remove("refinery", 1) is False
 
-    # 槽空 + 钱够 → 自动派发队头（不用等模型）
+    # 槽空 → 自动派发队头（不用等模型；欠款入队后也不再等钱够）
     free = dict(obs)
     free["production"] = []
     free["pending_placement"] = []
+    zero = dict(free)
+    zero["economy"] = {"funds": 0, "power_supply": 0, "power_demand": 0}
+    pq_zero = commander.PlanQueue()
+    pq_zero.add(["power_plant"])
+    kz, notez = pq_zero.dispatch(zero, rules)
+    assert kz == {"Build": {"item": 3}} and "开始建造" in notez, (kz, notez)
     k, note = pq2.dispatch(free, rules)
     assert k == {"Build": {"item": 3}} and "开始建造" in note, (k, note)
     assert pq2.snapshot() == ["refinery", "barracks"], pq2.snapshot()

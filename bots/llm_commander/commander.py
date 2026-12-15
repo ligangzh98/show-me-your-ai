@@ -886,14 +886,13 @@ class PlanQueue:
                         self.attempts.pop(name, None)
                         note = "%s 连续 %d 次没造出来，先放弃" % (name, tries)
             # 刚判定「被拒后重排」的这一帧不再立刻重发，留给下一帧。
+            # 欠款入队（引擎 0.30.0）：不再等「资金 ≥ 造价」，槽空就发；引擎按进度扣款。
             if not retry_pending and self.awaiting is None and not busy and self.items:
                 name = self.items[0]
-                need = rules.get(name, {}).get("cost", 0)
-                if obs["economy"]["funds"] >= need:
-                    self.items.pop(0)
-                    self.awaiting = (name, tick)
-                    note = "开始建造 %s" % name
-                    return protocol.kind_build(rules[name]["id"]), note
+                self.items.pop(0)
+                self.awaiting = (name, tick)
+                note = "开始建造 %s" % name
+                return protocol.kind_build(rules[name]["id"]), note
             return None, note
 
 

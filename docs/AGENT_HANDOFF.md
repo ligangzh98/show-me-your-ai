@@ -700,3 +700,15 @@ data/maps/*
 - **1v1 镜像局仍有座位偏差**：剩余来源在寻路 A* 的固定邻居序/弹出序与实体 id 决胜等确定性 tie-break 的方向偏置（不在部署/摆位/矿点）；本次压测弱版镜像仍偏 seat1。`duel_64` 互换座位 40 局结论见 §0.4，彻底公平需要重做寻路/战斗 tie-break 的旋转对称性（破坏性确定性变更，须同步改大量测试与版本）。
 - **5 席 FFA 胜率仍偏座位**：地图两侧已镜像，但 AI 主对手按 slot 轮转固定成顺时针攻击环，且 A* tie-break 有方向性；测试中胜者集中在 1–2 个席位。属于 AI 策略/寻路对称性遗留问题。
 - 1v2/1v3/1v4 中 seat0 全部落败符合人数劣势预期（未发现卡死/异常终局/越界/负资金/矿量回升）。
+
+## 16. 2026-12-15 欠款入队 + 同类别队列上限 100（engine 0.30.0）
+
+**设计**：`docs/superpowers/specs/2026-12-15-prepaid-enqueue-design.md`（已批准）。
+
+- `apply_enqueue` **不再校验资金**（删除 `CmdError::InsufficientFunds`）：`Build`/`Train` 可 0 元入队；
+  `tick_production` 仍按进度逐 tick 扣款，`资金 < 应付` 当 tick 停滞（不推进不扣款），钱到继续；
+  取消/被毁按已付退款。建筑单槽不变；单位类别同类别队列上限 `MAX_QUEUE_PER_CATEGORY = 100`
+  （第 101 条 `CmdError::QueueFull`）。
+- 客户端 `ui::can_enqueue`：去掉「资金不足」置灰；同类别 ≥100 置灰「队列已满」。
+- Bot：`PlanQueue.dispatch` 与指挥模式 `Executor._economy` 去掉「资金 ≥ 全价才下单」门槛。
+- engine **0.30.0**（协议/哈希域/日志格式不变；ruleset_hash 不变）。官方 AI / python 示例仍自己攒钱下单，不受影响。
