@@ -114,6 +114,7 @@ def load_rules(map_path):
             "footprint": it.get("footprint", [1, 1]),
             "is_refinery": bool(it.get("is_refinery", False)),
             "mine_ore": it.get("mine_ore"),
+            "weapon": it.get("weapon"),
         }
     return rules
 
@@ -129,6 +130,21 @@ def load_walk(map_path):
     except (OSError, ValueError):
         return (0, 0, [])
     return (data.get("w", 0), data.get("h", 0), data.get("walk", []))
+
+
+def load_map_layers(map_path):
+    """地图两层（walk / build）+ 尺寸；放置合法性判定用。读不到 → 空结构。"""
+    empty = {"w": 0, "h": 0, "walk": [], "build": []}
+    try:
+        data = _load_toml(map_path)
+    except (OSError, ValueError):
+        return empty
+    return {
+        "w": data.get("w", 0),
+        "h": data.get("h", 0),
+        "walk": data.get("walk", []),
+        "build": data.get("build", []),
+    }
 
 
 # ---------------------------------------------------------------------------

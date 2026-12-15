@@ -69,6 +69,18 @@ def selftest():
 
     rules = commander.load_rules("data/maps/field_96.toml")
     assert rules["power_plant"]["id"] == 3, rules.get("power_plant")
+    # Task 1: weapon 字段（威胁分用）+ 地图 build 层（放置合法性用）
+    assert rules["infantry"]["weapon"]["damage"] == 15
+    assert rules["vehicle"]["weapon"]["damage"] == 30
+    assert rules["infantry"]["weapon"]["cooldown_ticks"] == 24
+    assert rules["power_plant"]["weapon"] is None
+    layers = commander.load_map_layers("data/maps/field_96.toml")
+    assert layers["w"] == 96 and len(layers["build"]) == 96 and len(layers["build"][0]) == 96
+    assert layers["walk"] != layers["build"], "build 层是读出来的，不是 walk 的拷贝"
+    fb = commander._parse_fallback("data/factions/first.toml")
+    assert any(
+        it.get("weapon", {}).get("damage") == 30 for it in fb["items"] if it.get("name") == "vehicle"
+    ), fb
     assert rules["barracks"]["id"] == 6
     assert rules["war_factory"]["produces"] == "vehicle"
     walk = commander.load_walk("data/maps/field_96.toml")
