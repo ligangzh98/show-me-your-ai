@@ -892,7 +892,7 @@ class PlanQueue:
                 if obs["economy"]["funds"] >= need:
                     self.items.pop(0)
                     self.awaiting = (name, tick)
-                    note = "自动派发：%s" % name
+                    note = "开始建造 %s" % name
                     return protocol.kind_build(rules[name]["id"]), note
             return None, note
 
@@ -956,13 +956,14 @@ def state_line(tick, kinds, errors, names=None, elapsed=None, seconds=None):
         parts.append(head)
     if not parts:
         parts.append("本轮不动")
-    prefix = "[T=%d" % tick
+    # 通俗前缀：`16.1秒｜思考3.2秒｜造 …`（面板上不出现 T/E/I/P 这类代号）
     if seconds is not None:
-        prefix += " %.0fs" % seconds
-    prefix += "] "
+        prefix = "%.1f秒" % seconds
+    else:
+        prefix = "第%d tick" % tick
     if elapsed is not None:
-        prefix += "(%.1fs) " % elapsed
-    return prefix + "；".join(parts)
+        prefix += "｜思考%.1f秒" % elapsed
+    return prefix + "｜" + "；".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -1023,7 +1024,7 @@ def plan_on_obs(plan, rules):
 
     def on_obs(obs):
         kind, note = plan.dispatch(obs, rules)
-        notes = ["[P] " + note] if note else []
+        notes = ["自动：" + note] if note else []
         kinds = [kind] if kind is not None else []
         return kinds, notes
 
@@ -1183,7 +1184,7 @@ def run(args):
             digest = build_digest(obs, rules, walk, history, (w, h), plan)
             msgs = render_prompt(digest, rules)
             # 本地大模型一轮可能十几秒：先给一行「在等模型」，别让面板看着像死了。
-            safe_print("[T=%d] 请求模型…" % last_tick)
+            safe_print("%.1f秒｜请求模型…" % (last_tick / float(hs["tick_hz"])))
             started_call = time.time()
             content, err = call_model(
                 args.base_url,
@@ -1209,7 +1210,7 @@ def run(args):
                 # 刚改过计划（或模型直接发了 build 之后）立刻看一眼能否派发。
                 kind, note = plan.dispatch(obs, rules)
                 if note:
-                    safe_print("[P] " + note)
+                    safe_print("自动：" + note)
                 if kind is not None:
                     kinds.append(kind)
                 errors = perrs + verrs

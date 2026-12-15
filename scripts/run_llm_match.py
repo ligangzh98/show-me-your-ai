@@ -184,19 +184,19 @@ def run_one(seed, args, base_url, model, tag):
     joined_host = "\n".join(host_lines)
     joined_bot = "\n".join(bot_lines)
     kicked = "踢" in joined_host or "踢" in joined_bot
-    # 「请求模型…」是进度行，不算一轮决策。两种模式每轮都有一行带 `[T=…]` 的输出
-    # （全权 = 状态行，指挥 = `[T=… ] [I] 造 …`）。
+    # 「请求模型…」是进度行，不算一轮决策。两种模式每轮都有一行 `N.N秒｜…` 的输出
+    # （全权 = 状态行，指挥 = `N.N秒｜意图：造 …`）。
     commands = [
         ln
         for ln in bot_lines
-        if re.search(r"\[T=\d+", ln) and "请求模型" not in ln
+        if re.match(r"^\d+(?:\.\d+)?秒｜", ln.strip()) and "请求模型" not in ln
     ]
     built = any("造" in ln for ln in commands)
     placed = any("放置" in ln for ln in commands)
-    # 计划队列自动派发（`[P]` 行）——证明 Bot 不用等模型下一轮就会发 Build
-    dispatched = any(ln.strip().startswith("[P] ") for ln in bot_lines)
-    has_intent = any("[I] 造" in ln for ln in bot_lines)
-    has_exec = any(ln.strip().startswith("[E] ") for ln in bot_lines)
+    # 计划队列自动派发（`自动：` 行）——证明 Bot 不用等模型下一轮就会发 Build
+    dispatched = any(ln.strip().startswith("自动：") for ln in bot_lines)
+    has_intent = any("｜意图：" in ln for ln in bot_lines)
+    has_exec = any(ln.strip().startswith("执行：") for ln in bot_lines)
     # 直接看对局日志里席位 1 真发出去的指令种类（不靠文本猜）
     kinds_seat1 = kinds_for_seat(log, seat=1)
     need_kinds = {"Deploy", "Build", "Place", "Mine", "Train", "Move"}
@@ -282,17 +282,17 @@ def report(bot_lines):
         s = line.strip()
         if "请求模型" in s:
             continue
-        m = re.search(r"\[T=(\d+)", s)
+        m = re.match(r"^(\d+(?:\.\d+)?)秒｜(.*)", s)
         if not m:
             continue
         rounds += 1
-        tick = int(m.group(1))
-        text = s[m.end():]
+        sec = float(m.group(1))
+        text = m.group(2)
         for name in MILESTONES:
             if name in text and name not in first:
-                first[name] = tick
+                first[name] = sec
         if ("攻击" in text or "进攻" in text) and first_attack is None:
-            first_attack = tick
+            first_attack = sec
         if "本轮不动" in text:
             idle += 1
     return first, first_attack, idle, rounds
@@ -369,10 +369,12 @@ def main():
             first, first_attack, idle, rounds = report(res.get("bot_lines", []))
             if rounds:
                 cells = " ".join(
-                    "%s@%s" % (name, first.get(name, "-")) for name in MILESTONES
+                    "%s@%s"
+                    % (name, ("%.0fs" % first[name]) if name in first else "-")
+                    for name in MILESTONES
                 )
                 print("  里程碑：%s 首攻@%s 空转=%d/%d"
-                      % (cells, first_attack if first_attack is not None else "-", idle, rounds))
+                      % (cells, ("%.0fs" % first_attack) if first_attack is not None else "-", idle, rounds))
     finally:
         if srv is not None:
             srv.shutdown()

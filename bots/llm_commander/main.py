@@ -216,7 +216,7 @@ def selftest():
     free["production"] = []
     free["pending_placement"] = []
     k, note = pq2.dispatch(free, rules)
-    assert k == {"Build": {"item": 3}} and "自动派发" in note, (k, note)
+    assert k == {"Build": {"item": 3}} and "开始建造" in note, (k, note)
     assert pq2.snapshot() == ["refinery", "barracks"], pq2.snapshot()
     # 槽忙（正在造）→ 不派发
     pq_busy = commander.PlanQueue()

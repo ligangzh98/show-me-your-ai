@@ -378,7 +378,7 @@ class Executor:
             if self.last_build_order is None or intent.build_order != self.last_build_order:
                 self.plan.replace(intent.build_order)
                 self.last_build_order = list(intent.build_order)
-        return ["[I] " + intent_summary(intent)]
+        return ["意图：" + intent_summary(intent)]
 
     def _name_of(self, e):
         return _item_name_by_id(self.rules, e["kind"])
@@ -405,7 +405,7 @@ class Executor:
                 if nm and rules.get(nm, {}).get("can_deploy") and e["id"] not in self.deploy_sent:
                     kinds.append(protocol.kind_deploy(e["id"]))
                     self.deploy_sent.add(e["id"])
-                    notes.append("[E] 展开基地车 #%d" % e["id"])
+                    notes.append("执行：展开基地车 #%d" % e["id"])
 
         # ③ 建造派发闸门：只有「已完工的己方建造厂」才进行，否则会把 PlanQueue 的重试次数烧光
         conyard_done = any(
@@ -449,20 +449,20 @@ class Executor:
                 self.place_wait[item_id] = (x, y, tick)
                 self.place_none.pop(item_id, None)
                 nm = _item_name_by_id(rules, item_id)
-                notes.append("[E] 放置 %s@(%d,%d)" % (nm, x, y))
+                notes.append("执行：放置 %s@(%d,%d)" % (nm, x, y))
                 fp = rules.get(nm, {}).get("footprint", [1, 1])
                 extra_rects.append((x, y, int(fp[0]), int(fp[1])))
             else:
                 self.place_none[item_id] = tick
                 if item_id not in self.place_warned:
                     self.place_warned.add(item_id)
-                    notes.append("[E] 找不到 %s 的合法位置" % _item_name_by_id(rules, item_id))
+                    notes.append("执行：找不到 %s 的合法位置" % _item_name_by_id(rules, item_id))
 
         # ③ 建造队列派发（沿用 PlanQueue：槽空 + 钱够）
         if conyard_done and self.intent is not None:
             kind, note = self.plan.dispatch(obs, rules)
             if note:
-                notes.append("[P] " + note)
+                notes.append("自动：" + note)
             if kind is not None:
                 kinds.append(kind)
 
@@ -505,7 +505,7 @@ class Executor:
             queued_miners = sum(1 for q in queues if q.get("item") == miner_id)
             if not queued_miners and has_producer("vehicle") and funds >= rules[miner_name]["cost"]:
                 kinds.append(protocol.kind_train(miner_id))
-                notes.append("[E] 补矿车")
+                notes.append("执行：补矿车")
 
         # 出兵：按配比算 deficit，取最大者
         desired = desired_counts(intent.train, intent.army_target)
@@ -546,7 +546,7 @@ class Executor:
                     and funds >= rules[item_name]["cost"]
                 ):
                     kinds.append(protocol.kind_train(rules[item_name]["id"]))
-                    notes.append("[E] 出兵 %s" % item_name)
+                    notes.append("执行：出兵 %s" % item_name)
 
         # 部队调度（Task 5 填充）
         ak, an = self._army(obs, own)
@@ -568,7 +568,7 @@ class Executor:
         target = pick_attack_target(obs, rules, ids)
         if target is not None:
             kinds.append(protocol.kind_attack(ids, target))
-            notes.append("[E] 进攻 %d 单位→#%d" % (len(ids), target))
+            notes.append("执行：进攻 %d 单位→#%d" % (len(ids), target))
             return kinds, notes
         conyard = _find_conyard(obs, rules)
         if conyard is None:
@@ -580,7 +580,7 @@ class Executor:
             if near:
                 t = min(near, key=lambda e: (_cheb((e["gx"], e["gy"]), (cx, cy)), e["id"]))
                 kinds.append(protocol.kind_attack(ids, t["id"]))
-                notes.append("[E] 防守反击 %d 单位→#%d" % (len(ids), t["id"]))
+                notes.append("执行：防守反击 %d 单位→#%d" % (len(ids), t["id"]))
                 return kinds, notes
             w = int(self.layers.get("w", 0) or 0) or 96
             h = int(self.layers.get("h", 0) or 0) or 96
@@ -588,11 +588,11 @@ class Executor:
             ry = min(max(cy + RALLY_OFFSET, 0), h - 1)
             if any(_cheb((e["gx"], e["gy"]), (rx, ry)) > RALLY_LEASH for e in army):
                 kinds.append(protocol.kind_move(ids, rx, ry))
-                notes.append("[E] 集结 %d 单位→(%d,%d)" % (len(ids), rx, ry))
+                notes.append("执行：集结 %d 单位→(%d,%d)" % (len(ids), rx, ry))
             return kinds, notes
         tx, ty = resolve_attack_point(obs, rules, self.layers, intent)
         kinds.append(protocol.kind_move(ids, tx, ty))
-        notes.append("[E] 推进 %d 单位→(%d,%d)" % (len(ids), tx, ty))
+        notes.append("执行：推进 %d 单位→(%d,%d)" % (len(ids), tx, ty))
         return kinds, notes
 
 
@@ -811,17 +811,17 @@ def render_system_hybrid(rules):
 def run_hybrid(args):
     """指挥模式主循环：模型只更新意图；执行器在 Link 回调里每帧跑。"""
     if not args.meta:
-        commander.safe_print("[I] 需要 --meta <host>.handshake.json")
+        commander.safe_print("提示：需要 --meta <host>.handshake.json")
         return 2
     if not args.model:
-        commander.safe_print("[I] 需要 --model <模型名>")
+        commander.safe_print("提示：需要 --model <模型名>")
         return 2
 
     meta = protocol.load_meta(args.meta, args.slot)
     sock = socket.create_connection(commander._addr(args.addr), timeout=30)
     hs = commander.handshake(sock, args.slot, meta)
     commander.safe_print(
-        "[I] 握手通过（指挥模式）：coord_scale=%d hp_scale=%d money_scale=%d tick_hz=%d"
+        "提示：握手通过（指挥模式）：coord_scale=%d hp_scale=%d money_scale=%d tick_hz=%d"
         % (hs["coord_scale"], hs["hp_scale"], hs["money_scale"], hs["tick_hz"])
     )
 
@@ -861,7 +861,9 @@ def run_hybrid(args):
                 {"role": "system", "content": render_system_hybrid(rules)},
                 {"role": "user", "content": digest + cur},
             ]
-            commander.safe_print("[T=%d] 请求模型…" % last_tick)
+            commander.safe_print(
+                "%.1f秒｜请求模型…" % (last_tick / float(hs["tick_hz"] or 20))
+            )
             started_call = time.time()
             content, err = commander.call_model(
                 args.base_url,
@@ -877,7 +879,7 @@ def run_hybrid(args):
                 fail += 1
                 wait_backoff = backoff_delay(fail)
                 commander.safe_print(
-                    "[I] 模型超时/无响应：%s（继续执行上一份意图）" % err
+                    "提示：模型超时/无响应：%s（继续执行上一份意图）" % err
                 )
                 history = push_history(history, "上一轮请求失败：%s" % err[:120])
                 commander._log(
@@ -892,7 +894,7 @@ def run_hybrid(args):
                     fail += 1
                     wait_backoff = backoff_delay(fail)
                     commander.safe_print(
-                        "[I] 模型没有返回 JSON：%s（继续执行上一份意图）" % errs[0]
+                        "提示：模型没有返回 JSON：%s（继续执行上一份意图）" % errs[0]
                     )
                     history = push_history(history, "上一轮没有 JSON：%s" % errs[0][:120])
                     commander._log(
@@ -903,7 +905,7 @@ def run_hybrid(args):
                 elif kind == "schema":
                     # JSON 能解析但结构不合法：正常 cadence 重跑，错误回喂下一轮
                     commander.safe_print(
-                        "[I] 意图不合法：%s（继续执行上一份意图）" % errs[0]
+                        "提示：意图不合法：%s（继续执行上一份意图）" % errs[0]
                     )
                     history = push_history(
                         history, "上一轮意图不合法：%s" % "；".join(errs[:3])
@@ -916,10 +918,10 @@ def run_hybrid(args):
                 else:
                     fail = 0
                     tick_hz = max(1, int(hs.get("tick_hz", 20)))
-                    tick_tag = "[T=%d %ds] " % (last_tick, last_tick // tick_hz)
+                    sec_tag = "%.1f秒｜" % (last_tick / float(tick_hz))
                     for n in ex.apply_intent(intent):
-                        # 带 tick 前缀：面板与 --report 都能按 [T=…] 定位这一轮
-                        commander.safe_print(tick_tag + n)
+                        # 带秒数前缀：面板与 --report 都能按「N.N秒｜」定位这一轮
+                        commander.safe_print(sec_tag + n)
                     history = push_history(
                         history, "上一轮意图已生效：%s" % intent_summary(intent)
                     )
@@ -940,7 +942,7 @@ def run_hybrid(args):
                 break
         time.sleep(next_wait(cadence, time.time() - started, wait_backoff))
 
-    commander.safe_print("[I] 对端关闭，正常收尾")
+    commander.safe_print("提示：对端关闭，正常收尾")
     try:
         sock.close()
     except OSError:
@@ -1002,7 +1004,7 @@ def selftest():
     i1 = Intent(build_order=["power_plant", "refinery"])
     notes = ex.apply_intent(i1)
     assert ex.plan.snapshot() == ["power_plant", "refinery"], ex.plan.snapshot()
-    assert notes[0].startswith("[I] ")
+    assert notes[0].startswith("意图：")
     ex.plan.items.pop(0)
     ex.plan.awaiting = ("power_plant", 0)  # 模拟已派发
     ex.apply_intent(i1)  # 同一列表再来一遍：幂等，不重新入队
@@ -1052,7 +1054,7 @@ def selftest():
     ex.apply_intent(Intent(build_order=["power_plant"]))
     kinds, notes = ex.tick(obs0)
     assert {"Deploy": {"unit": 7}} in kinds, kinds
-    assert any(n.startswith("[E]") for n in notes), notes
+    assert any(n.startswith("执行：") for n in notes), notes
     kinds, _ = ex.tick(obs0)
     assert {"Deploy": {"unit": 7}} not in kinds, "同一 MCV 不得重复发 Deploy"
 
@@ -1062,7 +1064,7 @@ def selftest():
     assert not any("Build" in k for k in kinds), kinds
     done = obs_of(120, [ent(7, 2, 3, 3)])
     kinds, notes = ex.tick(done)
-    assert {"Build": {"item": 3}} in kinds and any(n.startswith("[P]") for n in notes), (kinds, notes)
+    assert {"Build": {"item": 3}} in kinds and any(n.startswith("自动：") for n in notes), (kinds, notes)
 
     # ③ build_order 为空 → 永不 Build（Review Focus 2）
     ex2 = Executor(rules, lay, commander.PlanQueue())
