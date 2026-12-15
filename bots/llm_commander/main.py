@@ -356,6 +356,9 @@ def selftest():
 
     r = commander.check_endpoint("http://127.0.0.1:1/v1", "m", "", timeout_list=0.5)
     assert r["ok"] is False and r["step"] in ("models", "connect"), r
+    import hybrid
+
+    hybrid.selftest()
     print("selftest OK")
     return 0
 
