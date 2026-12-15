@@ -839,6 +839,19 @@ class PlanQueue:
             self.items.clear()
             return n
 
+    def replace(self, items):
+        """整队替换（指挥模式意图同步用）；返回新队列长度。
+
+        防御性去重：正在施工的那栋（`awaiting`）若恰好是新列表的第一项，
+        先吞掉它（模型常把"正在造的"也算进"接下来要造的"）。不动 `awaiting`。
+        """
+        with self.lock:
+            items = list(items)
+            if self.awaiting and items and items[0] == self.awaiting[0]:
+                items = items[1:]
+            self.items = items[: self.MAX_PLAN]
+            return len(self.items)
+
     def dispatch(self, obs, rules):
         """每次收到观察时调用；返回 `(kind 或 None, note 或 None)`。
 

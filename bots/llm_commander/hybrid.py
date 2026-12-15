@@ -182,6 +182,144 @@ def backoff_delay(fail_count):
     return float(seq[idx])
 
 
+# 与引擎 `engine::map::BUILD_RADIUS` 保持一致（引擎改半径这里要同步）。
+BUILD_RADIUS = 8
+
+
+def in_build_radius(x, y, fw, fh, own_buildings):
+    """新建筑 `(x,y,fw,fh)` 是否在己方任意建筑足迹边到边 Chebyshev ≤ 8 内。"""
+    for bx, by, bw, bh in own_buildings:
+        dx = max(0, bx - (x + fw - 1), x - (bx + bw - 1))
+        dy = max(0, by - (y + fh - 1), y - (by + bh - 1))
+        if dx > dy:
+            dx, dy = dy, dx
+        if dy <= BUILD_RADIUS:
+            return True
+    return False
+
+
+def _item_name_by_id(rules, item_id):
+    for name, r in rules.items():
+        if r.get("id") == item_id:
+            return name
+    return None
+
+
+def _entity_rects(obs, rules):
+    rects = []
+    for e in obs.get("entities", []):
+        name = _item_name_by_id(rules, e["kind"])
+        fp = rules.get(name, {}).get("footprint", [1, 1]) if name else [1, 1]
+        rects.append((e["gx"], e["gy"], int(fp[0]), int(fp[1])))
+    return rects
+
+
+def _own_building_rects(obs, rules):
+    out = []
+    for e in obs.get("entities", []):
+        if e["owner"] != obs["you"]:
+            continue
+        name = _item_name_by_id(rules, e["kind"])
+        r = rules.get(name, {}) if name else {}
+        if r.get("category") == "building":
+            fp = r.get("footprint", [1, 1])
+            out.append((e["gx"], e["gy"], int(fp[0]), int(fp[1])))
+    return out
+
+
+def find_place_cell(obs, rules, layers, item_id, tried):
+    """给待放置建筑找第一个合法格（螺旋由近到远）；无解 → None。
+
+    合法 = 界内 + footprint 每格 `walk!=0 && build!=0` + 不与任何实体重叠 +
+    在己方建筑 8 格建造半径内 + `(item_id, x, y)` 没试过。
+    """
+    w, h = layers.get("w", 0), layers.get("h", 0)
+    walk, build_l = layers.get("walk", []), layers.get("build", [])
+    if not w or not h or not walk or not build_l:
+        return None
+    name = _item_name_by_id(rules, item_id)
+    if name is None:
+        return None
+    fp = rules[name].get("footprint", [1, 1])
+    fw, fh = int(fp[0]), int(fp[1])
+    buildings = _own_building_rects(obs, rules)
+    if not buildings:
+        return None
+    # 原点：己方建造厂中心（没有就任一己方建筑中心）。
+    cy = None
+    for e in obs.get("entities", []):
+        if e["owner"] != obs["you"]:
+            continue
+        en = _item_name_by_id(rules, e["kind"])
+        if en and rules.get(en, {}).get("is_conyard"):
+            efp = rules[en].get("footprint", [1, 1])
+            cy = (e["gx"] + int(efp[0]) // 2, e["gy"] + int(efp[1]) // 2)
+            break
+    if cy is None:
+        bx0, by0, bw0, bh0 = buildings[0]
+        cy = (bx0 + bw0 // 2, by0 + bh0 // 2)
+    ox, oy = cy
+    rects = _entity_rects(obs, rules)
+
+    cands = []
+    rmax = min(max(w, h), 26)
+    for y in range(0, h):
+        for x in range(0, w):
+            cheb = max(abs(x - ox), abs(y - oy))
+            if cheb > rmax:
+                continue
+            cands.append((cheb, abs(x - ox) + abs(y - oy), y, x))
+    cands.sort()
+    for _cheb, _man, y, x in cands:
+        if (item_id, x, y) in tried:
+            continue
+        if x + fw > w or y + fh > h:
+            continue
+        ok = True
+        for dy in range(fh):
+            for dx in range(fw):
+                if walk[y + dy][x + dx] == 0 or build_l[y + dy][x + dx] == 0:
+                    ok = False
+                    break
+            if not ok:
+                break
+        if not ok:
+            continue
+        for ex, ey, ew, eh in rects:
+            if x < ex + ew and ex < x + fw and y < ey + eh and ey < y + fh:
+                ok = False
+                break
+        if not ok:
+            continue
+        if not in_build_radius(x, y, fw, fh, buildings):
+            continue
+        return (x, y)
+    return None
+
+
+class Executor:
+    """指挥模式的确定性执行器：意图 → 每帧指令（部署/放置/派发/采矿/出兵/部队）。"""
+
+    def __init__(self, rules, layers, plan):
+        self.rules = rules
+        self.layers = layers
+        self.plan = plan
+        self.intent = None
+        self.last_build_order = None
+
+    def apply_intent(self, intent):
+        """新意图生效：同步计划队列（幂等），返回 `[I]` 行。"""
+        self.intent = intent
+        if self.last_build_order is None or intent.build_order != self.last_build_order:
+            self.plan.replace(intent.build_order)
+            self.last_build_order = list(intent.build_order)
+        return ["[I] " + intent_summary(intent)]
+
+
+def _layer8():
+    return {"w": 8, "h": 8, "walk": [[1] * 8 for _ in range(8)], "build": [[1] * 8 for _ in range(8)]}
+
+
 def selftest():
     rules = commander.load_rules("data/maps/field_96.toml")
 
@@ -224,3 +362,42 @@ def selftest():
     assert errs == [] and got.attack_target == ("cell", (3, 4))
     assert backoff_delay(1) == 2 and backoff_delay(2) == 4
     assert backoff_delay(3) == 8 and backoff_delay(9) == 15
+
+    # ---- Task 3: 意图同步 + 放置搜索 ----
+    ex = Executor(rules, _layer8(), commander.PlanQueue())
+    i1 = Intent(build_order=["power_plant", "refinery"])
+    notes = ex.apply_intent(i1)
+    assert ex.plan.snapshot() == ["power_plant", "refinery"], ex.plan.snapshot()
+    assert notes[0].startswith("[I] ")
+    ex.plan.items.pop(0)
+    ex.plan.awaiting = ("power_plant", 0)  # 模拟已派发
+    ex.apply_intent(i1)  # 同一列表再来一遍：幂等，不重新入队
+    assert ex.plan.snapshot() == ["refinery"], ex.plan.snapshot()
+    ex.apply_intent(Intent(build_order=["power_plant", "barracks"]))  # 变化→替换；开头 awaiting 同名被吞
+    assert ex.plan.snapshot() == ["barracks"], ex.plan.snapshot()
+    assert ex.plan.awaiting == ("power_plant", 0)
+
+    lay = _layer8()
+    lay["build"][1][1] = 0  # (1,1) 不可建
+    fw, fh = rules["power_plant"]["footprint"]
+    obs_p = {
+        "you": 1,
+        "entities": [
+            {"id": 1, "owner": 1, "kind": 2, "gx": 2, "gy": 2, "hp": 1500, "constructing": None, "primary": False}
+        ],
+        "economy": {"funds": 0, "power_supply": 0, "power_demand": 0},
+        "production": [],
+        "pending_placement": [],
+        "ore": [],
+    }
+    cell = find_place_cell(obs_p, rules, lay, 3, set())
+    assert cell is not None
+    x, y = cell
+    assert not (x == 1 and y == 1)  # 不落在不可建格
+    assert not (2 <= x < 5 and 2 <= y < 4)  # 不压在建造厂上
+    assert in_build_radius(x, y, fw, fh, [(2, 2, 3, 2)])
+    assert not in_build_radius(x, y, fw, fh, [(2 + 40, 2, 3, 2)])
+    cell2 = find_place_cell(obs_p, rules, lay, 3, {(3, x, y)})
+    assert cell2 is not None and cell2 != cell
+    # 无己方建筑 → 没有合法位置
+    assert find_place_cell({"you": 1, "entities": []}, rules, lay, 3, set()) is None

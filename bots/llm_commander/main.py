@@ -184,6 +184,14 @@ def selftest():
 
     assert commander.safe_print("x", _Boom()) is False
 
+    # ---- PlanQueue.replace（混合模式意图同步用）----
+    pq_r = commander.PlanQueue()
+    pq_r.awaiting = ("power_plant", 10)
+    n = pq_r.replace(["power_plant", "refinery"])
+    assert pq_r.snapshot() == ["refinery"] and n == 1, pq_r.snapshot()
+    n = pq_r.replace(["barracks"])
+    assert pq_r.snapshot() == ["barracks"] and n == 1 and pq_r.awaiting == ("power_plant", 10)
+
     # ---- 建筑计划队列（方案 A）----
     pq = commander.PlanQueue()
     added, errs = pq.add(["refinery"] * 12)
