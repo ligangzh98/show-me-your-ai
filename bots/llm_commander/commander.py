@@ -1018,15 +1018,27 @@ def call_model(base_url, model, api_key, messages, timeout=60.0, max_tokens=1536
 # ---------------------------------------------------------------------------
 
 
+def plan_on_obs(plan, rules):
+    """全权模式的每帧回调：PlanQueue 自动派发（note 加 `[P] ` 前缀）。"""
+
+    def on_obs(obs):
+        kind, note = plan.dispatch(obs, rules)
+        notes = ["[P] " + note] if note else []
+        kinds = [kind] if kind is not None else []
+        return kinds, notes
+
+    return on_obs
+
+
 class Link:
     """与宿主的连接：读线程独占 socket，决策线程只往队列里放指令。"""
 
-    def __init__(self, sock, hs, slot, plan=None, rules=None):
+    def __init__(self, sock, hs, slot, on_obs=None):
         self.sock = sock
         self.hs = hs
         self.slot = slot
-        self.plan = plan
-        self.rules = rules
+        # on_obs(obs) -> (kinds, notes)：每帧观察回调（全权 = PlanQueue 派发；指挥 = Executor.tick）
+        self.on_obs = on_obs
         self.q = queue.Queue()
         self.lock = threading.Lock()
         self.latest = None
@@ -1092,13 +1104,13 @@ class Link:
                 with self.lock:
                     self.latest = obs
                     self.tick = obs["tick"]
-                # 计划队列自动派发：不等模型下一轮（读线程每帧都看一眼）。
-                if self.plan is not None and self.rules is not None:
-                    kind, note = self.plan.dispatch(obs, self.rules)
-                    if note:
-                        safe_print("[P] " + note)
-                    if kind is not None:
-                        self.q.put(kind)
+                # 每帧回调：全权模式 = 计划队列自动派发；指挥模式 = 执行器 tick。
+                if self.on_obs is not None:
+                    kinds, notes = self.on_obs(obs)
+                    for n in notes:
+                        safe_print(n)
+                    for k in kinds:
+                        self.q.put(k)
         self.closed = True
 
 
@@ -1155,7 +1167,7 @@ def run(args):
     w, h, walk = load_walk(args.map)
     names = id_to_name(rules)
     plan = PlanQueue()
-    link = Link(sock, hs, args.slot, plan=plan, rules=rules)
+    link = Link(sock, hs, args.slot, on_obs=plan_on_obs(plan, rules))
     link.start()
 
     policy = FailurePolicy(3)

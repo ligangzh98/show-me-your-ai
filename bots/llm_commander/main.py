@@ -380,7 +380,18 @@ def build_parser():
     ap.add_argument("--slot", type=int, default=1, help="席位号（默认 1 = 玩家位）")
     ap.add_argument("--meta", default="", help="宿主落盘的握手元数据 *.handshake.json")
     ap.add_argument("--map", default="data/maps/field_96.toml", help="地图 TOML（读规则/地形）")
-    ap.add_argument("--cadence", type=int, default=3, help="决策节奏（秒/轮）")
+    ap.add_argument(
+        "--cadence",
+        type=int,
+        default=None,
+        help="决策节奏（秒/轮）；缺省：全权 3、指挥 5",
+    )
+    ap.add_argument(
+        "--mode",
+        choices=("full", "hybrid"),
+        default="full",
+        help="全权（默认，逐条指令）或 指挥（意图 JSON + 本地执行器）",
+    )
     ap.add_argument(
         "--timeout",
         type=float,
@@ -406,6 +417,8 @@ def main():
     args = build_parser().parse_args()
     if args.selftest:
         return selftest()
+    if args.cadence is None:
+        args.cadence = 5 if args.mode == "hybrid" else 3
     if args.check:
         import importlib
 
@@ -415,6 +428,8 @@ def main():
         return 0 if result.get("ok") else 1
     import importlib
 
+    if args.mode == "hybrid":
+        return importlib.import_module("hybrid").run_hybrid(args)
     return importlib.import_module("commander").run(args)
 
 

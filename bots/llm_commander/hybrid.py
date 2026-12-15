@@ -4,6 +4,9 @@
 本模块只被 `--mode hybrid` 使用；全权模式（`--mode full`）不碰这里。
 """
 
+import json
+import socket
+import time
 from dataclasses import dataclass, field
 
 import commander
@@ -651,6 +654,209 @@ def resolve_attack_point(obs, rules, layers, intent):
     return _center(target, rules)
 
 
+def _intent_to_json(intent):
+    """把规范化后的 Intent 写回紧凑 JSON（回显给模型看"当前生效的意图"）。"""
+    kind, val = intent.attack_target
+    if kind == "cell":
+        target = {"x": val[0], "y": val[1]}
+    elif kind == "dir":
+        target = val
+    else:
+        target = "enemy_base"
+    return json.dumps(
+        {
+            "build_order": intent.build_order,
+            "miner_target": intent.miner_target,
+            "train": intent.train,
+            "army_target": intent.army_target,
+            "stance": intent.stance,
+            "attack_target": target,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def render_system_hybrid(rules):
+    """指挥模式的系统提示手册：意图 schema + 执行器职责 + 条目表。"""
+    lines = []
+    lines.append("你是一局即时战略游戏的总指挥。你只做战略决定，具体操作由执行器完成。")
+    lines.append("只输出 JSON，不要输出思考过程、不要解释、不要代码块。")
+    lines.append("")
+    lines.append("输出格式（严格）：")
+    lines.append(
+        '{"reasoning":"一句话为什么","build_order":["power_plant","refinery"],'
+        '"miner_target":3,"train":{"infantry":3,"vehicle":1},"army_target":6,'
+        '"stance":"defend","attack_target":"enemy_base"}'
+    )
+    lines.append("")
+    lines.append("字段说明（只允许这些字段，未知字段会导致整份意图作废）：")
+    lines.append(
+        "- build_order：接下来要造的建筑名顺序（最多 10 项，只能列建筑）。"
+        "只列【还没开工】的，正在施工/待放置的不要列；列表不变 = 不改队列；"
+        "要追加就给出新的完整剩余列表。"
+    )
+    lines.append("- miner_target：希望保有的矿车数量（0..20，默认 2）。")
+    lines.append(
+        '- train：步兵/坦克配比（如 {"infantry":3,"vehicle":1}）；'
+        "army_target：作战单位总量上限（0 = 不出兵）。"
+    )
+    lines.append("- stance：defend（守家）或 attack（进攻）。")
+    lines.append(
+        '- attack_target：enemy_base / 8 方位 N NE E SE S SW W NW / {"x":整数,"y":整数}。'
+    )
+    lines.append("")
+    lines.append("执行器会自动做这些（不用你下指令）：展开基地车、把完成待放置的建筑放到合法位置、")
+    lines.append("按 build_order 排队建造、让矿车采矿与补矿车、按配比出兵、按姿态把部队集结/进攻。")
+    lines.append("不要输出坐标、单位 id 或逐条指令（如 place/move/attack/mine/train/build 都不要写）。")
+    lines.append("")
+    lines.append("条目表（名字 造价 类别 产能 电力 生命 建造tick 占地）：")
+    for name in sorted(rules, key=lambda n: rules[n]["id"]):
+        r = rules[name]
+        lines.append(
+            "- %-14s cost=%-5d %-9s produces=%-9s power=%-4d hp=%-5d bt=%-4d fp=%sx%s"
+            % (
+                name,
+                r["cost"],
+                r["category"],
+                r["produces"] or "-",
+                r["power"],
+                r["hp"],
+                r["build_time"],
+                r["footprint"][0],
+                r["footprint"][1],
+            )
+        )
+    lines.append("")
+    lines.append("依赖关系：")
+    lines.append("- 基地车(mcv) 由执行器自动 deploy 成建造厂(conyard)。")
+    lines.append("- 兵营(barracks) 产步兵；战车工厂(war_factory) 产载具。")
+    lines.append("- 精炼厂(refinery) 是矿车(miner) 的卸货点：没有它，采矿赚不到钱。")
+    lines.append("- 电厂(power_plant) 提供电力；电力不足会拖慢生产。")
+    lines.append("")
+    lines.append("一条参考开局：电厂 → 精炼厂 → 兵营/战车工厂 → 矿车 → 出兵推线。")
+    lines.append("")
+    lines.append("/no_think")
+    return "\n".join(lines)
+
+
+def run_hybrid(args):
+    """指挥模式主循环：模型只更新意图；执行器在 Link 回调里每帧跑。"""
+    if not args.meta:
+        commander.safe_print("[I] 需要 --meta <host>.handshake.json")
+        return 2
+    if not args.model:
+        commander.safe_print("[I] 需要 --model <模型名>")
+        return 2
+
+    meta = protocol.load_meta(args.meta, args.slot)
+    sock = socket.create_connection(commander._addr(args.addr), timeout=30)
+    hs = commander.handshake(sock, args.slot, meta)
+    commander.safe_print(
+        "[I] 握手通过（指挥模式）：coord_scale=%d hp_scale=%d money_scale=%d tick_hz=%d"
+        % (hs["coord_scale"], hs["hp_scale"], hs["money_scale"], hs["tick_hz"])
+    )
+
+    rules = commander.load_rules(args.map)
+    layers = commander.load_map_layers(args.map)
+    w, h, walk = commander.load_walk(args.map)
+    if not layers["w"]:
+        layers["w"], layers["h"], layers["walk"] = w, h, walk
+    if not layers["build"]:
+        layers["build"] = layers["walk"]
+    w, h = layers["w"], layers["h"]
+
+    plan = commander.PlanQueue()
+    ex = Executor(rules, layers, plan)
+    link = commander.Link(sock, hs, args.slot, on_obs=ex.tick)
+    link.start()
+
+    fail = 0
+    last_tick = -1
+    key = protocol.api_key_from_env()
+    cadence = float(args.cadence)
+    timeout = float(getattr(args, "timeout", 60.0))
+    max_tokens = int(getattr(args, "max_tokens", 1536))
+
+    while not link.closed:
+        started = time.time()
+        obs = link.snapshot()
+        delay = cadence
+        if obs is not None and obs["tick"] != last_tick:
+            last_tick = obs["tick"]
+            digest = commander.build_digest(obs, rules, layers["walk"], [], (w, h), plan)
+            cur = "\n\n== 当前生效的意图 ==\n" + (
+                _intent_to_json(ex.intent) if ex.intent is not None else "（无）"
+            )
+            msgs = [
+                {"role": "system", "content": render_system_hybrid(rules)},
+                {"role": "user", "content": digest + cur},
+            ]
+            commander.safe_print("[T=%d] 请求模型…" % last_tick)
+            started_call = time.time()
+            content, err = commander.call_model(
+                args.base_url,
+                args.model,
+                key,
+                msgs,
+                timeout=timeout,
+                max_tokens=max_tokens,
+            )
+            elapsed = time.time() - started_call
+            if err:
+                fail += 1
+                delay = backoff_delay(fail)
+                commander.safe_print(
+                    "[I] 模型超时/无响应：%s（继续执行上一份意图）" % err
+                )
+                commander._log(
+                    args.log,
+                    "== tick %d ==\nERR %s\nPROMPT\n%s\n"
+                    % (last_tick, err, digest[:4000]),
+                )
+            else:
+                intent, errs = parse_intent(content, rules, (w, h))
+                if intent is None:
+                    # schema 不合法：按正常节奏重跑，不进入退避
+                    commander.safe_print(
+                        "[I] 意图不合法：%s（继续执行上一份意图）" % errs[0]
+                    )
+                    commander._log(
+                        args.log,
+                        "== tick %d ==\nRESPONSE\n%s\nINTENT_ERRORS %s\n"
+                        % (last_tick, content[:4000], errs),
+                    )
+                else:
+                    fail = 0
+                    for n in ex.apply_intent(intent):
+                        commander.safe_print(n)
+                    commander._log(
+                        args.log,
+                        "== tick %d ==\nPROMPT\n%s\nRESPONSE\n%s\nINTENT (%s) %s\n"
+                        % (
+                            last_tick,
+                            digest[:4000],
+                            content[:4000],
+                            "%.1fs" % elapsed,
+                            intent_summary(intent),
+                        ),
+                    )
+                commander.safe_print(commander.status_line(obs, rules, plan))
+            if not commander.stdout_ok():
+                link.closed = True
+                break
+        time.sleep(max(0.05, delay - (time.time() - started)))
+
+    commander.safe_print("[I] 对端关闭，正常收尾")
+    try:
+        sock.close()
+    except OSError:
+        pass
+    if not commander.stdout_ok():
+        commander.silence_stdout()
+    return 0
+
+
 def _layer8():
     return {"w": 8, "h": 8, "walk": [[1] * 8 for _ in range(8)], "build": [[1] * 8 for _ in range(8)]}
 
@@ -858,3 +1064,9 @@ def selftest():
     assert not [x for x in k if "Attack" in x or "Move" in x], k
     k, _ = exd.tick(obs_of(280, [u(1, 2, 5, 5), u(2, 8, 15, 15)]))  # 离集结点远 → 集结
     assert [x for x in k if "Move" in x] == [{"Move": {"units": [2], "to": {"x": 9, "y": 9}}}], k
+
+    # ---- Task 6: 指挥模式手册 ----
+    sysmsg = render_system_hybrid(rules)
+    assert "build_order" in sysmsg and "army_target" in sysmsg and "stance" in sysmsg, sysmsg[:200]
+    assert "只列" in sysmsg and "不要输出坐标" in sysmsg and "/no_think" in sysmsg
+    assert "power_plant" in sysmsg
