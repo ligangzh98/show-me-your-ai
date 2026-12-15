@@ -1,8 +1,10 @@
 name: ci
 
+# 临时关闭：push 不再自动触发 CI。恢复时把下面这行补回：
+#   push:
 on:
-  push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
