@@ -174,7 +174,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "engine"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "blake3",
  "bot_sdk",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "serde",
  "serde_json",

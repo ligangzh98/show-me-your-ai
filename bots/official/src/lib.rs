@@ -1788,7 +1788,8 @@ mod tests {
             primary: false,
             constructing: None,
             turret: None,
-        }
+            attack_target: None,
+            attack_cooldown: 0,        }
     }
 
     fn obs_at(tick: u64, entities: Vec<EntityView>, funds: i64) -> Observation {
@@ -1999,7 +2000,8 @@ mod tests {
             primary: false,
             constructing: None,
             turret: None,
-        };
+            attack_target: None,
+            attack_cooldown: 0,        };
         let obs = Observation {
             tick: 1000,
             you: 0,
@@ -2039,7 +2041,8 @@ mod tests {
             primary: false,
             constructing: None,
             turret: None,
-        };
+            attack_target: None,
+            attack_cooldown: 0,        };
         let obs2 = Observation {
             tick: 1020,
             you: 0,
@@ -2085,7 +2088,8 @@ mod tests {
             primary: false,
             constructing: None,
             turret: None,
-        };
+            attack_target: None,
+            attack_cooldown: 0,        };
         let obs = |funds: i64| Observation {
             tick: 1000,
             you: 0,
@@ -2147,7 +2151,8 @@ mod tests {
             primary: false,
             constructing: None,
             turret: None,
-        };
+            attack_target: None,
+            attack_cooldown: 0,        };
         let obs = |supply: i64, demand: i64| Observation {
             tick: 6000,
             you: 0,
@@ -2210,7 +2215,8 @@ mod tests {
             primary: false,
             constructing: None,
             turret: None,
-        };
+            attack_target: None,
+            attack_cooldown: 0,        };
         let observation = |army_size: usize| {
             let mut entities = vec![
                 view(0, CONYARD),

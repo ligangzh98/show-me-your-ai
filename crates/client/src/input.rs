@@ -1406,7 +1406,8 @@ mod tests {
             primary: false,
             constructing: None,
             turret: None,
-        }
+            attack_target: None,
+            attack_cooldown: 0,        }
     }
 
     fn ui(spectator: bool) -> UiState {

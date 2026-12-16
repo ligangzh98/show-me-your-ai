@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use engine::ruleset::{ItemCategory, Ruleset};
+use engine::ruleset::Ruleset;
 use engine::MapData;
 use protocol::{EntityId, EntityView, Observation, PlayerId, COORD_SCALE};
 
@@ -103,6 +103,58 @@ impl FrameEvents {
     }
 }
 
+/// 开火特效寿命（观察 tick 数；20Hz 下 3 tick ≈ 150ms）。
+pub const SHOT_FX_TICKS: u64 = 3;
+
+/// 一次开火事件（观察期差分派生；渲染用，不进权威状态）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShotFx {
+    pub from_id: EntityId,
+    pub owner: PlayerId,
+    /// 射手中心 → 目标中心（世界格坐标；目标已消失时沿炮塔朝向延伸）。
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub heavy: bool,
+    /// 触发该特效的观察 tick（用于淡出）。
+    pub tick: u64,
+}
+
+fn entity_center(rules: &Ruleset, e: &EntityView) -> (f32, f32) {
+    let (fw, fh) = rules
+        .items
+        .get(&e.kind)
+        .map(|d| (d.footprint.0 as f32, d.footprint.1 as f32))
+        .unwrap_or((1.0, 1.0));
+    (
+        e.pos_x as f32 / COORD_SCALE as f32 + fw * 0.5,
+        e.pos_y as f32 / COORD_SCALE as f32 + fh * 0.5,
+    )
+}
+
+fn dir_vec(d: u8) -> (f32, f32) {
+    match d % 8 {
+        0 => (1.0, 0.0),
+        1 => (0.7071, 0.7071),
+        2 => (0.0, 1.0),
+        3 => (-0.7071, 0.7071),
+        4 => (-1.0, 0.0),
+        5 => (-0.7071, -0.7071),
+        6 => (0.0, -1.0),
+        _ => (0.7071, -0.7071),
+    }
+}
+
+/// 是否在本次观察帧「刚开火」：攻击冷却被重置为武器冷却（相比上一帧上升）。
+fn fired_this_tick(prev_cd: Option<u64>, e: &EntityView, cooldown_ticks: u64) -> bool {
+    if cooldown_ticks == 0 {
+        return false;
+    }
+    match prev_cd {
+        Some(prev) => e.attack_cooldown > prev,
+        None => e.attack_target.is_some() && e.attack_cooldown >= cooldown_ticks,
+    }
+}
+
 /// 新观察帧差分缓存：矿量快照、朝向/炮塔、实体出现/消失/掉血、威胁圈。
 pub struct ObsCache {
     /// 矿脉剩余储量（行主序；由观察面 `Observation::ore` 覆盖）。
@@ -117,6 +169,12 @@ pub struct ObsCache {
     /// 最近一次下发**全量**矿脉数据的观察 tick（PF5：空 `ore` 帧沿用缓存）。
     pub ore_tick: u64,
     last_tick: Option<u64>,
+    /// 开火特效队列（按 `SHOT_FX_TICKS` 淡出清理）。
+    pub shot_fx: Vec<ShotFx>,
+    /// 上一观察帧攻击冷却（识别冷却重置 = 本 tick 开火）。
+    prev_cd: BTreeMap<EntityId, u64>,
+    /// 上一观察帧实体中心（目标被击毁同 tick 消失时仍可画曳光弹终点）。
+    prev_pos: BTreeMap<EntityId, (f32, f32)>,
 }
 
 impl ObsCache {
@@ -132,6 +190,9 @@ impl ObsCache {
             threat_ids: BTreeSet::new(),
             ore_tick: 0,
             last_tick: None,
+            shot_fx: Vec::new(),
+            prev_cd: BTreeMap::new(),
+            prev_pos: BTreeMap::new(),
         }
     }
 
@@ -172,10 +233,63 @@ impl ObsCache {
         self.seen.retain(|id| alive.contains(id));
 
         // 朝向 / 炮塔（渲染用缓存）。
+        // 炮塔优先由当前攻击目标实时推导（目标移动即转）；无目标才沿用观察面/上次朝向。
         for e in &obs.entities {
             self.facings.observe(e.id, e.pos_x, e.pos_y);
-            self.turrets.observe(e.id, e.turret);
+            let aim = e
+                .attack_target
+                .and_then(|tid| obs.entities.iter().find(|t| t.id == tid))
+                .map(|t| protocol::facing8(t.pos_x - e.pos_x, t.pos_y - e.pos_y))
+                .or(e.turret);
+            self.turrets.observe(e.id, aim);
         }
+
+        // 开火特效：本帧冷却重置 → 生成曳光弹/枪口焰事件。
+        self.shot_fx
+            .retain(|f| obs.tick < f.tick.saturating_add(SHOT_FX_TICKS));
+        let mut new_shots: Vec<ShotFx> = Vec::new();
+        for e in &obs.entities {
+            let Some(def) = rules.items.get(&e.kind) else { continue };
+            let Some(weapon) = def.weapon.as_ref() else { continue };
+            let prev_cd = self.prev_cd.get(&e.id).copied();
+            if !fired_this_tick(prev_cd, e, weapon.cooldown_ticks) {
+                continue;
+            }
+            let from = entity_center(rules, e);
+            let to = e
+                .attack_target
+                .and_then(|tid| {
+                    obs.entities
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| entity_center(rules, t))
+                        .or_else(|| self.prev_pos.get(&tid).copied())
+                })
+                .unwrap_or_else(|| {
+                    let (dx, dy) = dir_vec(self.turrets.peek(e.id));
+                    let reach = (weapon.range as f32 * 0.85).max(1.0);
+                    (from.0 + dx * reach, from.1 + dy * reach)
+                });
+            new_shots.push(ShotFx {
+                from_id: e.id,
+                owner: e.owner,
+                from,
+                to,
+                heavy: weapon.damage >= 30,
+                tick: obs.tick,
+            });
+        }
+        self.shot_fx.extend(new_shots);
+        self.prev_cd = obs
+            .entities
+            .iter()
+            .map(|e| (e.id, e.attack_cooldown))
+            .collect();
+        self.prev_pos = obs
+            .entities
+            .iter()
+            .map(|e| (e.id, entity_center(rules, e)))
+            .collect();
 
         // 新出现的己方实体（EVA：建筑完工 / 单位就绪）。
         let mut new_own = Vec::new();
@@ -274,6 +388,7 @@ pub fn should_announce(last: Option<f64>, now: f64, cooldown: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine::ruleset::ItemCategory;
 
     fn rules() -> Ruleset {
         use engine::ruleset::ItemDef;
@@ -313,6 +428,8 @@ mod tests {
             primary: false,
             constructing: None,
             turret: None,
+            attack_target: None,
+            attack_cooldown: 0,
         }
     }
 
@@ -434,6 +551,53 @@ mod tests {
         assert_eq!(cache.turrets.len(), 0, "死实体的炮塔朝向应被清理");
         assert!(!cache.seen.contains(&2), "死实体从 seen 移除");
         assert!(cache.seen.contains(&1));
+    }
+
+    #[test]
+    fn test_shot_fx_and_turret_aim_follow_attack_target() {
+        let r = armed_rules(); // kind 3: weapon damage 1, range 4, cooldown 10
+        let m = map4();
+        let mut cache = ObsCache::new(&m);
+        let mut shooter = e_at(3, 0, 3, 1.0, 1.0);
+        shooter.attack_target = Some(2);
+        shooter.attack_cooldown = 10; // 首帧且冷却已满 + 有目标 → 判定开火
+        let target = e_at(2, 1, 2, 3.0, 1.0);
+        let mut o = obs_t(vec![shooter.clone(), target.clone()]);
+        o.tick = 1;
+        cache.on_new_obs(&o, &r, 0);
+        assert_eq!(cache.shot_fx.len(), 1, "冷却满且刚开火应生成开火特效");
+        let fx = &cache.shot_fx[0];
+        assert_eq!(fx.from_id, 3);
+        assert_eq!(fx.from, (1.5, 1.5), "射手中心（1×1 格）");
+        assert_eq!(fx.to, (3.5, 1.5), "目标中心：攻击目标位置");
+        assert!(!fx.heavy, "轻武器 = 细曳光弹");
+        assert_eq!(cache.turrets.peek(3), 0, "目标在东侧 → 炮塔朝东");
+
+        // 下一帧冷却递减：不重复生成开火事件，旧特效保留（淡出中）。
+        shooter.attack_cooldown = 9;
+        let mut o = obs_t(vec![shooter.clone(), target.clone()]);
+        o.tick = 2;
+        cache.on_new_obs(&o, &r, 0);
+        assert_eq!(cache.shot_fx.len(), 1, "递减帧不重复开火");
+        assert_eq!(cache.turrets.peek(3), 0);
+
+        // 目标移到南侧：即使没开火，炮塔朝向跟随目标实时转动。
+        let mut target_south = target.clone();
+        target_south.pos_x = 1 * COORD_SCALE;
+        target_south.pos_y = 3 * COORD_SCALE;
+        shooter.attack_cooldown = 8;
+        let mut o = obs_t(vec![shooter.clone(), target_south]);
+        o.tick = 3;
+        cache.on_new_obs(&o, &r, 0);
+        assert_eq!(cache.turrets.peek(3), 2, "目标在南侧 → 炮塔转向南");
+
+        // 冷却重置 → 新开火事件；3 tick 前的旧特效已淡出清理。
+        shooter.attack_cooldown = 10;
+        let mut o = obs_t(vec![shooter.clone(), target]);
+        o.tick = 4;
+        cache.on_new_obs(&o, &r, 0);
+        assert_eq!(cache.shot_fx.len(), 1, "旧特效过期，只剩新开火");
+        assert_eq!(cache.shot_fx[0].tick, 4);
     }
 
     #[test]

@@ -213,8 +213,8 @@ mod observe {
                 "tick", "you", "entities", "economy", "production", "pending_placement", "ore",
                 // PF5：新增 ore_tick（最近一次全量 ore 的 tick）。
                 "ore_tick", "allies", "alive_players", "eliminated",
-                "id", "owner", "kind", "pos_x", "pos_y", "hp", "repairing", "primary", "funds",
-                "power_supply", "power_demand",
+                "id", "owner", "kind", "pos_x", "pos_y", "hp", "repairing", "primary",
+                "attack_cooldown", "funds", "power_supply", "power_demand",
             ]),
             "参赛观察只含实体列表 + 己方生产面 + 经济摘要"
         );
@@ -225,7 +225,8 @@ mod observe {
                 "tick", "you", "entities", "economy", "spectator_economy", "production",
                 "pending_placement", "ore", "ore_tick", "allies", "alive_players", "eliminated",
                 "id", "owner", "kind", "pos_x", "pos_y", "hp",
-                "repairing", "primary", "funds", "power_supply", "power_demand",
+                "repairing", "primary", "attack_cooldown", "funds", "power_supply",
+                "power_demand",
             ]),
             "旁观观察只多一个全场经济，无任何聚合面"
         );

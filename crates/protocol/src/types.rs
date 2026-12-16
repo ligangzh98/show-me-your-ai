@@ -195,6 +195,13 @@ pub struct EntityView {
     /// 炮塔角度是**观察期派生**、不入状态哈希（不破坏确定性契约）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turret: Option<u8>,
+    /// 当前攻击目标（`None` = 未交战）。渲染层：炮塔朝向/开火特效目标。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack_target: Option<EntityId>,
+    /// 攻击冷却（tick；开火当 tick 重置为武器 `cooldown_ticks`，随后递减）。
+    /// 客户端据此识别「本 tick 刚开火」并绘制枪口焰/曳光弹（观察期派生，不入哈希）。
+    #[serde(default)]
+    pub attack_cooldown: u64,
 }
 
 /// 位移向量 → 8 方向下标（0=+x 东、1=+x+y 东南、2=+y 南、…、7=+x-y 东北）。

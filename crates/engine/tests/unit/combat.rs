@@ -696,6 +696,7 @@ fn test_observation_reports_turret_facing() {
         w.entities.get_mut(&1).unwrap().attack_target = Some(2);
         let obs = build_observation(&w, &r, 0, Role::Player, &VisionState::all_visible());
         let gunner = obs.entities.iter().find(|e| e.id == 1).expect("gunner 在观察面里");
+        assert_eq!(gunner.attack_target, Some(2), "观察面下发攻击目标（开火特效追踪）");
         assert_eq!(
             gunner.turret,
             Some(expect),
@@ -713,6 +714,25 @@ fn test_observation_reports_turret_facing() {
         let gunner = obs.entities.iter().find(|e| e.id == 1).expect("gunner 在观察面里");
         assert_eq!(gunner.turret, None, "没有目标时不下发炮塔朝向");
     }
+}
+
+/// 观察面暴露攻击冷却：开火当 tick 重置为武器冷却（客户端据此画枪口焰/曳光弹）。
+#[test]
+fn test_observation_reports_attack_cooldown_after_fire() {
+    use engine::{build_observation, Role, VisionState};
+    let r = rules();
+    // gunner(1) 在 (0,0)，duck(2) 在 (1,0) 射程内 → 自动索敌并开火（冷却 3）。
+    let mut w = world(vec![ent(1, 0, GUNNER, 0, 0, 100), ent(2, 1, DUCK, 1, 0, 1_000)]);
+    tick_combat(&mut w, &r);
+    let obs = build_observation(&w, &r, 0, Role::Player, &VisionState::all_visible());
+    let gunner = obs.entities.iter().find(|e| e.id == 1).expect("gunner 在观察面里");
+    assert_eq!(gunner.attack_target, Some(2), "自动索敌目标下发");
+    assert_eq!(gunner.attack_cooldown, 3, "开火当 tick 冷却重置为 cooldown_ticks");
+    // 下一 tick 未到冷却：递减为 2。
+    tick_combat(&mut w, &r);
+    let obs = build_observation(&w, &r, 0, Role::Player, &VisionState::all_visible());
+    let gunner = obs.entities.iter().find(|e| e.id == 1).expect("gunner 在观察面里");
+    assert_eq!(gunner.attack_cooldown, 2, "交战中冷却逐 tick 递减");
 }
 
 // ---- 多席位：队友不自动索敌 / 攻击指令打队友无效 ----

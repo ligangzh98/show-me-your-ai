@@ -415,5 +415,7 @@ fn entity_view(e: &Entity, world: &WorldState, rules: &Ruleset, primary: bool) -
         primary,
         constructing,
         turret,
+        attack_target: e.attack_target,
+        attack_cooldown: e.attack_cooldown,
     }
 }

@@ -2060,7 +2060,8 @@ mod tests {
             primary: false,
             constructing: None,
             turret: None,
-        }
+            attack_target: None,
+            attack_cooldown: 0,        }
     }
 
     fn conyard(constructing: Option<ConstructionView>) -> EntityView {
@@ -2075,7 +2076,8 @@ mod tests {
             primary: false,
             constructing,
             turret: None,
-        }
+            attack_target: None,
+            attack_cooldown: 0,        }
     }
 
     fn obs(entities: Vec<EntityView>) -> Observation {

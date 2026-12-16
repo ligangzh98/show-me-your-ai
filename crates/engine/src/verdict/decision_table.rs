@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use protocol::PlayerId;
 
-use crate::ruleset::{BuildMethod, ItemCategory, Ruleset};
+use crate::ruleset::{BuildMethod, Ruleset};
 use crate::state::WorldState;
 use crate::teams::TeamAssignment;
 use crate::verdict::rout::has_build_means;

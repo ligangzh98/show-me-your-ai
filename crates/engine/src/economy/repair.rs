@@ -17,7 +17,7 @@
 use protocol::EntityId;
 
 use crate::deploy::CmdError;
-use crate::ruleset::{ItemCategory, Ruleset};
+use crate::ruleset::Ruleset;
 use crate::state::WorldState;
 
 /// 每 tick 修复比例的分母（`max_hp / 200` ≈ 0.5%/tick，20 Hz 下满血约 10 秒）。

@@ -29,7 +29,7 @@ use std::fmt;
 
 use protocol::{EntityId, Fixed, GridPos, ItemId, PlayerId, COORD_SCALE, MAX_SEATS};
 
-use crate::ruleset::{Footprint, ItemCategory, Ruleset};
+use crate::ruleset::{Footprint, Ruleset};
 use crate::state::{Entity, MapState, MoveIntegrator, WorldState};
 
 /// 静态地图定义（64×64 为第一版对局图；结构本身不限尺寸）。

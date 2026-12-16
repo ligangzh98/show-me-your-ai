@@ -1232,6 +1232,7 @@ impl Game {
             ui: &self.ui,
             facings: &self.cache.facings,
             turrets: &self.cache.turrets,
+            shots: &self.cache.shot_fx,
             sprites: self.sprites.as_ref(),
             lang: self.lang,
             font: self.cjk_font.as_ref(),

@@ -52,6 +52,8 @@ pub struct Scene<'a> {
     pub facings: &'a crate::input::Facings,
     /// 炮塔朝向（渲染用，来自观察面的「有目标时」字段；不进权威状态）。
     pub turrets: &'a crate::input::Turrets,
+    /// 开火特效队列（枪口焰/曳光弹/命中火花）。
+    pub shots: &'a [crate::obs_cache::ShotFx],
     /// 离线烘焙精灵（`None` = 资产缺失，全部退回程序化几何）。
     pub sprites: Option<&'a crate::sprites::Sprites>,
     /// 语言（中文/英文；由 CJK 字体是否加载决定）。
@@ -90,6 +92,7 @@ pub fn draw(scene: &Scene) {
     clear_background(Color::new(0.07, 0.08, 0.10, 1.0));
     draw_ground(scene);
     draw_entities(scene);
+    draw_shots(scene);
     draw_ghost(scene);
     draw_drag(scene);
     if scene.ui.menu_open && !scene.ui.spectator {
@@ -1069,6 +1072,86 @@ fn draw_entities(scene: &Scene) {
 }
 
 /// 放置预览：合法绿框 / **非法格红框**（等轴菱形 footprint；渲染层提示，引擎权威）。
+/// 开火画面特效：枪口焰 + 曳光弹轨迹 + 命中火花（所有带武器单位/防御建筑）。
+///
+/// 特效来自观察帧差分（冷却重置 = 开火），纯渲染、不进权威状态。
+fn draw_shots(scene: &Scene) {
+    let Some(obs) = scene.obs else { return };
+    if scene.shots.is_empty() {
+        return;
+    }
+    let screen = (screen_width(), screen_height());
+    let iso = scene.ui.camera.iso();
+    let life_ticks = crate::obs_cache::SHOT_FX_TICKS.max(1) as f32;
+    for fx in scene.shots {
+        let age = obs.tick.saturating_sub(fx.tick);
+        if age >= crate::obs_cache::SHOT_FX_TICKS {
+            continue;
+        }
+        let life = (1.0 - age as f32 / life_ticks).clamp(0.0, 1.0);
+        let z = 0.60;
+        let (sx, sy) = iso.project(screen, fx.from.0, fx.from.1, z);
+        let (tx, ty) = iso.project(screen, fx.to.0, fx.to.1, z);
+
+        // 曳光弹：外层暖色光晕 + 亮芯；按年龄向目标推进一段亮头。
+        let width = if fx.heavy { 3.2 } else { 1.7 };
+        let outer = if fx.heavy {
+            Color::new(1.0, 0.55, 0.16, 0.55 * life)
+        } else {
+            Color::new(1.0, 0.76, 0.32, 0.42 * life)
+        };
+        let core = Color::new(1.0, 0.96, 0.80, 0.92 * life);
+        draw_line(sx, sy, tx, ty, width * 2.4, outer);
+        draw_line(sx, sy, tx, ty, width, core);
+        let phase = ((age as f32 + 1.0) / life_ticks).clamp(0.0, 1.0);
+        let head_t = (phase * 1.25).min(1.0);
+        let tail_t = (head_t - 0.38).max(0.0);
+        let hx = sx + (tx - sx) * head_t;
+        let hy = sy + (ty - sy) * head_t;
+        let bx = sx + (tx - sx) * tail_t;
+        let by = sy + (ty - sy) * tail_t;
+        if head_t > tail_t {
+            draw_line(bx, by, hx, hy, width * 1.8, Color::new(1.0, 0.88, 0.55, 0.9 * life));
+            draw_line(bx, by, hx, hy, width * 0.8, Color::new(1.0, 1.0, 0.92, life));
+        }
+
+        // 枪口焰：橙黄大光斑 + 白热核心（重武器更大）。
+        let flash_r = if fx.heavy { 11.0 } else { 6.5 };
+        let fr = flash_r * (0.55 + 0.45 * life);
+        draw_circle(sx, sy, fr, Color::new(1.0, 0.68, 0.22, 0.78 * life));
+        draw_circle(sx, sy, fr * 0.52, Color::new(1.0, 0.98, 0.86, 0.95 * life));
+        // 枪口四向火星
+        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            draw_line(
+                sx + dx * fr * 0.6,
+                sy + dy * fr * 0.6,
+                sx + dx * fr * 1.5,
+                sy + dy * fr * 1.5,
+                1.4,
+                Color::new(1.0, 0.85, 0.45, 0.75 * life),
+            );
+        }
+
+        // 命中火花：落点光斑 + 放射线（重武器更多/更长）。
+        let hit_r = if fx.heavy { 7.0 } else { 4.2 } * (0.6 + 0.4 * life);
+        draw_circle(tx, ty, hit_r, Color::new(1.0, 0.58, 0.20, 0.75 * life));
+        draw_circle(tx, ty, hit_r * 0.45, Color::new(1.0, 0.97, 0.82, 0.9 * life));
+        let rays = if fx.heavy { 8 } else { 5 };
+        for i in 0..rays {
+            let ang = i as f32 * std::f32::consts::TAU / rays as f32 + fx.from_id as f32 * 0.7;
+            let (sn, cs) = ang.sin_cos();
+            draw_line(
+                tx + cs * hit_r * 0.7,
+                ty + sn * hit_r * 0.7,
+                tx + cs * hit_r * 2.1,
+                ty + sn * hit_r * 2.1,
+                1.3,
+                Color::new(1.0, 0.72, 0.30, 0.7 * life),
+            );
+        }
+    }
+}
+
 fn draw_ghost(scene: &Scene) {
     let Scene { obs, map, rules, ui, .. } = scene;
     let Some(item) = ui.placing else { return };

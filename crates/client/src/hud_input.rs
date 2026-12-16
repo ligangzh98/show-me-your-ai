@@ -3,7 +3,7 @@
 //!
 //! 与 `ui.rs` 的绘制共用同一套 `*_for(screen)` 布局矩形，单测无需窗口上下文。
 
-use engine::ruleset::{ItemCategory, Ruleset};
+use engine::ruleset::Ruleset;
 use protocol::{Observation, PlayerCommand, PlayerId};
 
 use crate::input::UiState;
@@ -263,6 +263,7 @@ pub fn hud_click(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine::ruleset::ItemCategory;
     use crate::input::{Camera, UiState};
     use engine::ruleset::ItemDef;
     use protocol::EntityView;
@@ -310,7 +311,8 @@ mod tests {
             primary: false,
             constructing: None,
             turret: None,
-        });
+            attack_target: None,
+            attack_cooldown: 0,        });
         o
     }
 

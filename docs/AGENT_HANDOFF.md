@@ -1021,3 +1021,17 @@ bunker `67×50`（origin 34,38）、anti_tank_turret `54×62`（origin 27,52）�
 - 测试：引擎 `test_defense_and_building_queues_are_independent`（双队列并行/各自单槽/双 pending/按栏取消退款）、
   client can_enqueue 双向不阻塞、AI/协议用例；`cargo test --workspace` 全绿；golden hash 全部重录；
   Python 三个自检 + `run_multi_matches.py --self-check` OK；medium vs weak seed1 4801 tick 正常击溃（双方造碉堡）。
+
+**开火画面特效 + 炮塔实时瞄准（2026-12-16）**：
+- 协议 `EntityView` 新增观察期派生字段 `attack_target: Option<EntityId>`、
+  `attack_cooldown: u64`（不入世界哈希；protocol **0.14.0**、engine **0.37.0**，world hash/规则哈希不变）。
+- 客户端 `obs_cache`：
+  - 炮塔朝向优先由当前 `attack_target` 与射手相对位移实时计算（目标移动即转），无目标沿用 `turret`/上次朝向；
+  - 以「攻击冷却重置（本帧 cooldown > 上一帧）」识别开火事件，生成 `ShotFx`（寿命 3 tick ≈150ms）：
+    记录射手/目标中心格坐标、轻重武器、tick；目标同 tick 被击毁时沿用上一帧目标位置，缺失时沿炮塔朝向延伸。
+- 渲染 `render.rs::draw_shots`：所有带武器单位/防御建筑开火都画 **枪口焰（橙黄光斑+白热核+四向火星）**、
+  **曳光弹（暖色光晕+亮芯+推进亮头）**、**命中火花（光斑+放射线；重武器更大/8 向，轻武器 5 向）**；
+  在实体之后、HUD 之前绘制。重武器判定 `damage >= 30`（坦克/反坦克炮塔）。
+- 测试：engine 观察面下发 attack_target/attack_cooldown（开火当 tick 重置满冷却、下一 tick 递减）；
+  client `test_shot_fx_and_turret_aim_follow_attack_target`（开火事件去重/淡出、目标移动炮塔转向）；
+  protocol serde 新字段契约；`cargo test --workspace` 全绿。
