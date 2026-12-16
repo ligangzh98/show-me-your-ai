@@ -358,7 +358,7 @@ impl OfficialBot {
         self.tick_deploy(obs, &counts, &mut out);
         self.tick_build(obs, &counts, &mut out);
         self.tick_train(obs, &counts, &mut out);
-        self.tick_push(obs, &mut out);
+        self.tick_push(obs, &counts, &mut out);
         out
     }
 
@@ -816,9 +816,51 @@ impl OfficialBot {
         }
     }
 
+    /// 经济断绝：没有存活矿车、也没有在造矿车，且车厂没了或买不起矿车。
+    /// 此时攒兵阈值永远凑不满（没有收入），残军应全部压上争取打掉敌方建筑，
+    /// 否则双方残军/建筑互望直到 24k tick 软超时。
+    fn economy_dead(&self, obs: &Observation, counts: &Counts) -> bool {
+        if counts.get(MINER) > 0 {
+            return false;
+        }
+        let miner_cost = self.rules.cost(MINER);
+        let queued_miners: Vec<_> = obs
+            .production
+            .iter()
+            .filter(|q| q.item == MINER)
+            .collect();
+        if counts.get(WAR_FACTORY) == 0 {
+            // 没有车厂：已入队的矿车也造不出来；除非仍在开局建造期（下面再判）。
+            if obs.economy.funds >= miner_cost {
+                return false;
+            }
+        } else if queued_miners.is_empty() {
+            // 没有在造矿车：买不起新的就是经济断绝。
+            if obs.economy.funds >= miner_cost {
+                return false;
+            }
+        } else {
+            // 有在造矿车：只有余额够付清剩余款时才不算断绝（无矿车就无收入，
+            // 付不起剩余款会永远卡在队列里）。
+            let remaining: i64 = queued_miners
+                .iter()
+                .map(|q| {
+                    let total = q.total.max(1) as i64;
+                    let paid = miner_cost.saturating_mul(q.progress as i64) / total;
+                    (miner_cost - paid).max(0)
+                })
+                .sum();
+            if obs.economy.funds >= remaining {
+                return false;
+            }
+        }
+        // 开局建造期（连精炼厂/兵营/车厂都还没起）不算经济断绝。
+        counts.get(REFINERY) > 0 || counts.get(BARRACKS) > 0 || counts.get(WAR_FACTORY) > 0
+    }
+
     /// 推进：攒队后向**观察到的**最近敌方实体 `Attack`（交战系统自行追击开火）；
     /// 目标死亡/队容变化才重发（刷新间隔兜底）。
-    fn tick_push(&mut self, obs: &Observation, out: &mut Vec<PlayerCommand>) {
+    fn tick_push(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
         if self.level == AiLevel::Rookie {
             self.tick_push_rookie(obs, out);
             return;
@@ -829,7 +871,11 @@ impl OfficialBot {
             .filter(|e| e.owner == self.player && (e.kind == INFANTRY || e.kind == VEHICLE))
             .map(|e| e.id)
             .collect();
-        let push_min = self.push_threshold(obs) as u64;
+        let push_min = if self.economy_dead(obs, counts) {
+            1
+        } else {
+            self.push_threshold(obs) as u64
+        };
         if (army.len() as u64) < push_min {
             self.push_target = None;
             return;
@@ -2396,6 +2442,71 @@ mod tests {
             let bot = OfficialBot::with_level(0, level);
             assert_eq!(bot.push_threshold(&obs), level.push_min(), "{} 1v1 阈值不变", level.id());
         }
+    }
+
+    /// 经济断绝（无矿车/在造矿车、买不起矿车）时，残军低于常规攒兵阈值也必须
+    /// 立即压上，避免双方零收入残军互望到软超时；有矿车时仍按原阈值攒兵。
+    #[test]
+    fn dead_economy_attacks_with_remaining_army_below_threshold() {
+        let base_entities = |miner: bool| {
+            let mut v = vec![
+                conyard_at(0, 0, 10, 10),
+                ev(1, 0, BARRACKS, 12, 10),
+                ev(2, 0, WAR_FACTORY, 14, 10),
+                ev(10, 0, INFANTRY, 11, 11),
+                ev(11, 0, INFANTRY, 11, 12),
+                ev(50, 1, CONYARD, 40, 40),
+            ];
+            if miner {
+                v.push(ev(20, 0, MINER, 10, 12));
+            }
+            v
+        };
+        for level in [AiLevel::Weak, AiLevel::Medium, AiLevel::Master] {
+            let mut bot = OfficialBot::with_level(0, level);
+            bot.stage = bot.level.build_order().len();
+            let obs = obs_at(1000, base_entities(false), 0);
+            let cmds = bot.on_observation(&obs);
+            let attack = cmds.iter().find_map(|c| match &c.kind {
+                CommandKind::Attack { units, target } => Some((units.clone(), *target)),
+                _ => None,
+            });
+            let (units, target) = attack.unwrap_or_else(|| {
+                panic!("{} 档经济断绝时应带残军压上: {cmds:?}", level.id())
+            });
+            assert_eq!(units, vec![10, 11], "应带上全部残军: {units:?}");
+            assert_eq!(target, 50, "目标应为最近敌方实体");
+
+            // 有矿车（经济未断绝）时 2 个步兵低于弱/中/大师阈值，不应压上。
+            let mut bot2 = OfficialBot::with_level(0, level);
+            bot2.stage = bot2.level.build_order().len();
+            let obs2 = obs_at(1000, base_entities(true), 0);
+            let cmds2 = bot2.on_observation(&obs2);
+            assert!(
+                !cmds2
+                    .iter()
+                    .any(|c| matches!(c.kind, CommandKind::Attack { .. })),
+                "{} 档有矿车时仍按阈值攒兵: {cmds2:?}",
+                level.id()
+            );
+        }
+        // 矿车已入队但无钱付清余款（无矿车=无收入，队列会永久卡住）也算经济断绝。
+        let mut stalled = obs_at(1000, base_entities(false), 0);
+        stalled.production = vec![queue_item(
+            MINER,
+            ProductionCategory::Vehicle,
+            1_000,
+            2_000,
+        )];
+        let mut bot3 = OfficialBot::with_level(0, AiLevel::Master);
+        bot3.stage = bot3.level.build_order().len();
+        let cmds3 = bot3.on_observation(&stalled);
+        assert!(
+            cmds3
+                .iter()
+                .any(|c| matches!(c.kind, CommandKind::Attack { .. })),
+            "矿车队列付不起余款时应带残军压上: {cmds3:?}"
+        );
     }
 
     #[test]

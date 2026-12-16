@@ -574,7 +574,10 @@ fn run_tcp_host_on(
         }
     }
     drop(hs_tx);
-    drop(hs_rx);
+    // 开局前已接入但握手线程尚未回报的旁观者（典型：Python 旁观比 Rust Bot 慢）：
+    // 转交给主循环继续挂载，不能随 hs_rx 一起丢失。
+    let pending_spec_handle =
+        spawn_pending_spec_forwarder(hs_rx, spec_tx.clone(), shutdown.clone());
 
     // 开局首帧（tick-0 状态；与 run_headless 对齐）。
     push_frames(&engine, seat_v.iter().map(|s| &s.session), &BTreeSet::new());
@@ -613,6 +616,11 @@ fn run_tcp_host_on(
         // 新旁观者接入（后台 accept 线程 → 主循环挂载 + 立即推当帧）。
         while let Ok(prepared) = spec_rx.try_recv() {
             let slot = prepared.session.slot;
+            if prepared.session.role != Role::Spectator {
+                println!("[host] 拒绝连接: 对局已开始，仅接受旁观连接（slot {slot}）");
+                let _ = prepared.stream.shutdown(Shutdown::Both);
+                continue;
+            }
             if seat_v.iter().any(|s| s.session.slot == slot) {
                 println!("[host] 拒绝旁观连接: 席位 {slot} 重复声明");
                 let _ = prepared.stream.shutdown(Shutdown::Both);
@@ -720,6 +728,7 @@ fn run_tcp_host_on(
     // 连接强制 shutdown 后再 join；读线程在关闭 socket 与 drop 接收端后 join。
     shutdown.store(true, Ordering::SeqCst);
     let _ = join_with_timeout(spec_handle, Duration::from_secs(1));
+    let _ = join_with_timeout(pending_spec_handle, Duration::from_secs(1));
     drop(spec_rx);
     // drop 各席位命令接收端：解阻塞在满通道 send 上的读线程。
     drop(seat_cmd_rxs);
@@ -879,6 +888,39 @@ fn start_seat(
         },
         cmd_rx,
     ))
+}
+
+/// 开局前握手完成得比参赛席位晚的连接（典型是慢一拍的 Python 旁观者）：
+/// 后台轮询 `hs_rx`，只把 `Role::Spectator` 转交主循环的 `spec_rx` 挂载；
+/// 其余连接（对局开始后到达的参赛席位/握手失败）一律关闭。
+fn spawn_pending_spec_forwarder(
+    hs_rx: Receiver<Result<Prepared, (String, TcpStream)>>,
+    spec_tx: Sender<Prepared>,
+    shutdown: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        while !shutdown.load(Ordering::SeqCst) {
+            match hs_rx.try_recv() {
+                Ok(Ok(prepared)) => {
+                    if prepared.session.role == Role::Spectator {
+                        if spec_tx.send(prepared).is_err() {
+                            return;
+                        }
+                    } else {
+                        let slot = prepared.session.slot;
+                        println!("[host] 拒绝连接: 对局已开始，仅接受旁观连接（slot {slot}）");
+                        let _ = prepared.stream.shutdown(Shutdown::Both);
+                    }
+                }
+                Ok(Err((msg, stream))) => {
+                    println!("[host] 拒绝连接: {msg}");
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(2)),
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+    })
 }
 
 /// 后台旁观 accept 线程：监听器非阻塞轮询；只放行 `Role::Spectator`
@@ -1824,6 +1866,61 @@ mod tests {
         assert_eq!(summary.ticks, 1);
         drop(reader);
         drop(slow);
+    }
+
+    /// 旁观者在开局前已连上、但握手比参赛席位慢（Python 旁观 vs Rust Bot）：
+    /// 参赛席位到齐后仍须被挂载并收到观察帧，不能随预开局 hs_rx 一起丢弃。
+    #[test]
+    fn test_late_pregame_spectator_handshake_is_still_admitted() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let log = temp_log("late_pregame_spectator");
+        let host = spawn_host_on_listener(
+            listener,
+            2,
+            10,
+            true,
+            &log,
+            HostTimeouts {
+                accept: Duration::from_secs(2),
+                drain: Duration::from_millis(300),
+                handshake_total: Duration::from_secs(2),
+            },
+        );
+        // 旁观者先连上但不发握手（模拟慢速客户端）。
+        let mut spec = TcpStream::connect(addr).expect("spectator connect");
+        spec.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("read timeout");
+        thread::sleep(Duration::from_millis(40));
+        // 两个参赛席位快速完成握手 → 预开局 accept 循环退出（此时旁观握手线程仍在阻塞读）。
+        let _p0 = client_handshake(addr, &valid_handshake(0), Duration::from_secs(1))
+            .expect("seat 0 handshake");
+        let _p1 = client_handshake(addr, &valid_handshake(1), Duration::from_secs(1))
+            .expect("seat 1 handshake");
+        thread::sleep(Duration::from_millis(20));
+        // 旁观者现在才发送握手：仍应收到握手回执与至少一帧观察。
+        let spec_hs = spectator_handshake(9);
+        let hs_line = serde_json::to_string(&spec_hs).expect("serialize");
+        writeln!(spec, "{hs_line}").expect("write spectator handshake");
+        spec.flush().expect("flush spectator handshake");
+        let mut reader = BufReader::new(spec);
+        let mut reply = String::new();
+        reader.read_line(&mut reply).expect("spectator handshake reply");
+        let remote: Handshake =
+            serde_json::from_str(reply.trim_end()).expect("parse spectator reply");
+        verify_handshake(&spec_hs, &remote).expect("spectator handshake verified");
+        let mut obs_line = String::new();
+        reader
+            .read_line(&mut obs_line)
+            .expect("spectator should receive an observation frame");
+        assert!(!obs_line.is_empty(), "旁观连接不应被静默丢弃");
+        let obs: protocol::Observation =
+            serde_json::from_str(obs_line.trim_end()).expect("parse observation");
+        assert!(obs.tick <= 10, "首帧应在对局内: tick={}", obs.tick);
+        let res = host.join().expect("host thread");
+        let _ = std::fs::remove_file(&log);
+        let summary = res.expect("宿主应正常完成");
+        assert_eq!(summary.ticks, 10);
     }
 
     /// H3：join_with_timeout 对超时线程限时放弃（不永久阻塞）。

@@ -86,6 +86,8 @@ def main() -> int:
     scale = hs["coord_scale"]
     last_tick = -1
     end_seen = False
+    # PF5：`ore` 每 20 tick 才全量下发一次，非全量帧是空列表；沿用最近一次全量值。
+    ore_total = 0
     with open(args.out, "w", encoding="utf-8") as out:
         while True:
             line = f.readline()
@@ -99,6 +101,12 @@ def main() -> int:
             if tick == last_tick:
                 continue
             last_tick = tick
+            # 矿量缓存须在抽样跳帧之前更新（首次全量帧可能落在非 stride 帧上）。
+            ore = obs.get("ore")
+            ore_tick = int(obs.get("ore_tick", 0))
+            # 新宿主：仅 ore_tick == tick 的帧是全量；旧宿主无 ore_tick（恒 0，每帧都带 ore）。
+            if ore is not None and (ore_tick == tick or ore_tick == 0):
+                ore_total = sum(int(o.get("amount", 0)) for o in ore)
             end = obs.get("end_state")
             if tick % args.stride != 0 and end is None:
                 continue
@@ -107,7 +115,6 @@ def main() -> int:
             counts: dict[str, dict[str, int]] = {}
             buildings = []
             units = []
-            ore_total = sum(int(o.get("amount", 0)) for o in obs.get("ore", []))
             for e in entities:
                 owner = e["owner"]
                 kind = e["kind"]
