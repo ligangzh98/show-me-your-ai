@@ -69,10 +69,20 @@ pub enum BuildMethod {
 pub enum ItemCategory {
     /// 建筑（产出走「完成未放置 → 放置即完成」）。
     Building,
+    /// 防御建筑（独立「防御」队列：与核心建筑队列互不阻塞）。
+    Defense,
     /// 步兵。
     Infantry,
     /// 载具。
     Vehicle,
+}
+
+impl ItemCategory {
+    /// 建筑类条目（核心建筑或防御建筑）：完成走「完成未放置」、可维修/出售、
+    /// 占地图建筑格、计入建筑单槽与建造范围锚点。
+    pub fn is_structure(self) -> bool {
+        matches!(self, ItemCategory::Building | ItemCategory::Defense)
+    }
 }
 
 /// 采矿能力条目（`MineOre`，Task 10）：容量 + 每 tick 采集量，全整数。
@@ -139,10 +149,15 @@ pub struct ItemDef {
 }
 
 impl ItemDef {
-    /// 防御建筑：类别为 Building 且带武器（自动索敌原地开火）。
+    /// 防御建筑：类别为 [`ItemCategory::Defense`]（自动索敌原地开火）。
     /// UI 侧栏分类与 AI 防御逻辑共用此口径。
     pub fn is_defense(&self) -> bool {
-        self.category == ItemCategory::Building && self.weapon.is_some()
+        self.category == ItemCategory::Defense
+    }
+
+    /// 建筑类（核心建筑或防御建筑）：见 [`ItemCategory::is_structure`]。
+    pub fn is_structure(&self) -> bool {
+        self.category.is_structure()
     }
 
     /// 反坦克炮塔：防御建筑中慢速高伤者（冷却 > 20 tick）；
@@ -555,8 +570,9 @@ impl Ruleset {
 /// 条目增 `build_time` 施工时长 → v6；条目增 `speed` 移动速度 → v7；条目增
 /// `armor_permille` 护甲减伤（战斗，Task 15）→ v8；顶层增 `build_radius` /
 /// `max_queue_per_category` / `production_rate_permille`（P6 R1）→ v9；
-/// 条目增 `requires` 前置建筑（防御建筑需兵营）→ v10）。
-const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v10";
+/// 条目增 `requires` 前置建筑（防御建筑需兵营）→ v10；
+/// 条目类别新增 `Defense` 独立防御队列 → v11）。
+const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v11";
 
 // ---- 规范化编码：定长大端（与 `hash.rs` 同纪律）----
 
@@ -568,12 +584,13 @@ fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
 }
 
-/// 类别编码标签（Building = 0 / Infantry = 1 / Vehicle = 2）。
+/// 类别编码标签（Building = 0 / Infantry = 1 / Vehicle = 2 / Defense = 3）。
 fn category_tag(c: ItemCategory) -> u8 {
     match c {
         ItemCategory::Building => 0,
         ItemCategory::Infantry => 1,
         ItemCategory::Vehicle => 2,
+        ItemCategory::Defense => 3,
     }
 }
 

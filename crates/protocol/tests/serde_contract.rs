@@ -381,6 +381,11 @@ fn test_observation_production_and_end_frame_contract() {
     assert!(line.contains("\"pending_placement\":[4,3]"), "待放置完成序: {line}");
     assert!(line.contains("\"end_state\""), "终局帧键必须序列化: {line}");
     assert!(line.contains("\"category\":\"building\""), "类别线格式小写: {line}");
+    assert_eq!(
+        serde_json::to_string(&ProductionCategory::Defense).expect("序列化防御类别"),
+        "\"defense\"",
+        "防御建筑独立队列类别线格式 = defense"
+    );
     assert!(line.contains("\"verdict\":\"win\""), "结果线格式小写: {line}");
     assert!(line.contains("\"reason\":\"rout\""), "原因线格式小写: {line}");
 

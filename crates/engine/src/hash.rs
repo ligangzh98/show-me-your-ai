@@ -55,7 +55,7 @@ use crate::verdict::{PlayerResult, Reason, Verdict};
 /// `target_refinery`（矿车字段布局变更）→ v9。
 /// v15：Entity.order 改 OrderSummary（E1）、MinerState.stuck_ticks（E3）、
 /// DeployState.orig（E6）、败因集合入世界（E8）、map.cells 改摘要（E10）。
-pub const DOMAIN: &[u8] = b"ra2-world-state-v15";
+pub const DOMAIN: &[u8] = b"ra2-world-state-v16";
 
 /// 败因集合视图（E8 / 审查 D1）：`Engine` 持有的决定未来演进的败因状态。
 /// 世界级 [`hash_state`] 只哈希 `WorldState`；引擎级 [`hash_state_with_verdict`]
@@ -250,6 +250,7 @@ fn put_item_category(out: &mut Vec<u8>, c: &ItemCategory) {
         ItemCategory::Building => 0,
         ItemCategory::Infantry => 1,
         ItemCategory::Vehicle => 2,
+        ItemCategory::Defense => 3,
     });
 }
 

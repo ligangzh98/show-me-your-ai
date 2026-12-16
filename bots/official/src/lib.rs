@@ -473,8 +473,10 @@ impl OfficialBot {
             {
                 return false;
             }
-            if p.category == ProductionCategory::Building
-                && obs.pending_placement.iter().any(|&i| i == p.item)
+            if matches!(
+                p.category,
+                ProductionCategory::Building | ProductionCategory::Defense
+            ) && obs.pending_placement.iter().any(|&i| i == p.item)
             {
                 return false;
             }
@@ -625,9 +627,20 @@ impl OfficialBot {
         self.refresh_defense_threat(obs);
         let order = self.level.build_order();
         let low_power = obs.economy.power_supply < obs.economy.power_demand;
+        let pending_in = |cat: ProductionCategory| {
+            obs.pending_placement.iter().any(|&item| {
+                self.rules
+                    .item(item)
+                    .map(|it| it.category == cat)
+                    .unwrap_or(false)
+            })
+        };
         let building_busy = obs.production.iter().any(|q| {
             q.category == ProductionCategory::Building
-        }) || !obs.pending_placement.is_empty();
+        }) || pending_in(ProductionCategory::Building);
+        let defense_busy = obs.production.iter().any(|q| {
+            q.category == ProductionCategory::Defense
+        }) || pending_in(ProductionCategory::Defense);
         let in_power_stage = order
             .get(self.stage)
             .map(|(item, _)| *item == POWER_PLANT)
@@ -665,7 +678,7 @@ impl OfficialBot {
         // 守家防御：有威胁且建筑槽空闲时插队一栋（不推进正常建造序游标）。
         // 正常发展阶段没有威胁 → 永远不会触发，不拖慢经济节奏。
         if self.defense_st.is_none()
-            && !building_busy
+            && !defense_busy
             && self.stage >= order.len()
             && counts.get(MINER) > 0
             && obs.tick < self.defense_until
@@ -713,7 +726,7 @@ impl OfficialBot {
                     out.push(self.cmd(
                         obs.tick,
                         CommandKind::CancelProduction {
-                            category: ProductionCategory::Building,
+                            category: ProductionCategory::Defense,
                         },
                     ));
                 }
@@ -731,7 +744,7 @@ impl OfficialBot {
                     self.next_defense = obs.tick.saturating_add(DEFENSE_COOLDOWN);
                 } else {
                     self.defense_st = Some(st);
-                    return; // 防御期间暂停正常建造序（建筑队列单槽）
+                    // 防御队列独立于核心建筑队列：不 return，继续推进其它阶段。
                 }
             }
         }
@@ -897,8 +910,13 @@ impl OfficialBot {
                     && funds >= cost
                     && !starves_miner
                 {
+                    let category = self
+                        .rules
+                        .item(item)
+                        .map(|it| it.category)
+                        .unwrap_or(ProductionCategory::Building);
                     out.push(self.cmd(obs.tick, CommandKind::Build { item }));
-                    self.note_spend(obs, counts, item, ProductionCategory::Building, cost);
+                    self.note_spend(obs, counts, item, category, cost);
                     st.sent_at = Some(obs.tick);
                     st.next_action = obs.tick + PROBE_EVERY;
                 }
@@ -929,11 +947,14 @@ impl OfficialBot {
                             st.cursor = 0;
                             st.place_attempts = 0;
                         } else {
+                            let category = self
+                                .rules
+                                .item(item)
+                                .map(|it| it.category)
+                                .unwrap_or(ProductionCategory::Building);
                             out.push(self.cmd(
                                 obs.tick,
-                                CommandKind::CancelProduction {
-                                    category: ProductionCategory::Building,
-                                },
+                                CommandKind::CancelProduction { category },
                             ));
                             *st = BuildStage::fresh();
                             st.next_action = obs.tick + PROBE_EVERY;
@@ -1451,7 +1472,7 @@ impl OfficialBot {
                     && self
                         .rules
                         .item(e.kind)
-                        .map(|it| it.category == ProductionCategory::Building)
+                        .map(|it| matches!(it.category, ProductionCategory::Building | ProductionCategory::Defense))
                         .unwrap_or(false)
             })
             .map(|e| {
@@ -3179,7 +3200,7 @@ mod tests {
             let mut o = obs_at(tick, entities, 5000);
             o.pending_placement = pending;
             if prod {
-                o.production = vec![queue_item(BUNKER, ProductionCategory::Building, 0, 500_000)];
+                o.production = vec![queue_item(BUNKER, ProductionCategory::Defense, 0, 500_000)];
             }
             o
         };
@@ -3289,7 +3310,7 @@ mod tests {
         // 威胁过期（之后一直无敌人/无伤害），且 bunker 卡在生产队列里：应取消并收敛，
         // 不能永久卡住正常建造序。
         let mut o = obs_at(400, vec![cy.clone()], 3000);
-        o.production = vec![queue_item(BUNKER, ProductionCategory::Building, 100, 500_000)];
+        o.production = vec![queue_item(BUNKER, ProductionCategory::Defense, 100, 500_000)];
         let c = bot.on_observation(&o);
         assert!(
             c.iter().any(|x| matches!(x.kind, CommandKind::CancelProduction { .. })),

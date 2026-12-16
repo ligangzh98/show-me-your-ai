@@ -638,10 +638,10 @@ fn test_hash_changes_when_cell_walkability_changes() {
     assert_ne!(hash_state(&w), h, "cells 可走性变化必须改变哈希");
 }
 
-/// 哈希域为 v15（V1 批次收口）。
+/// 哈希域为 v16（防御建筑独立队列）。
 #[test]
-fn test_domain_is_v15() {
-    assert_eq!(engine::hash::DOMAIN, b"ra2-world-state-v15");
+fn test_domain_is_v16() {
+    assert_eq!(engine::hash::DOMAIN, b"ra2-world-state-v16");
 }
 
 /// 规约 M0-UNIT 4：日志游标不是世界状态，绝不进哈希。

@@ -280,13 +280,15 @@ pub struct EconomySummary {
 
 /// 生产类别（协议视图；与规则数据表条目 `category` 同口径）。
 ///
-/// `building` → 完成进「完成未放置」、`infantry`/`vehicle` → 完成出兵。
+/// `building`/`defense` → 完成进「完成未放置」、`infantry`/`vehicle` → 完成出兵。
+/// `defense` 为独立防御建筑队列（与核心建筑 `building` 互不阻塞）。
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub enum ProductionCategory {
     Building,
     Infantry,
     Vehicle,
+    Defense,
 }
 
 /// 己方生产队列条目（[`Observation::production`] 元素）。

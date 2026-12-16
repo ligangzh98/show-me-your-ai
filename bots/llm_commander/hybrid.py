@@ -98,7 +98,7 @@ def parse_intent(text, rules, map_size):
         for name in build_order:
             if name not in rules:
                 errors.append("未知条目：%s" % name)
-            elif rules[name].get("category") != "building":
+            elif rules[name].get("category") not in ("building", "defense"):
                 errors.append("build_order 只能计划建筑：%s" % name)
 
     miner_target = obj.get("miner_target", 2)
@@ -297,7 +297,7 @@ def _own_building_rects(obs, rules):
         if e["owner"] != obs["you"]:
             continue
         hit = index.get(e["kind"])
-        if hit and rules.get(hit[0], {}).get("category") == "building":
+        if hit and rules.get(hit[0], {}).get("category") in ("building", "defense"):
             fp = hit[1]
             out.append((e["gx"], e["gy"], fp[0], fp[1]))
     return out
@@ -859,7 +859,7 @@ def resolve_attack_point(obs, rules, layers, intent):
     buildings = [
         e
         for e in enemies
-        if rules.get(_item_name_by_id(rules, e["kind"]) or "", {}).get("category") == "building"
+        if rules.get(_item_name_by_id(rules, e["kind"]) or "", {}).get("category") in ("building", "defense")
     ]
     cands = conyards or buildings or enemies
     target = min(cands, key=lambda e: (_cheb((e["gx"], e["gy"]), (cx, cy)), e["id"]))

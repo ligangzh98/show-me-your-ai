@@ -1365,7 +1365,7 @@ fn test_first_toml_vehicle_stats() {
     let v = r.items.get(&VEHICLE).expect("载具条目");
     assert_eq!(v.hp, 550, "R3：载具 hp 300→550（钉死数据表）");
     assert_eq!(v.cost, 700);
-
+}
 
 /// 防御建筑前置：机枪碉堡/反坦克炮塔须有**已完成的兵营**才能入队。
 #[test]
@@ -1382,9 +1382,9 @@ fn test_defense_buildings_require_completed_barracks() {
             Err(CmdError::MissingPrerequisite { player: 0, item, requires: BARRACKS }),
             "无兵营不得入队防御建筑 {item}"
         );
-        assert!(q(&w, 0, ItemCategory::Building).is_empty(), "拒绝不得动队列");
+        assert!(q(&w, 0, ItemCategory::Defense).is_empty(), "拒绝不得动队列");
     }
-    // 兵营完成后可入队（建筑单槽；两次分别测）。
+    // 兵营完成后可入队（防御建筑独立队列；两次分别测）。
     for item in [BUNKER, ANTI_TANK] {
         let mut w = world(
             10_000,
@@ -1394,7 +1394,63 @@ fn test_defense_buildings_require_completed_barracks() {
             ],
         );
         apply_enqueue(&mut w, &r, 0, item).expect("兵营完成后应可造防御建筑");
-        assert_eq!(q(&w, 0, ItemCategory::Building).len(), 1);
+        assert_eq!(q(&w, 0, ItemCategory::Defense).len(), 1);
+        assert!(q(&w, 0, ItemCategory::Building).is_empty(), "不得混入核心建筑队列");
     }
 }
+
+/// 四栏独立队列：核心建筑在造/待放置不阻塞防御建筑，反之亦然；
+/// 同一栏仍各自单槽；完成同 tick 各进 pending；取消按栏隔离。
+#[test]
+fn test_defense_and_building_queues_are_independent() {
+    use engine::economy::production::apply_cancel_production;
+    const BUNKER: ItemId = 10;
+    let r = rules();
+    let mut r = r;
+    // 加速到瞬间完成，省循环。
+    r.production_rate_permille = 1_000_000;
+    let mut w = world(
+        10_000,
+        vec![
+            conyard_ent(1, 0, CONYARD, 0, 0),
+            conyard_ent(2, 0, BARRACKS, 10, 10),
+        ],
+    );
+    // 核心建筑在造时，防御建筑仍可入队。
+    apply_enqueue(&mut w, &r, 0, POWER_PLANT).expect("核心建筑可入队");
+    apply_enqueue(&mut w, &r, 0, BUNKER).expect("核心建筑在造时防御建筑仍可入队");
+    assert_eq!(q(&w, 0, ItemCategory::Building).len(), 1);
+    assert_eq!(q(&w, 0, ItemCategory::Defense).len(), 1);
+    // 各自同栏单槽仍生效。
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, WAR_FACTORY),
+        Err(CmdError::QueueBusy { player: 0, item: WAR_FACTORY })
+    );
+    assert_eq!(
+        apply_enqueue(&mut w, &r, 0, BUNKER),
+        Err(CmdError::QueueBusy { player: 0, item: BUNKER })
+    );
+    // 两条队列同 tick 并行推进完成 → 两个待放置并存。
+    for _ in 0..5 {
+        tick_production(&mut w, &r, &full_power());
+    }
+    assert!(w.queues.is_empty(), "两条队列均已完成");
+    assert_eq!(
+        w.pending_placement,
+        vec![(0, POWER_PLANT), (0, BUNKER)],
+        "核心建筑与防御建筑各自进入待放置"
+    );
+    // 待放置也按栏占用：核心建筑 pending 不挡防御建筑，但同栏新单被挡。
+    let mut w2 = w.clone();
+    assert!(apply_enqueue(&mut w2, &r, 0, POWER_PLANT).is_err());
+    assert!(apply_enqueue(&mut w2, &r, 0, BUNKER).is_err());
+    // 取消核心栏的待放置只移除核心建筑并退款，不动防御待放置。
+    let funds_before = w2.players[&0].funds;
+    apply_cancel_production(&mut w2, &r, 0, ItemCategory::Building).expect("取消核心待放置");
+    assert_eq!(w2.pending_placement, vec![(0, BUNKER)]);
+    assert_eq!(
+        w2.players[&0].funds,
+        funds_before + r.items[&POWER_PLANT].cost,
+        "只退核心建筑全款"
+    );
 }

@@ -40,7 +40,7 @@ pub fn apply_repair(
     let Some(def) = rules.items.get(&e.kind) else {
         return Err(CmdError::UnknownItem { item: e.kind });
     };
-    if def.category != ItemCategory::Building {
+    if !def.is_structure() {
         return Err(CmdError::NoSuchEntity { id: building });
     }
     if matches!(e.deploy, Some(crate::state::DeployState::BuildingUnderConstruction { .. })) {
@@ -70,7 +70,7 @@ pub fn apply_sell(
     let Some(def) = rules.items.get(&e.kind) else {
         return Err(CmdError::UnknownItem { item: e.kind });
     };
-    if def.category != ItemCategory::Building {
+    if !def.is_structure() {
         return Err(CmdError::NoSuchEntity { id: building });
     }
     if matches!(e.deploy, Some(crate::state::DeployState::BuildingUnderConstruction { .. })) {

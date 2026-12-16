@@ -249,7 +249,7 @@ pub fn damaged_own_buildings(
         let is_building = rules
             .items
             .get(&e.kind)
-            .map(|d| d.category == ItemCategory::Building)
+            .map(|d| d.is_structure())
             .unwrap_or(false);
         if !is_building {
             continue;

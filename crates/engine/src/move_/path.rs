@@ -68,7 +68,7 @@ pub fn building_cells(world: &crate::state::WorldState, rules: &crate::ruleset::
     let mut set: BTreeSet<(i32, i32)> = BTreeSet::new();
     for e in world.entities.values() {
         let Some(def) = rules.items.get(&e.kind) else { continue };
-        if def.category != crate::ruleset::ItemCategory::Building {
+        if !def.is_structure() {
             continue;
         }
         let x0 = e.pos_x.0.div_euclid(protocol::COORD_SCALE) as i32;

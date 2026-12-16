@@ -36,7 +36,7 @@ pub fn has_build_means(world: &WorldState, rules: &Ruleset, player: PlayerId) ->
             continue;
         }
         let Some(def) = rules.items.get(&e.kind) else { continue };
-        if def.category == crate::ruleset::ItemCategory::Building {
+        if def.is_structure() {
             return true;
         }
         // ② 可机动基地车（可以重新展开重建）。
@@ -56,7 +56,7 @@ pub fn has_build_means(world: &WorldState, rules: &Ruleset, player: PlayerId) ->
         }
         for entry in queue {
             let Some(def) = rules.items.get(&entry.item) else { continue };
-            if def.category == crate::ruleset::ItemCategory::Building
+            if def.is_structure()
                 || def.build_method().is_some()
             {
                 return true;

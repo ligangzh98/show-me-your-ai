@@ -1003,3 +1003,21 @@ data/maps/*
 **防御建筑造型调整（2026-12-16）**：`blender_models.py` 压低机枪碉堡（矮胖掩体，顶高约 0.47 格），
 加高反坦克炮塔（八角炮座+高置炮塔，顶高约 0.76 格）；重烘 8 阵营并更新 `sprites_meta.rs`：
 bunker `67×50`（origin 34,38）、anti_tank_turret `54×62`（origin 27,52）。client 测试通过。
+
+**四栏独立队列（2026-12-16 用户要求）**：
+- 新增 `ItemCategory::Defense` / 协议 `ProductionCategory::Defense`（线格式 `"defense"`），
+  `first.toml` 的 `bunker`/`anti_tank_turret` 改为 `category = "defense"`，形成独立「防御」栏队列：
+  核心建筑（Building）与防御建筑（Defense）各自单槽、并行推进、待放置互不占用；步兵/载具照旧独立。
+- 引擎：`ItemDef::is_structure()` = Building|Defense（维修/出售、占建筑格/建造半径、击溃/超时建筑判定、
+  pending 完成语义共用）；`apply_enqueue` 防御队列要求已完成建造厂（produces=Building）并受 `requires`
+  前置限制；pending 占槽/取消按类别过滤；`complete_entry` 结构建筑进 `pending_placement`；
+  世界哈希域 **v16**（`put_item_category` 新增 3）、`RULESET_DOMAIN` **v11**、engine **0.36.0**、
+  protocol **0.13.0**（均不兼容旧运行）。
+- 客户端：`sidebar_tab` 直接按类别 0..3；`can_enqueue` 核心/防御各自单槽并检查对应 pending；
+  维修/出售面板、图标/精灵/选中判定用 `is_structure()`；右键取消按条目类别；守卫/建筑类逻辑同步。
+- 官方 AI：`BotRules` 防御条目类别 `Defense`；`building_busy` 只看核心栏、`defense_busy` 只看防御栏；
+  防御阶段不再 `return` 阻塞其它阶段；`advance_stage` 的扣款/取消类别按条目规则表类别；
+  建造范围锚点含防御建筑；放置/生产中确认独立。LLM 指挥 hybrid 的 building 类判定包含 `defense`。
+- 测试：引擎 `test_defense_and_building_queues_are_independent`（双队列并行/各自单槽/双 pending/按栏取消退款）、
+  client can_enqueue 双向不阻塞、AI/协议用例；`cargo test --workspace` 全绿；golden hash 全部重录；
+  Python 三个自检 + `run_multi_matches.py --self-check` OK；medium vs weak seed1 4801 tick 正常击溃（双方造碉堡）。

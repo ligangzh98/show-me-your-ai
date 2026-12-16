@@ -52,7 +52,10 @@ fn item(
             cost,
             footprint,
             power,
-            is_unit: category != ProductionCategory::Building,
+            is_unit: !matches!(
+                category,
+                ProductionCategory::Building | ProductionCategory::Defense
+            ),
             category,
             hp,
             damage,
@@ -96,8 +99,8 @@ impl BotRules {
             item(INFANTRY, 200, (1, 1), 0, ProductionCategory::Infantry, 125, 15, 4, 24),
             item(VEHICLE, 700, (1, 1), 0, ProductionCategory::Vehicle, 550, 30, 5, 30),
             // 防御建筑：机枪碉堡（不耗电）、反坦克炮塔（耗电 40）；都需兵营（6）完成后可造。
-            item_req(10, 500, (1, 1), 0, ProductionCategory::Building, 650, 14, 5, 10, Some(6)),
-            item_req(11, 900, (1, 1), -40, ProductionCategory::Building, 750, 60, 6, 40, Some(6)),
+            item_req(10, 500, (1, 1), 0, ProductionCategory::Defense, 650, 14, 5, 10, Some(6)),
+            item_req(11, 900, (1, 1), -40, ProductionCategory::Defense, 750, 60, 6, 40, Some(6)),
         ];
         BotRules {
             items: entries.into_iter().collect(),

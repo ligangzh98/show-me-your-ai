@@ -89,7 +89,7 @@ pub fn hud_click(
                     let is_building = rules
                         .items
                         .get(&e.kind)
-                        .map(|d| d.category == ItemCategory::Building)
+                        .map(|d| d.is_structure())
                         .unwrap_or(false);
                     if is_building && e.owner == ui.slot {
                         let (rr, sr) = ui::selection_action_rects_for(screen);

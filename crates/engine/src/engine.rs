@@ -741,6 +741,7 @@ fn apply_command(
                 protocol::ProductionCategory::Building => crate::ruleset::ItemCategory::Building,
                 protocol::ProductionCategory::Infantry => crate::ruleset::ItemCategory::Infantry,
                 protocol::ProductionCategory::Vehicle => crate::ruleset::ItemCategory::Vehicle,
+                protocol::ProductionCategory::Defense => crate::ruleset::ItemCategory::Defense,
             };
             let _ = crate::economy::production::apply_cancel_production(world, rules, player, cat);
         }

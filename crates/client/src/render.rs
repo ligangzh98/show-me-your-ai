@@ -764,7 +764,7 @@ fn draw_ground(scene: &Scene) {
 
 /// 图标用：按条目类别推导 `is_unit`，其余同 [`sprite_key`]。
 pub fn sprite_key_for_icon(def: Option<&engine::ruleset::ItemDef>) -> Option<&'static str> {
-    let is_unit = def.map(|d| d.category != ItemCategory::Building).unwrap_or(false);
+    let is_unit = def.map(|d| !d.is_structure()).unwrap_or(false);
     sprite_key(def, is_unit)
 }
 
@@ -844,7 +844,7 @@ fn draw_entities(scene: &Scene) {
             .map(|d| (d.footprint.0 as f32, d.footprint.1 as f32))
             .unwrap_or((1.0, 1.0));
         let is_unit = def
-            .map(|d| d.category != engine::ruleset::ItemCategory::Building)
+            .map(|d| !d.is_structure())
             .unwrap_or(true);
         // 履带帧只在「显示位置落后于权威位置」时推进（停下就回第 0 帧）。
         let moving = (gx - art::fixed_to_grid(e.pos_x)).abs() > 0.02
@@ -1152,7 +1152,7 @@ fn draw_menu(scene: &Scene) {
                             .items
                             .get(&e.kind)
                             .map(|d| match def.category {
-                                ItemCategory::Building => d.is_conyard,
+                                ItemCategory::Building | ItemCategory::Defense => d.is_conyard,
                                 c => d.produces == Some(c),
                             })
                             .unwrap_or(false)
@@ -1313,7 +1313,7 @@ mod tests {
             can_deploy: false,
             produces_conyard: false,
             is_conyard: false,
-            category: engine::ruleset::ItemCategory::Building,
+            category: engine::ruleset::ItemCategory::Defense,
             produces: None,
             build_time: 1,
             speed: 0,

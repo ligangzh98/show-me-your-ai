@@ -250,6 +250,7 @@ fn wire_category(category: ItemCategory) -> ProductionCategory {
         ItemCategory::Building => ProductionCategory::Building,
         ItemCategory::Infantry => ProductionCategory::Infantry,
         ItemCategory::Vehicle => ProductionCategory::Vehicle,
+        ItemCategory::Defense => ProductionCategory::Defense,
     }
 }
 

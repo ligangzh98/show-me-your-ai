@@ -275,7 +275,7 @@ fn within_build_radius(
         let Some(ed) = rules.items.get(&kind) else {
             return false;
         };
-        if ed.category != ItemCategory::Building {
+        if !ed.is_structure() {
             return false;
         }
         let (bw, bh) = (i64::from(ed.footprint.0), i64::from(ed.footprint.1));

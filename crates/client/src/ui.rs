@@ -85,7 +85,7 @@ fn draw_icon(
             }
         }
     }
-    let is_unit = def.map(|d| d.category != ItemCategory::Building).unwrap_or(false);
+    let is_unit = def.map(|d| !d.is_structure()).unwrap_or(false);
     let model_id = if is_unit {
         if def.map(|d| d.mine_ore.is_some()).unwrap_or(false) {
             art::MODEL_HARVESTER
@@ -128,13 +128,8 @@ fn draw_icon(
 /// 侧栏页签归属：0 建造（核心建筑）/ 1 防御（带武器建筑）/ 2 步兵 / 3 载具。
 pub fn sidebar_tab(def: &engine::ruleset::ItemDef) -> usize {
     match def.category {
-        ItemCategory::Building => {
-            if def.is_defense() {
-                1
-            } else {
-                0
-            }
-        }
+        ItemCategory::Building => 0,
+        ItemCategory::Defense => 1,
         ItemCategory::Infantry => 2,
         ItemCategory::Vehicle => 3,
     }
@@ -201,7 +196,7 @@ pub fn can_enqueue(
             None => return false,
         };
         let kind_ok = match def.category {
-            ItemCategory::Building => d.is_conyard,
+            ItemCategory::Building | ItemCategory::Defense => d.is_conyard,
             c => d.produces == Some(c),
         };
         if !kind_ok {
@@ -229,19 +224,27 @@ pub fn can_enqueue(
             return (false, l10n::ui(lang, "missing_required_building"));
         }
     }
-    // 建筑单槽：已有在建/待放置就不可再下单。
-    // P1 E5：**任意待放置建筑**都占用建筑槽（不只同 kind），与引擎一致。
-    if def.category == ItemCategory::Building {
-        let busy = obs
-            .production
-            .iter()
-            .any(|q| q.category == ProductionCategory::Building)
-            || !obs.pending_placement.is_empty();
+    // 建筑类各自独立单槽：核心建筑（Building）与防御建筑（Defense）互不占用；
+    // 同槽已有在建/待放置才不可再下单（与引擎 apply_enqueue 同口径）。
+    if def.category.is_structure() {
+        let slot = if def.category == ItemCategory::Defense {
+            ProductionCategory::Defense
+        } else {
+            ProductionCategory::Building
+        };
+        let busy = obs.production.iter().any(|q| q.category == slot)
+            || obs.pending_placement.iter().any(|&item| {
+                rules
+                    .items
+                    .get(&item)
+                    .map(|d| d.category == def.category)
+                    .unwrap_or(false)
+            });
         if busy {
             return (false, l10n::ui(lang, "already_building"));
         }
     } else {
-        // 同类别队列上限读规则表（P6 R1：`max_queue_per_category`，默认 100）。
+        // 单位同类别队列上限读规则表（P6 R1：`max_queue_per_category`，默认 100）。
         let want = match def.category {
             ItemCategory::Infantry => ProductionCategory::Infantry,
             _ => ProductionCategory::Vehicle,
@@ -718,7 +721,7 @@ pub fn draw_selection_panel(
         c(TEXT_DIM),
     );
     // 建筑：维修 / 出售按钮（己方、已完成）
-    let is_building = def.category == ItemCategory::Building;
+    let is_building = def.is_structure();
     if is_building && e.owner == obs.you {
         let (rr, sr) = selection_action_rects();
         let repairing = e.repairing;
@@ -2025,7 +2028,7 @@ mod tests {
     const ANTI_TANK: u32 = 6;
 
     fn defense_def(cost: i64, damage: i64, range: i64, cooldown_ticks: u64) -> ItemDef {
-        let mut d = def((1, 1), ItemCategory::Building, false, None, cost);
+        let mut d = def((1, 1), ItemCategory::Defense, false, None, cost);
         d.weapon = Some(engine::ruleset::WeaponDef { damage, range, cooldown_ticks });
         d.requires = Some(BARRACKS);
         d
@@ -2377,8 +2380,50 @@ mod tests {
             (false, "缺少前置建筑（需要兵营）"),
             "兵营在建不得造碉堡"
         );
+        // 四栏独立：核心建筑队列/待放置在忙时，防御建筑仍可下单。
+        let mut core_busy = o.clone();
+        core_busy.production = vec![protocol::QueueItemView {
+            item: POWER,
+            category: ProductionCategory::Building,
+            progress: 0,
+            total: 600_000,
+        }];
+        assert_eq!(
+            can_enqueue(Lang::Zh, Some(&core_busy), &r, 0, BUNKER),
+            (true, ""),
+            "核心建筑在造不阻塞防御建筑"
+        );
         let mut pending = o.clone();
         pending.pending_placement = vec![BUNKER];
         assert_eq!(can_enqueue(Lang::Zh, Some(&pending), &r, 0, ANTI_TANK), (false, "已在建造"));
+        assert_eq!(
+            can_enqueue(Lang::Zh, Some(&pending), &r, 0, POWER),
+            (true, ""),
+            "防御建筑待放置不阻塞核心建筑"
+        );
+        let mut pending_core = o.clone();
+        pending_core.pending_placement = vec![POWER];
+        assert_eq!(
+            can_enqueue(Lang::Zh, Some(&pending_core), &r, 0, BUNKER),
+            (true, ""),
+            "核心建筑待放置不阻塞防御建筑"
+        );
+        let mut def_busy = o.clone();
+        def_busy.production = vec![protocol::QueueItemView {
+            item: BUNKER,
+            category: ProductionCategory::Defense,
+            progress: 0,
+            total: 500_000,
+        }];
+        assert_eq!(
+            can_enqueue(Lang::Zh, Some(&def_busy), &r, 0, BUNKER),
+            (false, "已在建造"),
+            "防御栏自身仍单槽"
+        );
+        assert_eq!(
+            can_enqueue(Lang::Zh, Some(&def_busy), &r, 0, POWER),
+            (true, ""),
+            "防御建筑在造不阻塞核心建筑"
+        );
     }
 }

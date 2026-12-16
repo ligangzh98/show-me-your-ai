@@ -298,7 +298,13 @@ pub fn apply_enqueue(
     if !world.players.contains_key(&player) {
         return Err(CmdError::NoSuchPlayer { player });
     }
-    if !has_completed_producer(world, rules, player, def.category) {
+    // 防御建筑与核心建筑同由建造厂（produces = Building）生产。
+    let producer_category = if def.category == ItemCategory::Defense {
+        ItemCategory::Building
+    } else {
+        def.category
+    };
+    if !has_completed_producer(world, rules, player, producer_category) {
         return Err(CmdError::NoProductionBuilding { player, item });
     }
     // 前置建筑（`requires`）：该席位须有**已完成**的前置建筑实体（例：防御建筑需兵营）。
@@ -316,19 +322,26 @@ pub fn apply_enqueue(
     let category = def.category;
     // **建筑单槽**（用户口径）：一次只能造一栋；单位可排队多条。
     // E5（审查 B11，Q2 批准）：待放置建筑同样占用建筑槽。
-    if category == ItemCategory::Building {
+    if category.is_structure() {
         let busy = world
             .queues
-            .get(&(player, ItemCategory::Building))
+            .get(&(player, category))
             .map(|q| !q.is_empty())
             .unwrap_or(false)
-            || world.pending_placement.iter().any(|(p, _)| *p == player);
+            || world.pending_placement.iter().any(|(p, pend_item)| {
+                *p == player
+                    && rules
+                        .items
+                        .get(pend_item)
+                        .map(|d| d.category == category)
+                        .unwrap_or(false)
+            });
         if busy {
             return Err(CmdError::QueueBusy { player, item });
         }
     }
-    // **队列上限**（单位类别；建筑单槽已在上方拦住）：防 0 元无限堆单。
-    if category != ItemCategory::Building {
+    // **队列上限**（单位类别；建筑类单槽已在上方拦住）：防 0 元无限堆单。
+    if !category.is_structure() {
         let len = world
             .queues
             .get(&(player, category))
@@ -518,7 +531,7 @@ pub fn tick_production(
 fn complete_entry(world: &mut WorldState, rules: &Ruleset, player: PlayerId, entry: &QueueEntry) {
     // 条目缺失规则表属不变量违例：防御性丢弃（不生成、不退款、不 panic）。
     let Some(def) = rules.items.get(&entry.item) else { return };
-    if def.category == ItemCategory::Building {
+    if def.is_structure() {
         // 完成未放置：不是建造手段（无 DeployState 语义、不入实体表）、不否决 rout。
         world.pending_placement.push((player, entry.item));
     } else {
@@ -639,8 +652,15 @@ pub fn apply_cancel_production(
     let queue_empty = world.queues.get(&key).is_none_or(|q| q.is_empty());
     // E5（审查 B11，Q2 批准）：队列为空时，建筑类别可取消本席位最早的待放置条目
     // （待放置条目已完成并付清全款 → 按条目 cost 全额退款）。
-    if category == ItemCategory::Building && queue_empty {
-        if let Some(pos) = world.pending_placement.iter().position(|(p, _)| *p == player) {
+    if category.is_structure() && queue_empty {
+        if let Some(pos) = world.pending_placement.iter().position(|(p, pend_item)| {
+            *p == player
+                && rules
+                    .items
+                    .get(pend_item)
+                    .map(|d| d.category == category)
+                    .unwrap_or(false)
+        }) {
             let (_, item) = world.pending_placement.remove(pos);
             let refund = rules.items.get(&item).map_or(0, |d| d.cost.max(0));
             if let Some(ps) = world.players.get_mut(&player) {

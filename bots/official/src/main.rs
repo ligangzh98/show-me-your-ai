@@ -140,6 +140,7 @@ fn bot_rules_from_engine(rules: &engine::Ruleset) -> BotRules {
             engine::ItemCategory::Building => protocol::ProductionCategory::Building,
             engine::ItemCategory::Infantry => protocol::ProductionCategory::Infantry,
             engine::ItemCategory::Vehicle => protocol::ProductionCategory::Vehicle,
+            engine::ItemCategory::Defense => protocol::ProductionCategory::Defense,
         };
         let (damage, range, cooldown_ticks) = match &def.weapon {
             Some(w) => (w.damage, w.range, w.cooldown_ticks),
@@ -151,7 +152,7 @@ fn bot_rules_from_engine(rules: &engine::Ruleset) -> BotRules {
                 cost: def.cost,
                 footprint: (def.footprint.0 as i32, def.footprint.1 as i32),
                 power: def.power,
-                is_unit: category != protocol::ProductionCategory::Building,
+                is_unit: !matches!(category, protocol::ProductionCategory::Building | protocol::ProductionCategory::Defense),
                 category,
                 hp: def.hp,
                 damage,

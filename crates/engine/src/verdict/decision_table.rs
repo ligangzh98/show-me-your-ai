@@ -74,7 +74,7 @@ pub fn timeout_score(world: &WorldState, rules: &Ruleset, p: PlayerId) -> (u32, 
         if def.build_method() == Some(BuildMethod::Conyard) {
             conyards = conyards.saturating_add(1);
         }
-        if def.category != ItemCategory::Building {
+        if !def.is_structure() {
             army += i128::from(def.cost);
         }
     }

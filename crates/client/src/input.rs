@@ -307,7 +307,7 @@ pub fn select_screen_rect(
         let is_unit = rules
             .items
             .get(&e.kind)
-            .map(|d| d.category != ItemCategory::Building)
+            .map(|d| !d.is_structure())
             .unwrap_or(true);
         let top_z = if is_unit { 0.5 } else { 1.6 };
         let (mut sx0, mut sy0, mut sx1, mut sy1) =
@@ -695,7 +695,7 @@ impl UiState {
                 .filter(|e| e.owner == self.slot && e.kind == q.item)
                 .count() as u32;
             if own_now > q.own_count0 {
-                if q.category == ItemCategory::Building {
+                if q.category.is_structure() {
                     completed_building = Some(q.item);
                 }
                 return false;
@@ -1151,6 +1151,7 @@ impl UiState {
         let Some(def) = rules.items.get(&item) else { return Vec::new() };
         let category = match def.category {
             ItemCategory::Building => protocol::ProductionCategory::Building,
+            ItemCategory::Defense => protocol::ProductionCategory::Defense,
             ItemCategory::Infantry => protocol::ProductionCategory::Infantry,
             ItemCategory::Vehicle => protocol::ProductionCategory::Vehicle,
         };
@@ -1187,7 +1188,7 @@ impl UiState {
     ) -> Vec<PlayerCommand> {
         let Some(def) = rules.items.get(&item) else { return Vec::new() };
         match def.category {
-            ItemCategory::Building => {
+            ItemCategory::Building | ItemCategory::Defense => {
                 // 已完工待放置 → 点图标 = **重新进入放置预览**（绿色方格）。
                 if pending.contains(&item) {
                     self.menu_open = false;
@@ -1214,7 +1215,7 @@ impl UiState {
                     .count() as u32;
                 self.queue.push(QueueEntry {
                     item,
-                    category: ItemCategory::Building,
+                    category: def.category,
                     issued_tick: self.tick,
                     own_count0: count0,
                 });

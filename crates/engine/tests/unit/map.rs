@@ -431,7 +431,7 @@ fn test_ruleset_has_defense_buildings() {
     let r = rules();
     assert_eq!(r.items.len(), 11, "在 9 个基础条目外加 bunker + anti_tank_turret");
     let bunker = r.items.get(&10).expect("bunker 条目应存在");
-    assert_eq!(bunker.category, engine::ItemCategory::Building);
+    assert_eq!(bunker.category, engine::ItemCategory::Defense, "防御建筑独立类别/队列");
     assert_eq!(bunker.footprint, (1, 1));
     assert_eq!((bunker.hp, bunker.cost, bunker.power), (650, 500, 0), "碉堡不耗电");
     assert!(bunker.is_defense());
@@ -441,7 +441,7 @@ fn test_ruleset_has_defense_buildings() {
     assert_eq!((bw.damage, bw.range, bw.cooldown_ticks), (14, 5, 10));
 
     let at = r.items.get(&11).expect("anti_tank_turret 条目应存在");
-    assert_eq!(at.category, engine::ItemCategory::Building);
+    assert_eq!(at.category, engine::ItemCategory::Defense, "防御建筑独立类别/队列");
     assert_eq!(at.footprint, (1, 1));
     assert_eq!((at.hp, at.cost, at.power), (750, 900, -40), "炮塔耗电 40");
     assert!(at.is_defense());

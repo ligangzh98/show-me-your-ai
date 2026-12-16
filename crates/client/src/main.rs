@@ -751,7 +751,7 @@ fn handle_audio_events(
         let Some(def) = rules.items.get(kind) else { continue };
         if def.is_conyard {
             a.eva(&a.conyard_ready);
-        } else if def.category == engine::ruleset::ItemCategory::Building {
+        } else if def.is_structure() {
             a.eva(&a.building_complete);
         } else {
             a.eva(&a.unit_ready);
@@ -1072,7 +1072,7 @@ impl Game {
             && self.ui.placing.is_none()
         {
             if let Some((item, _)) = self.rules.items.iter().find(|(_, d)| {
-                d.category == engine::ruleset::ItemCategory::Building
+                d.is_structure()
             }) {
                 self.ui.placing = Some(*item);
             }
@@ -1708,7 +1708,7 @@ fn demo_fire(
                     rules
                         .items
                         .get(item)
-                        .map(|d| d.category == engine::ruleset::ItemCategory::Building)
+                        .map(|d| d.is_structure())
                         .unwrap_or(false)
                 })
                 .map(|(_, r)| *r)
