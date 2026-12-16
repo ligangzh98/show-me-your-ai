@@ -1177,3 +1177,23 @@ engine **0.40.0** / protocol / 哈希 / 规则表未变。
   weak(seat0) vs rookie seeds3/4 弱胜（4461/4461 tick）；weak 镜像 seeds5/6 正常终局
   （5275/5270 tick），无超时/异常。新技能日志打印「建造速度配置 … build_speed_permille = N」。
   400/700（`build_speed/`）、350/650（`build_speed_350_650/`）为调参样本。
+
+## 24. 2026-12-16 新手档再弱化：教学守家档
+
+**需求**：最简单的新手档继续降低难度，让不懂规则的玩家摸索时也能生存。
+**状态**：实现完成（未 commit）；仅 `bots/official` / `data/ai/levels.toml` / 文档；引擎/协议/哈希未变。
+
+- `data/ai/levels.toml` + `AiLevelsConfig::default()` 新手 `build_speed_permille` **300 → 200**；
+  弱 600、中/大师 1000 不变。
+- `AiLevel` 新增：
+  - `initiates_attacks()`：Rookie=false，其余 true；`tick_push` 开头直接返回（不发 Attack/Move；
+    守家靠引擎自动索敌与受击反击）。
+  - `army_cap()`：Rookie=Some(3)，其余 None；`tick_train` 矿车分支之后统计
+    「存活 + 队列中 + pending_spend 未确认」的作战单位，达 3 停练陆军（矿车不受限）。
+- 测试：新增 `rookie_holds_small_garrison_and_never_initiates_attacks`（不主动 Attack/Move、
+  未满练兵、满 3/在造停练、弱档仍进攻对照）；`rookie_level_identity_and_economy` 补 cap/姿态断言；
+  `trains_infantry_when_factory_destroyed_and_army_odd`、`trains_vehicle_when_barracks_busy`
+  改用弱档（新手 cap 会干扰 A4 语义测试）。金标准不含 Rookie → 无需重录。
+- 验证：`cargo test --workspace` 全绿；`cargo build --release --workspace`；
+  冒烟 `out/analysis/rookie_tutorial/`（rookie vs weak / weak 镜像）日志确认 Rookie
+  整局 0 Attack/Move、spectate 采样单位峰值 ≤3、弱档正常击溃无超时。

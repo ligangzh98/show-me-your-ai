@@ -52,7 +52,8 @@ use items::*;
 /// 目标选择 / 出兵节奏**，不碰引擎、不额外读状态——公平性红线不破。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiLevel {
-    /// 新手：更低推线阈值 + 更慢建造速度（仍正常造 2 台矿车与步兵/坦克交替）——给真人留出学习空间。
+    /// 新手：不主动远征、常备陆军上限 3、更慢建造速度（仍正常造 2 台矿车与步兵/坦克交替）
+    /// ——给不懂规则的真人留出摸索生存空间。
     Rookie,
     Weak,
     Medium,
@@ -151,6 +152,21 @@ impl AiLevel {
             AiLevel::Medium | AiLevel::Master => 2,
         }
     }
+
+    /// 是否主动远征进攻。新手档只守家（不在家中囤大军，也不跨图压倒还在摸索的玩家）：
+    /// 不主动发 Attack/Move，靠引擎自动索敌与受击反击防守；被打后残军仍会自动还击。
+    fn initiates_attacks(self) -> bool {
+        !matches!(self, AiLevel::Rookie)
+    }
+
+    /// 常备作战单位上限（含在生产队列/待确认指令里的陆军）。新手档封顶 3，
+    /// 避免不主动进攻后在家无限囤兵；其它档不设上限。
+    fn army_cap(self) -> Option<u64> {
+        match self {
+            AiLevel::Rookie => Some(3),
+            _ => None,
+        }
+    }
 }
 
 /// 满速建造（不节流）：`build_speed_permille == 1000`。
@@ -187,9 +203,9 @@ struct RawLevels {
 
 impl Default for AiLevelsConfig {
     fn default() -> Self {
-        // 旧版 100/150 休息窗口已把新手步兵压到约 0.4×、载具约 0.7×；800 会更强，
-        // 故默认按“比旧版更弱”校准：新手 300、弱 600、中/大师 1000。
-        AiLevelsConfig { rookie: 300, weak: 600, medium: 1000, master: 1000 }
+        // 新手档配合“不主动远征 + 常备陆军上限 3”，建造速度再降到 200‰；
+        // 弱 600、中/大师 1000（满速）。数值可只改 data/ai/levels.toml 微调。
+        AiLevelsConfig { rookie: 200, weak: 600, medium: 1000, master: 1000 }
     }
 }
 
@@ -1151,6 +1167,34 @@ impl OfficialBot {
             self.next_train = obs.tick + TRAIN_EVERY;
             return;
         }
+        // 新手档常备陆军上限：存活 + 队列中 + 已发未确认的作战单位合计达到上限就停练，
+        // 避免“不主动远征”导致在家无限囤兵。矿车（上面分支）不受此上限影响。
+        if let Some(cap) = self.level.army_cap() {
+            let queued_army = obs
+                .production
+                .iter()
+                .filter(|q| {
+                    matches!(
+                        q.category,
+                        ProductionCategory::Infantry | ProductionCategory::Vehicle
+                    ) && q.item != MINER
+                })
+                .count() as u64;
+            let pending_army = self
+                .pending_spend
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p.category,
+                        ProductionCategory::Infantry | ProductionCategory::Vehicle
+                    ) && p.item != MINER
+                })
+                .count() as u64;
+            let army = counts.get(INFANTRY) + counts.get(VEHICLE) + queued_army + pending_army;
+            if army >= cap {
+                return;
+            }
+        }
         // ② 军备：正在等矿车钱时留出预算，避免把最后一点钱拿去出兵；
         //    不卡钱时正常攒兵（额外矿车让位给作战单位）。
         let reserve = if want_miner { miner_cost + 200 } else { 800 };
@@ -1401,9 +1445,11 @@ impl OfficialBot {
     }
 
     /// 推进：攒队后向**观察到的**最近敌方实体 `Attack`（交战系统自行追击开火）；
-    /// 目标死亡/队容变化才重发（刷新间隔兜底）。四档共用（新手靠更慢建造速度 /
-    /// 低推线阈值 / 不扩建等变弱，不再囤兵添油）。
+    /// 目标死亡/队容变化才重发（刷新间隔兜底）。新手档不走这里（只守家，不主动远征）。
     fn tick_push(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
+        if !self.level.initiates_attacks() {
+            return;
+        }
         let army: Vec<EntityId> = obs
             .entities
             .iter()
@@ -2364,8 +2410,12 @@ mod tests {
         assert_eq!(AiLevel::Rookie.miner_target(), 2);
         assert_eq!(AiLevel::Rookie.push_min(), 2);
         assert!(!AiLevel::Rookie.prefer_units());
+        assert!(!AiLevel::Rookie.initiates_attacks(), "新手档只守家");
+        assert_eq!(AiLevel::Rookie.army_cap(), Some(3));
+        assert!(AiLevel::Weak.initiates_attacks());
+        assert_eq!(AiLevel::Weak.army_cap(), None);
         let cfg = AiLevelsConfig::default();
-        assert_eq!(cfg.get(AiLevel::Rookie), 300);
+        assert_eq!(cfg.get(AiLevel::Rookie), 200);
         assert_eq!(cfg.get(AiLevel::Weak), 600);
         assert_eq!(cfg.get(AiLevel::Medium), 1000);
         assert_eq!(cfg.get(AiLevel::Master), 1000);
@@ -2382,18 +2432,18 @@ mod tests {
     fn ai_levels_config_rejects_invalid() {
         assert!(AiLevelsConfig::from_toml("").is_err(), "缺档位应报错");
         let bad_unknown = include_str!("../../../data/ai/levels.toml")
-            .replace("build_speed_permille = 300", "bogus = 300");
+            .replace("build_speed_permille = 200", "bogus = 200");
         assert!(AiLevelsConfig::from_toml(&bad_unknown).is_err(), "未知字段应报错");
-        for bad in ["0", "1001", "300.5"] {
+        for bad in ["0", "1001", "200.5"] {
             let text = include_str!("../../../data/ai/levels.toml")
-                .replace("build_speed_permille = 300", &format!("build_speed_permille = {bad}"));
+                .replace("build_speed_permille = 200", &format!("build_speed_permille = {bad}"));
             assert!(
                 AiLevelsConfig::from_toml(&text).is_err(),
                 "build_speed_permille={bad} 应报错"
             );
         }
         let missing = include_str!("../../../data/ai/levels.toml")
-            .replace("build_speed_permille = 300\n", "");
+            .replace("build_speed_permille = 200\n", "");
         assert!(AiLevelsConfig::from_toml(&missing).is_err(), "缺字段应报错");
     }
 
@@ -2594,41 +2644,74 @@ mod tests {
         );
     }
 
-    /// 新手不再囤兵：达标即全部陆军出击，新增单位后补发 Attack。
+    /// 新手档只守家：不主动 Attack/Move 远征；常备陆军封顶 3（含队列/未确认），
+    /// 避免不进攻后在家无限囤兵；弱档仍会主动推进（对照）。
     #[test]
-    fn rookie_pushes_all_army_without_hoarding() {
-        let mut entities = vec![
+    fn rookie_holds_small_garrison_and_never_initiates_attacks() {
+        let base = vec![
             ev(0, 0, CONYARD, 10, 10),
             ev(1, 0, BARRACKS, 12, 10),
             ev(2, 0, WAR_FACTORY, 14, 10),
-            ev(10, 0, INFANTRY, 11, 11),
-            ev(11, 0, INFANTRY, 11, 12),
-            ev(12, 0, INFANTRY, 11, 13),
-            ev(13, 0, INFANTRY, 11, 14),
-            ev(99, 1, CONYARD, 30, 30),
+            ev(3, 0, MINER, 10, 12),
+            ev(4, 0, MINER, 10, 13),
         ];
-        let attacks = |cmds: &[PlayerCommand]| -> Vec<(Vec<EntityId>, EntityId)> {
-            cmds.iter()
-                .filter_map(|c| match &c.kind {
-                    CommandKind::Attack { units, target } => Some((units.clone(), *target)),
-                    _ => None,
-                })
-                .collect()
+        let with_army = |n: u64| {
+            let mut v = base.clone();
+            v.extend((0..n).map(|i| ev(10 + i, 0, INFANTRY, 11, (11 + i) as i64)));
+            v.push(ev(99, 1, CONYARD, 30, 30));
+            v
         };
-        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        let has_attack = |cmds: &[PlayerCommand]| {
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Attack { .. }))
+        };
+        let has_move = |cmds: &[PlayerCommand]| {
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Move { .. }))
+        };
+        let has_army_train = |cmds: &[PlayerCommand]| {
+            cmds.iter().any(|c| {
+                matches!(
+                    c.kind,
+                    CommandKind::Train { item } if item == INFANTRY || item == VEHICLE
+                )
+            })
+        };
+
+        // ① 即使有 4 个陆军 + 敌方目标，新手也不发 Attack/Move，且超上限不再练兵。
+        let obs_army = obs_at(1000, with_army(4), 5_000);
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie).with_build_speed(1000);
         bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs_army);
+        assert!(!has_attack(&cmds) && !has_move(&cmds), "新手不主动远征：{cmds:?}");
+        assert!(!has_army_train(&cmds), "达上限 3 后不得继续囤兵：{cmds:?}");
 
-        let cmds = bot.on_observation(&obs_at(0, entities.clone(), 5_000));
-        let a = attacks(&cmds);
-        assert_eq!(a.len(), 1, "达标首帧即发 Attack：{cmds:?}");
-        assert_eq!(a[0], (vec![10, 11, 12, 13], 99), "应带上全部陆军");
+        // ② 2 个陆军未达上限 → 仍正常练兵，但不主动远征。
+        let obs_two = obs_at(1000, with_army(2), 5_000);
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie).with_build_speed(1000);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs_two);
+        assert!(has_army_train(&cmds), "未达上限应继续练兵：{cmds:?}");
+        assert!(!has_attack(&cmds) && !has_move(&cmds), "练兵不等于远征：{cmds:?}");
 
-        // 新增一个单位 → 队容变化 → 补发 Attack，且包含新单位。
-        entities.push(ev(14, 0, VEHICLE, 11, 15));
-        let cmds = bot.on_observation(&obs_at(20, entities, 5_000));
-        let a = attacks(&cmds);
-        assert_eq!(a.len(), 1, "队容变化应补发 Attack：{cmds:?}");
-        assert_eq!(a[0], (vec![10, 11, 12, 13, 14], 99), "新兵也应加入推进");
+        // ③ 3 个陆军已达上限 → 不练兵。
+        let obs_three = obs_at(1000, with_army(3), 5_000);
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie).with_build_speed(1000);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs_three);
+        assert!(!has_army_train(&cmds), "3 个陆军已达新手上限：{cmds:?}");
+
+        // ④ 队列里在造的陆军也计入上限：2 个存活 + 1 个在造 = 3 → 不再下单。
+        let mut obs_queued = obs_two;
+        obs_queued.production = vec![queue_item(INFANTRY, ProductionCategory::Infantry, 0, 200_000)];
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie).with_build_speed(1000);
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs_queued);
+        assert!(!has_army_train(&cmds), "在造单位应计入上限：{cmds:?}");
+
+        // ⑤ 对照：弱档仍会主动 Attack。
+        let mut weak = OfficialBot::with_level(0, AiLevel::Weak).with_build_speed(1000);
+        weak.stage = weak.level.build_order().len();
+        let cmds = weak.on_observation(&obs_army);
+        assert!(has_attack(&cmds), "弱档仍应主动进攻：{cmds:?}");
     }
 
     /// 新手不扩建、低电不自动补电厂。
@@ -3006,7 +3089,8 @@ mod tests {
             ],
             5000,
         );
-        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        // 新手档有常备陆军上限，这里用弱档隔离“首选不可造时回退另一种”语义。
+        let mut bot = OfficialBot::with_level(0, AiLevel::Weak).with_build_speed(1000);
         bot.stage = bot.level.build_order().len();
         let cmds = bot.on_observation(&obs);
         assert!(
@@ -3031,7 +3115,8 @@ mod tests {
             5000,
         );
         obs.production = vec![queue_item(INFANTRY, ProductionCategory::Infantry, 0, 200_000)];
-        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
+        // 新手档有常备陆军上限（2 存活 + 1 在造 = 上限 3），用弱档隔离并行队列语义。
+        let mut bot = OfficialBot::with_level(0, AiLevel::Weak).with_build_speed(1000);
         bot.stage = bot.level.build_order().len();
         let cmds = bot.on_observation(&obs);
         assert!(

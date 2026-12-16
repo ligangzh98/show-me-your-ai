@@ -52,3 +52,23 @@ build_speed_permille = 1000
 - 金标准：medium/ffa 恢复旧版无休息摘要；弱/混合 weak 场景按新行为重录；synthetic 不变。
 - 冒烟：`run_multi_matches.py` 新手 vs 弱、弱镜像；日志确认不再有停发窗口，
   新手/弱生产间隔与配置一致，且强度不高于旧版。
+
+## 同日追加：新手档再降难度（教学守家档）
+
+用户反馈“最简单的新手档难度再降低一些，让新手玩家不懂规则也能在摸索中生存下来”。
+在已有 `build_speed_permille` 基础上追加新手档行为（其它档不变）：
+
+- `build_speed_permille` 新手默认 300 → **200**（Data/`levels.toml` 与内置默认同步）。
+- **不主动远征**：`AiLevel::Rookie.initiates_attacks() == false`，`tick_push` 直接返回；
+  Bot 不发 Attack/Move，靠引擎自动索敌（射程内）与受击反击守家。玩家不主动打 AI，AI 不会跨图推平玩家。
+- **常备陆军上限 3**：`AiLevel::Rookie.army_cap() == Some(3)`；`tick_train` 在矿车分支之后、
+  军备训练前统计「存活作战单位 + 生产队列中作战单位 + `pending_spend` 未确认作战单位」，
+  达到 3 就停止训练陆军（矿车照常），避免不主动进攻后在家无限囤兵。
+- 其余新手弱化保留：两座电厂、2 台矿车、步兵/载具交替、不扩建、不重建、低电不补电厂、
+  防御上限 1（威胁触发）。弱/中/大师行为与配置值不变。
+- 测试：`rookie_holds_small_garrison_and_never_initiates_attacks` 覆盖不主动 Attack/Move、
+  未达上限仍练兵、达上限(存活/在造)停练、弱档仍主动进攻对照；
+  `trains_infantry_when_factory_destroyed_and_army_odd` / `trains_vehicle_when_barracks_busy`
+  改用弱档隔离 A4 回退语义。黄金哈希不变（场景不含 Rookie）。
+- 验证：`cargo test --workspace` 全绿、`cargo build --release --workspace`；
+  冒烟日志确认新手 0 次 Attack/Move、常备单位峰值 ≤3、弱档可正常击溃它。
