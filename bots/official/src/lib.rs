@@ -252,6 +252,9 @@ pub struct OfficialBot {
     expand_st: Option<BuildStage>,
     expand_item: ItemId,
     expand_need: u64,
+    /// 中/大师：核心经济建筑被毁后的应急重建（精炼厂 → 车厂 → 兵营）。
+    rebuild_st: Option<BuildStage>,
+    rebuild_item: ItemId,
     /// Train / 部署 / 推进节流。
     next_train: u64,
     next_deploy: u64,
@@ -328,6 +331,8 @@ impl OfficialBot {
             expand_st: None,
             expand_item: 0,
             expand_need: 0,
+            rebuild_st: None,
+            rebuild_item: 0,
             next_train: 0,
             next_deploy: 0,
             next_push: 0,
@@ -396,6 +401,7 @@ impl OfficialBot {
     fn miner_buyable_now(&self, obs: &Observation, counts: &Counts) -> bool {
         let target = (self.level.miner_target() as u64).min(2);
         counts.get(MINER) < target
+            && counts.get(REFINERY) > 0
             && counts.get(WAR_FACTORY) > 0
             && !obs
                 .production
@@ -517,6 +523,38 @@ impl OfficialBot {
                 self.st = st;
             }
             return;
+        }
+
+        // 中/大师：核心经济建筑被毁后重建（精炼厂被毁 → 矿车无法卸货、收入永久断绝）。
+        // 弱/新手保持「不重建」的弱化设定。
+        if matches!(self.level, AiLevel::Medium | AiLevel::Master)
+            && self.rebuild_st.is_none()
+            && !building_busy
+        {
+            let missing = if counts.get(REFINERY) == 0 {
+                Some(REFINERY)
+            } else if counts.get(WAR_FACTORY) == 0 {
+                Some(WAR_FACTORY)
+            } else if counts.get(BARRACKS) == 0 {
+                Some(BARRACKS)
+            } else {
+                None
+            };
+            if let Some(item) = missing {
+                self.rebuild_item = item;
+                self.rebuild_st = Some(BuildStage::fresh());
+            }
+        }
+        if let Some(mut st) = self.rebuild_st.take() {
+            let item = self.rebuild_item;
+            let cost = self.rules.cost(item);
+            let done = self.advance_stage(&mut st, item, cost, 1, obs, counts, out);
+            if done {
+                self.rebuild_st = None;
+            } else {
+                self.rebuild_st = Some(st);
+                return;
+            }
         }
 
         // 核心建造序完成后的动态扩建：高资金 + 单位队列忙 + 有基本队容，
@@ -912,6 +950,38 @@ impl OfficialBot {
     /// 此时攒兵阈值永远凑不满（没有收入），残军应全部压上争取打掉敌方建筑，
     /// 否则双方残军/建筑互望直到 24k tick 软超时。
     fn economy_dead(&self, obs: &Observation, counts: &Counts) -> bool {
+        // 基地已成型后，精炼厂没了且没有在造/待放置（或者付不起余款）：
+        // 即使还有矿车存活也无法卸货，收入已经断绝。
+        let developed = counts.get(REFINERY) > 0
+            || counts.get(BARRACKS) > 0
+            || counts.get(WAR_FACTORY) > 0;
+        if !developed {
+            return false;
+        }
+        if counts.get(REFINERY) == 0
+            && !obs.pending_placement.iter().any(|&i| i == REFINERY)
+        {
+            let refinery_cost = self.rules.cost(REFINERY);
+            let queued: Vec<_> = obs
+                .production
+                .iter()
+                .filter(|q| q.item == REFINERY)
+                .collect();
+            if queued.is_empty() {
+                return true;
+            }
+            let remaining: i64 = queued
+                .iter()
+                .map(|q| {
+                    let total = q.total.max(1) as i64;
+                    let paid = refinery_cost.saturating_mul(q.progress as i64) / total;
+                    (refinery_cost - paid).max(0)
+                })
+                .sum();
+            if obs.economy.funds < remaining {
+                return true;
+            }
+        }
         if counts.get(MINER) > 0 {
             return false;
         }
@@ -1822,6 +1892,7 @@ mod tests {
                 view(5, INFANTRY),
                 view(6, INFANTRY),
                 view(7, INFANTRY),
+                view(8, REFINERY),
             ],
             economy: EconomySummary { funds: 5_000, power_supply: supply, power_demand: demand },
             production: vec![QueueItemView {
@@ -2543,6 +2614,7 @@ mod tests {
         let base_entities = |miner: bool| {
             let mut v = vec![
                 conyard_at(0, 0, 10, 10),
+                ev(3, 0, REFINERY, 12, 14),
                 ev(1, 0, BARRACKS, 12, 10),
                 ev(2, 0, WAR_FACTORY, 14, 10),
                 ev(10, 0, INFANTRY, 11, 11),
@@ -2598,6 +2670,57 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c.kind, CommandKind::Attack { .. })),
             "矿车队列付不起余款时应带残军压上: {cmds3:?}"
+        );
+
+        // 精炼厂被毁但矿车还活着：无法卸货 = 无收入，也应压上；
+        // 精炼厂仍有/在造时不算断绝。
+        let mut no_ref = obs_at(1000, base_entities(true), 0);
+        no_ref.entities.retain(|e| e.kind != REFINERY);
+        let mut bot4 = OfficialBot::with_level(0, AiLevel::Master);
+        bot4.stage = bot4.level.build_order().len();
+        let cmds4 = bot4.on_observation(&no_ref);
+        assert!(
+            cmds4
+                .iter()
+                .any(|c| matches!(c.kind, CommandKind::Attack { .. })),
+            "精炼厂被毁、矿车闲置时经济已断绝: {cmds4:?}"
+        );
+    }
+
+    /// 中/大师：核心经济建筑被毁后应重建精炼厂；弱版保持不重建。
+    #[test]
+    fn medium_master_rebuild_destroyed_refinery() {
+        let make_obs = || {
+            obs_at(
+                2000,
+                vec![
+                    conyard_at(0, 0, 10, 10),
+                    ev(1, 0, BARRACKS, 12, 10),
+                    ev(2, 0, WAR_FACTORY, 14, 10),
+                    ev(3, 0, MINER, 10, 12),
+                ],
+                5000,
+            )
+        };
+        for level in [AiLevel::Medium, AiLevel::Master] {
+            let mut bot = OfficialBot::with_level(0, level);
+            bot.stage = bot.level.build_order().len();
+            let cmds = bot.on_observation(&make_obs());
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c.kind, CommandKind::Build { item } if item == REFINERY)),
+                "{} 档精炼厂被毁后应重建: {cmds:?}",
+                level.id()
+            );
+        }
+        let mut weak = OfficialBot::with_level(0, AiLevel::Weak);
+        weak.stage = weak.level.build_order().len();
+        let cmds = weak.on_observation(&make_obs());
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c.kind, CommandKind::Build { item } if item == REFINERY)),
+            "弱版保持不重建设定: {cmds:?}"
         );
     }
 
