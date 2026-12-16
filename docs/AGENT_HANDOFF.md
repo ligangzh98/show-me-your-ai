@@ -999,3 +999,7 @@ data/maps/*
 - 测试：engine `test_defense_buildings_require_completed_barracks` + ruleset 断言；
   client 无兵营/兵营在建/兵营完成三态；AI `threat_defense_requires_completed_barracks`；
   全量 workspace 通过；golden hash 不变。
+
+**防御建筑造型调整（2026-12-16）**：`blender_models.py` 压低机枪碉堡（矮胖掩体，顶高约 0.47 格），
+加高反坦克炮塔（八角炮座+高置炮塔，顶高约 0.76 格）；重烘 8 阵营并更新 `sprites_meta.rs`：
+bunker `67×50`（origin 34,38）、anti_tank_turret `54×62`（origin 27,52）。client 测试通过。
