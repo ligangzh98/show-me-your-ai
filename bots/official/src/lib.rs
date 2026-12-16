@@ -40,6 +40,8 @@ pub mod items {
     pub const WAR_FACTORY: ItemId = 7;
     pub const INFANTRY: ItemId = 8;
     pub const VEHICLE: ItemId = 9;
+    pub const BUNKER: ItemId = 10;
+    pub const ANTI_TANK_TURRET: ItemId = 11;
 }
 
 use items::*;
@@ -158,6 +160,14 @@ impl AiLevel {
         }
     }
 
+    /// 守家防御建筑上限：新手/弱 1 座，中/大师 2 座（每种各 1）。
+    fn defense_cap(self) -> u64 {
+        match self {
+            AiLevel::Rookie | AiLevel::Weak => 1,
+            AiLevel::Medium | AiLevel::Master => 2,
+        }
+    }
+
     /// 新手：两波之间的间隔 tick（45 秒）；其它档 0。
     fn wave_interval(self) -> u64 {
         match self {
@@ -187,6 +197,87 @@ const EXPAND_MIN_ARMY: u64 = 5;
 const EXPAND_FACTORY2_ARMY: u64 = 6;
 /// 部署重试间隔（tick；部署被地形拒时重试）。
 const DEPLOY_RETRY: u64 = 40;
+/// 守家防御：敌方武装单位进入己方建筑边缘多少格内算「来袭」。
+pub const DEFENSE_THREAT_RADIUS: i64 = 10;
+/// 威胁迟滞（tick）：最后一次看到敌人/挨打后维持威胁态多久（20Hz → 10 秒）。
+pub const DEFENSE_HOLD: u64 = 200;
+/// 两次守家防御建造之间的冷却（tick），防止威胁下连续铺满防御。
+pub const DEFENSE_COOLDOWN: u64 = 300;
+/// 单个防御建造阶段的超时（tick）：资金被拒/建造厂丢失等异常时强制收敛，避免卡住正常建造序。
+pub const DEFENSE_STAGE_TIMEOUT: u64 = 600;
+
+/// 守家威胁摘要：来袭圈内敌方武装单位按兵种计数 + 相对己方建造厂的方向（-1/0/1）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefenseThreat {
+    pub infantry: u32,
+    pub vehicles: u32,
+    pub dir: (i64, i64),
+}
+
+/// 纯函数威胁判定：己方任意建筑边到边切比雪夫距离 ≤ [`DEFENSE_THREAT_RADIUS`]
+/// 内的敌方带武器单位（只算步兵/载具等作战单位；无武器单位/建筑/友军不计）。
+pub fn defense_threat(
+    obs: &Observation,
+    rules: &BotRules,
+    player: PlayerId,
+) -> Option<DefenseThreat> {
+    let buildings: Vec<(i32, i32, i32, i32)> = obs
+        .entities
+        .iter()
+        .filter(|e| {
+            e.owner == player
+                && rules
+                    .item(e.kind)
+                    .map(|it| !it.is_unit)
+                    .unwrap_or(false)
+        })
+        .map(|e| {
+            let (x, y) = grid_of(e);
+            let (w, h) = rules.footprint(e.kind);
+            (x, y, w, h)
+        })
+        .collect();
+    if buildings.is_empty() {
+        return None;
+    }
+    let mut infantry = 0u32;
+    let mut vehicles = 0u32;
+    let mut sx = 0i64;
+    let mut sy = 0i64;
+    for e in obs.entities.iter().filter(|e| is_enemy(obs, player, e.owner)) {
+        let Some(it) = rules.item(e.kind) else { continue };
+        if !it.is_unit || it.damage <= 0 {
+            continue;
+        }
+        let (ex, ey) = grid_of(e);
+        let near = buildings.iter().any(|&(bx, by, bw, bh)| {
+            rects_within_radius(ex, ey, 1, 1, bx, by, bw, bh, DEFENSE_THREAT_RADIUS)
+        });
+        if !near {
+            continue;
+        }
+        if it.category == ProductionCategory::Infantry {
+            infantry += 1;
+        } else {
+            vehicles += 1;
+        }
+        sx += i64::from(ex);
+        sy += i64::from(ey);
+    }
+    let n = i64::from(infantry + vehicles);
+    if n == 0 {
+        return None;
+    }
+    let dir = match conyard_anchor(obs, player) {
+        Some((cx, cy)) => {
+            let bx = cx + i64::from(cw_of(rules)) / 2;
+            let by = cy + i64::from(ch_of(rules)) / 2;
+            ((sx - n * bx).signum(), (sy - n * by).signum())
+        }
+        None => (0, 0),
+    };
+    Some(DefenseThreat { infantry, vehicles, dir })
+}
 
 /// 单阶段建造状态（官方 AI 的局部生产模型——观察面已含己方生产队列/完成未放置，
 /// 但状态机仍按「确认入队 → pending 出现即放置 → 实体出现收敛」推进）。
@@ -203,6 +294,8 @@ struct BuildStage {
     /// 放置试投计数与下次试投 tick。
     place_attempts: u32,
     next_action: u64,
+    /// 放置彻底失败（扩圈用尽并已发 CancelProduction）标记：防御分支据此收敛放弃。
+    failed: bool,
 }
 
 impl BuildStage {
@@ -214,6 +307,7 @@ impl BuildStage {
             ring_extra: 0,
             place_attempts: 0,
             next_action: 0,
+            failed: false,
         }
     }
 }
@@ -255,6 +349,14 @@ pub struct OfficialBot {
     /// 中/大师：核心经济建筑被毁后的应急重建（精炼厂 → 车厂 → 兵营）。
     rebuild_st: Option<BuildStage>,
     rebuild_item: ItemId,
+    /// 守家防御：威胁触发、独立于正常建造序的防御建造阶段。
+    defense_st: Option<BuildStage>,
+    defense_item: ItemId,
+    defense_need: u64,
+    defense_until: u64,
+    defense_started: u64,
+    next_defense: u64,
+    defense_seen: Option<DefenseThreat>,
     /// Train / 部署 / 推进节流。
     next_train: u64,
     next_deploy: u64,
@@ -333,6 +435,13 @@ impl OfficialBot {
             expand_need: 0,
             rebuild_st: None,
             rebuild_item: 0,
+            defense_st: None,
+            defense_item: 0,
+            defense_need: 0,
+            defense_until: 0,
+            defense_started: 0,
+            next_defense: 0,
+            defense_seen: None,
             next_train: 0,
             next_deploy: 0,
             next_push: 0,
@@ -469,9 +578,51 @@ impl OfficialBot {
         self.next_deploy = obs.tick + DEPLOY_RETRY;
     }
 
+    /// 刷新守家威胁态：看到来袭单位或最近 200 tick 己方建筑掉血 → 延续威胁窗口。
+    fn refresh_defense_threat(&mut self, obs: &Observation) {
+        if let Some(t) = defense_threat(obs, &self.rules, self.player) {
+            self.defense_seen = Some(t);
+            self.defense_until = self.defense_until.max(obs.tick.saturating_add(DEFENSE_HOLD));
+            return;
+        }
+        let damaged = self.damage_taken.values().any(|v| {
+            v.iter().any(|&(t, dmg)| {
+                dmg > 0 && t.saturating_add(DEFENSE_HOLD) >= obs.tick
+            })
+        });
+        if damaged {
+            if self.defense_seen.is_none() {
+                self.defense_seen = Some(DefenseThreat { infantry: 0, vehicles: 0, dir: (0, 0) });
+            }
+            self.defense_until = self.defense_until.max(obs.tick.saturating_add(DEFENSE_HOLD));
+        }
+    }
+
+    /// 按来袭兵种选克制防御：载具多于步兵 → 反坦克炮塔，否则机枪碉堡；
+    /// 首选已建则尝试另一种；总数达等级上限 → None（每种最多 1 座）。
+    fn pick_defense_item(&self, counts: &Counts, threat: &DefenseThreat) -> Option<ItemId> {
+        if counts.get(BUNKER) + counts.get(ANTI_TANK_TURRET) >= self.level.defense_cap() {
+            return None;
+        }
+        let prefer_at = threat.vehicles > threat.infantry;
+        let (first, second) = if prefer_at {
+            (ANTI_TANK_TURRET, BUNKER)
+        } else {
+            (BUNKER, ANTI_TANK_TURRET)
+        };
+        if counts.get(first) == 0 {
+            Some(first)
+        } else if counts.get(second) == 0 {
+            Some(second)
+        } else {
+            None
+        }
+    }
+
     /// 建造链：探测 `Build`（资金按价扣除确认）→ 到点环绕基地试 `Place`
     /// （实体出现收敛进下一阶段）；另含**低电应急补电厂**分支。
     fn tick_build(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
+        self.refresh_defense_threat(obs);
         let order = self.level.build_order();
         let low_power = obs.economy.power_supply < obs.economy.power_demand;
         let building_busy = obs.production.iter().any(|q| {
@@ -500,7 +651,7 @@ impl OfficialBot {
             let need = self.power_need;
             let cost = self.rules.cost(POWER_PLANT);
             let done = self.advance_stage(
-                &mut st, POWER_PLANT, cost, need, obs, counts, out,
+                &mut st, POWER_PLANT, cost, need, true, obs, counts, out,
             );
             if done {
                 self.power_st = None;
@@ -511,11 +662,73 @@ impl OfficialBot {
             }
         }
 
+        // 守家防御：有威胁且建筑槽空闲时插队一栋（不推进正常建造序游标）。
+        // 正常发展阶段没有威胁 → 永远不会触发，不拖慢经济节奏。
+        if self.defense_st.is_none()
+            && !building_busy
+            && self.stage >= order.len()
+            && counts.get(MINER) > 0
+            && obs.tick < self.defense_until
+            && obs.tick >= self.next_defense
+        {
+            if let Some(threat) = self.defense_seen {
+                if let Some(item) = self.pick_defense_item(counts, &threat) {
+                    let cost = self.rules.cost(item);
+                    if cost > 0 && self.available_funds(obs) >= cost {
+                        self.defense_item = item;
+                        self.defense_need = counts.get(item) + 1;
+                        self.defense_started = obs.tick;
+                        self.defense_st = Some(BuildStage::fresh());
+                    }
+                }
+            }
+        }
+        if let Some(mut st) = self.defense_st.take() {
+            let item = self.defense_item;
+            let cost = self.rules.cost(item);
+            let need = self.defense_need;
+            let has_conyard = obs.entities.iter().any(|e| {
+                e.owner == self.player && e.kind == CONYARD && e.constructing.is_none()
+            });
+            let threat_expired = obs.tick >= self.defense_until;
+            let timed_out = obs.tick.saturating_sub(self.defense_started) >= DEFENSE_STAGE_TIMEOUT;
+            if st.failed || threat_expired || !has_conyard || timed_out {
+                // 放置耗尽 / 威胁消失 / 建造厂丢失 / 超时：收敛放弃防御阶段并按需取消排队，
+                // 让正常建造序恢复，绝不无限重试卡死。
+                let in_queue = obs.pending_placement.iter().any(|i| *i == item)
+                    || obs.production.iter().any(|q| q.item == item);
+                if (threat_expired || timed_out) && in_queue {
+                    out.push(self.cmd(
+                        obs.tick,
+                        CommandKind::CancelProduction {
+                            category: ProductionCategory::Building,
+                        },
+                    ));
+                }
+                self.defense_st = None;
+                self.next_defense = obs.tick.saturating_add(DEFENSE_COOLDOWN);
+            } else {
+                let done = self.advance_stage(
+                    &mut st, item, cost, need, false, obs, counts, out,
+                );
+                if done {
+                    self.defense_st = None;
+                    self.next_defense = obs.tick.saturating_add(DEFENSE_COOLDOWN);
+                } else if st.failed {
+                    self.defense_st = None;
+                    self.next_defense = obs.tick.saturating_add(DEFENSE_COOLDOWN);
+                } else {
+                    self.defense_st = Some(st);
+                    return; // 防御期间暂停正常建造序（建筑队列单槽）
+                }
+            }
+        }
+
         if self.stage < order.len() {
             let (item, need) = order[self.stage];
             let cost = self.rules.cost(item);
             let mut st = std::mem::replace(&mut self.st, BuildStage::fresh());
-            let done = self.advance_stage(&mut st, item, cost, need, obs, counts, out);
+            let done = self.advance_stage(&mut st, item, cost, need, true, obs, counts, out);
             if done {
                 self.stage += 1;
                 self.st = BuildStage::fresh();
@@ -548,7 +761,7 @@ impl OfficialBot {
         if let Some(mut st) = self.rebuild_st.take() {
             let item = self.rebuild_item;
             let cost = self.rules.cost(item);
-            let done = self.advance_stage(&mut st, item, cost, 1, obs, counts, out);
+            let done = self.advance_stage(&mut st, item, cost, 1, true, obs, counts, out);
             if done {
                 self.rebuild_st = None;
             } else {
@@ -569,7 +782,7 @@ impl OfficialBot {
         if let Some(mut st) = self.expand_st.take() {
             let item = self.expand_item;
             let cost = self.rules.cost(item);
-            let done = self.advance_stage(&mut st, item, cost, self.expand_need, obs, counts, out);
+            let done = self.advance_stage(&mut st, item, cost, self.expand_need, true, obs, counts, out);
             if done {
                 self.expand_st = None;
             } else {
@@ -642,6 +855,7 @@ impl OfficialBot {
         item: ItemId,
         cost: i64,
         need: u64,
+        reserve_miner: bool,
         obs: &Observation,
         counts: &Counts,
         out: &mut Vec<PlayerCommand>,
@@ -663,7 +877,8 @@ impl OfficialBot {
             (None, _) => {
                 // 这笔建筑花完后就不够买保底矿车时，让矿车先下单；
                 // 两笔都买得起则正常并行推进（守卫防重复承诺）。
-                let starves_miner = self.miner_buyable_now(obs, counts)
+                let starves_miner = reserve_miner
+                    && self.miner_buyable_now(obs, counts)
                     && funds.saturating_sub(cost) < self.rules.cost(MINER) + 200;
                 if obs.tick >= st.next_action
                     && has_conyard
@@ -710,6 +925,7 @@ impl OfficialBot {
                             ));
                             *st = BuildStage::fresh();
                             st.next_action = obs.tick + PROBE_EVERY;
+                            st.failed = true;
                         }
                     } else {
                         // 不在待放置中（被引擎拒绝）→ 回到探测态重试。
@@ -1353,9 +1569,28 @@ impl OfficialBot {
         cursor: usize,
         ring_extra: i32,
     ) -> GridPos {
-        let cells = self.candidate_cells_ring(obs, anchor, item, ring_extra);
+        let mut cells = self.candidate_cells_ring(obs, anchor, item, ring_extra);
         if cells.is_empty() {
             return GridPos { x: anchor.0, y: anchor.1 };
+        }
+        // 防御建筑：候选按「靠近基地 + 偏向来袭方向」排序（威胁方向优先）。
+        let is_defense = self
+            .rules
+            .item(item)
+            .map(|it| !it.is_unit && it.damage > 0)
+            .unwrap_or(false);
+        if is_defense {
+            let bcx2 = 2 * i64::from(anchor.0) + i64::from(cw_of(&self.rules));
+            let bcy2 = 2 * i64::from(anchor.1) + i64::from(ch_of(&self.rules));
+            let (fw, fh) = self.rules.footprint(item);
+            let dir = self.defense_seen.map(|t| t.dir).unwrap_or((0, 0));
+            cells.sort_by_key(|p| {
+                let ox = 2 * i64::from(p.x) + i64::from(fw) - bcx2;
+                let oy = 2 * i64::from(p.y) + i64::from(fh) - bcy2;
+                let dist = ox.abs() + oy.abs();
+                let dot = dir.0 * ox + dir.1 * oy;
+                (dist * 4 - 4 * dot, p.y, p.x)
+            });
         }
         cells[cursor % cells.len()]
     }
@@ -2446,6 +2681,7 @@ mod tests {
             ring_extra: 0,
             place_attempts: 0,
             next_action: 0,
+            failed: false,
         };
         let mut obs = obs_at(0, vec![conyard_at(0, 0, 10, 10)], 0);
         obs.pending_placement = vec![REFINERY];
@@ -2799,4 +3035,367 @@ mod tests {
         );
     }
 
+
+
+    // ===================== 防御建筑：威胁触发的守家建造 =====================
+
+    const BUNKER: ItemId = 10;
+    const ANTI_TANK: ItemId = 11;
+
+    fn base_with_enemy(tick: u64, funds: i64, enemies: Vec<EntityView>) -> Observation {
+        // 经济已建立（至少 1 台矿车）：守家防御只在核心建造序完成 + 有矿车后触发。
+        let mut ents = vec![
+            conyard_at(0, 0, 10, 10),
+            ev(99, 0, MINER, 13, 12),
+        ];
+        ents.extend(enemies);
+        obs_at(tick, ents, funds)
+    }
+
+    fn finished_bot(level: AiLevel) -> OfficialBot {
+        let mut bot = OfficialBot::with_level_and_map(0, level, 64, 64);
+        bot.stage = bot.level.build_order().len();
+        bot
+    }
+
+    #[test]
+    fn bronze_guard_rules_have_defense_items() {
+        let rules = BotRules::first_faction_default();
+        assert_eq!(rules.cost(BUNKER), 500);
+        assert_eq!(rules.item(BUNKER).unwrap().power, 0, "机枪碉堡不耗电");
+        assert_eq!(rules.cost(ANTI_TANK), 900);
+        assert_eq!(rules.item(ANTI_TANK).unwrap().power, -40, "反坦克炮塔耗电 40");
+        assert_eq!((rules.footprint(BUNKER), rules.footprint(ANTI_TANK)), ((1, 1), (1, 1)));
+    }
+
+    #[test]
+    fn defense_threat_counts_armed_enemies_in_radius_only() {
+        let rules = BotRules::first_faction_default();
+        // 建造厂占 (10..12, 10..11)。敌方在 (22,10)：边到边切比雪夫距离 10 → 恰在圈内。
+        let east = base_with_enemy(
+            100,
+            5000,
+            vec![ev(10, 1, INFANTRY, 22, 11), ev(11, 1, VEHICLE, 20, 11)],
+        );
+        let t = defense_threat(&east, &rules, 0).expect("圈内有武装敌人应判定威胁");
+        assert_eq!((t.infantry, t.vehicles), (1, 1));
+        assert_eq!(t.dir, (1, 0), "威胁在东侧（+x）");
+        // 距离 11 → 圈外。
+        let far = base_with_enemy(100, 5000, vec![ev(10, 1, INFANTRY, 23, 10)]);
+        assert!(defense_threat(&far, &rules, 0).is_none());
+        // 无武器单位（矿车）、同队、敌建筑都不计。
+        let mut with_ally = base_with_enemy(
+            100,
+            5000,
+            vec![ev(10, 1, MINER, 15, 10), ev(11, 1, BUNKER, 15, 11)],
+        );
+        with_ally.allies = vec![1];
+        assert!(defense_threat(&with_ally, &rules, 0).is_none());
+        // 敌方碉堡（建筑）也不是「来袭兵种」。
+        let enemy_building = base_with_enemy(100, 5000, vec![ev(11, 1, BUNKER, 15, 11)]);
+        assert!(defense_threat(&enemy_building, &rules, 0).is_none());
+        // 西侧来袭方向 (-1,0)；迪卡尔距离在圈外但靠近另一座己方建筑也算。
+    }
+
+    #[test]
+    fn normal_development_builds_no_defense() {
+        let mut bot = OfficialBot::with_level_and_map(0, AiLevel::Medium, 64, 64);
+        // 正常发育：没有敌人，资金充足，跑 300 tick 不应出现任何防御建筑 Build。
+        for tick in 0..300u64 {
+            let o = obs_at(tick, vec![conyard_at(0, 0, 10, 10)], 5000);
+            let cmds = bot.on_observation(&o);
+            assert!(
+                !cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == BUNKER || item == ANTI_TANK)),
+                "无威胁的正常发展不得造防御建筑（tick {tick}）：{cmds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn infantry_raid_builds_bunker_and_vehicle_raid_builds_anti_tank() {
+        for (enemy, expected) in [(INFANTRY, BUNKER), (VEHICLE, ANTI_TANK)] {
+            let mut bot = finished_bot(AiLevel::Weak);
+            let o = base_with_enemy(100, 3000, vec![ev(10, 1, enemy, 16, 10)]);
+            let cmds = bot.on_observation(&o);
+            assert!(
+                cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == expected)),
+                "来袭兵种 {enemy} 应造对应防御 {expected}：{cmds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn threat_defense_respects_funds_and_keeps_core_build_order() {
+        let mut bot = finished_bot(AiLevel::Weak);
+        let poor = base_with_enemy(100, 300, vec![ev(10, 1, INFANTRY, 16, 10)]);
+        let cmds = bot.on_observation(&poor);
+        assert!(
+            !cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == BUNKER)),
+            "资金不足时不得下防御单（不靠欠款拖垮经济）：{cmds:?}"
+        );
+        // 资金到位后（CD 未到但上次未真正发起）可以造。
+        let rich = base_with_enemy(120, 800, vec![ev(10, 1, INFANTRY, 16, 10)]);
+        let cmds = bot.on_observation(&rich);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == BUNKER)),
+            "资金够且仍受威胁应发起防御：{cmds:?}"
+        );
+
+        // 建筑槽忙（核心建筑在造）时来袭不抢占、不丢正常建造：防御让位于进行中的核心建筑。
+        let mut developing = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let mut o = base_with_enemy(200, 3000, vec![ev(10, 1, INFANTRY, 16, 10)]);
+        let first = developing.on_observation(&base_with_enemy(190, 3000, vec![]));
+        assert!(
+            first.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == POWER_PLANT)),
+            "正常开局先造电厂：{first:?}"
+        );
+        o.production = vec![queue_item(POWER_PLANT, ProductionCategory::Building, 0, 600_000)];
+        let cmds = developing.on_observation(&o);
+        assert!(
+            !cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == BUNKER)),
+            "核心建筑在造时不抢占建筑槽：{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn threat_defense_cap_and_cooldown_and_rebuild() {
+        // 弱档上限 1：造完碉堡后即使威胁仍在，不再追加第二座。
+        let make_obs = |tick: u64, mut entities: Vec<EntityView>, pending: Vec<ItemId>, prod: bool| {
+            entities.push(ev(99, 0, MINER, 13, 12));
+            let mut o = obs_at(tick, entities, 5000);
+            o.pending_placement = pending;
+            if prod {
+                o.production = vec![queue_item(BUNKER, ProductionCategory::Building, 0, 500_000)];
+            }
+            o
+        };
+        let cy = || conyard_at(0, 0, 10, 10);
+        let enemy = || ev(10, 1, INFANTRY, 16, 10);
+        let mut bot = finished_bot(AiLevel::Weak);
+        // 发起 Build → 进入生产 → pending → 放置 → 落地。
+        let c = bot.on_observation(&make_obs(100, vec![cy(), enemy()], vec![], false));
+        assert!(c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER)));
+        let _ = bot.on_observation(&make_obs(101, vec![cy(), enemy()], vec![], true));
+        let c = bot.on_observation(&make_obs(120, vec![cy(), enemy()], vec![BUNKER], false));
+        assert!(c.iter().any(|x| matches!(x.kind, CommandKind::Place { item, .. } if item == BUNKER)), "应放置碉堡：{c:?}");
+        let bunker_ent = ev(20, 0, BUNKER, 14, 10);
+        let c = bot.on_observation(&make_obs(130, vec![cy(), enemy(), bunker_ent.clone()], vec![], false));
+        assert!(bot.defense_st.is_none(), "落地后防御阶段收敛");
+        assert!(!c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER || item == ANTI_TANK)));
+        // 冷却 300 tick 内不再发起；威胁仍在。
+        let c = bot.on_observation(&make_obs(200, vec![cy(), enemy(), bunker_ent.clone()], vec![], false));
+        assert!(!c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER || item == ANTI_TANK)), "冷却期内不重复防御");
+        // 上限 1：即使过了冷却，有 1 座碉堡仍不出第二座（弱档）。
+        let c = bot.on_observation(&make_obs(600, vec![cy(), ev(11, 1, VEHICLE, 16, 10), bunker_ent.clone()], vec![], false));
+        assert!(!c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER || item == ANTI_TANK)), "弱档上限 1：{c:?}");
+        // 碉堡被毁后（计数归零）可重建。
+        let c = bot.on_observation(&make_obs(800, vec![cy(), ev(11, 1, VEHICLE, 16, 10)], vec![], false));
+        assert!(c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == ANTI_TANK)), "被毁后按新威胁重建反坦克炮塔：{c:?}");
+    }
+
+    #[test]
+    fn master_threat_defense_builds_two_types_up_to_cap() {
+        let mut bot = finished_bot(AiLevel::Master);
+        let cy = || conyard_at(0, 0, 10, 10);
+        let mixed = || vec![cy(), ev(99, 0, MINER, 13, 12), ev(10, 1, INFANTRY, 16, 10), ev(11, 1, VEHICLE, 15, 10)];
+        let o = obs_at(100, mixed(), 5000);
+        let c = bot.on_observation(&o);
+        // 1 步：先造克制最多的一类（1 步 1 载具 → 平手时按规则先碉堡）。
+        assert!(c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER)), "{c:?}");
+        let mut ents = mixed();
+        ents.push(ev(20, 0, BUNKER, 14, 10));
+        let mut o = obs_at(200, ents.clone(), 5000);
+        o.entities.push(ev(21, 1, VEHICLE, 17, 12));
+        let c = bot.on_observation(&o);
+        assert!(!c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER || item == ANTI_TANK)), "冷却中不立刻发第二座");
+        // 冷却结束仍受威胁 → 造第二种（反坦克炮塔）；此时总数 1 < 上限 2。
+        let o = obs_at(600, ents, 5000);
+        let c = bot.on_observation(&o);
+        assert!(c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == ANTI_TANK)), "大师档威胁持续时补第二种防御：{c:?}");
+    }
+
+    #[test]
+    fn threat_defense_placement_bias_toward_attack_direction() {
+        let place_x = |enemy_x: i64| -> i64 {
+            let mut bot = finished_bot(AiLevel::Weak);
+            let _cy = conyard_at(0, 0, 10, 10);
+            // 先在 tick 100 发起 Build 建立威胁方向。
+            let _ = bot.on_observation(&base_with_enemy(100, 3000, vec![ev(10, 1, INFANTRY, enemy_x, 11)]));
+            let o = base_with_enemy(120, 3000, vec![ev(10, 1, INFANTRY, enemy_x, 11)]);
+            let _ = bot.on_observation(&o);
+            let o = base_with_enemy(140, 3000, vec![ev(10, 1, INFANTRY, enemy_x, 11)]);
+            let at = bot
+                .candidate_at(&o, (10, 10), BUNKER, 0, 0);
+            // 也验证候选确实在建造半径内（与引擎同口径的边到边距离 ≤ 8）。
+            assert!(rects_within_radius(at.x, at.y, 1, 1, 10, 10, 3, 2, 8), "放置点应在建造半径内");
+            i64::from(at.x)
+        };
+        let east = place_x(16);
+        let west = place_x(4);
+        assert!(east > west, "威胁在东侧时防御放置应更偏东：east={east} west={west}");
+    }
+
+    #[test]
+    fn threat_damage_extends_defense_window() {
+        let mut bot = finished_bot(AiLevel::Weak);
+        let cy = || conyard_at(0, 0, 10, 10);
+        // tick 100 看到敌人 → 威胁保持到 300。
+        let _ = bot.on_observation(&base_with_enemy(100, 3000, vec![ev(10, 1, INFANTRY, 16, 10)]));
+        assert_eq!(bot.defense_until, 300);
+        // tick 150 己方建筑掉血（敌人已离开视野；直接注入最近伤害记录）→ 威胁保持到 350。
+        bot.damage_taken.insert(1, vec![(150, 50)]);
+        let o = obs_at(150, vec![cy(), ev(20, 0, BUNKER, 14, 10)], 3000);
+        let _ = bot.on_observation(&o);
+        assert!(bot.defense_until >= 350, "掉血延长防御窗口：{}", bot.defense_until);
+    }
+
+
+    #[test]
+    fn threat_damage_alone_triggers_defense() {
+        let mut bot = finished_bot(AiLevel::Weak);
+        let o = obs_at(250, vec![conyard_at(0, 0, 10, 10), ev(99, 0, MINER, 13, 12)], 3000);
+        // 没有可见敌人，但刚掉血：damage_taken 本身应拉起威胁窗口并造防御。
+        bot.damage_taken.insert(1, vec![(250, 50)]);
+        let cmds = bot.on_observation(&o);
+        assert!(bot.defense_until >= 450, "掉血本身应开启/延长威胁窗口：{}", bot.defense_until);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { item } if item == BUNKER)),
+            "仅掉血也应触发守家防御：{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn threat_defense_aborts_on_expiry_and_resumes_normal_order() {
+        let mut bot = finished_bot(AiLevel::Weak);
+        let cy = conyard_at(0, 0, 10, 10);
+        // tick 100 受威胁 → 防御插队（正常建造序第 0 项是电厂，被暂时让位）。
+        let c = bot.on_observation(&base_with_enemy(100, 3000, vec![ev(10, 1, INFANTRY, 16, 10)]));
+        assert!(c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER)), "{c:?}");
+        assert!(bot.defense_st.is_some());
+        // 威胁过期（之后一直无敌人/无伤害），且 bunker 卡在生产队列里：应取消并收敛，
+        // 不能永久卡住正常建造序。
+        let mut o = obs_at(400, vec![cy.clone()], 3000);
+        o.production = vec![queue_item(BUNKER, ProductionCategory::Building, 100, 500_000)];
+        let c = bot.on_observation(&o);
+        assert!(
+            c.iter().any(|x| matches!(x.kind, CommandKind::CancelProduction { .. })),
+            "威胁过期应取消未完成的防御生产：{c:?}"
+        );
+        assert!(bot.defense_st.is_none(), "过期后防御阶段必须收敛");
+        assert!(bot.next_defense > 400, "收敛后进入冷却");
+        // 冷却结束后新的威胁可再次发起防御（阶段已真正释放，不是卡在旧防御上）。
+        let c = bot.on_observation(&base_with_enemy(800, 3000, vec![ev(10, 1, INFANTRY, 16, 10)]));
+        assert!(
+            c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER)),
+            "冷却后新威胁应能再次发起防御：{c:?}"
+        );
+    }
+
+    #[test]
+    fn threat_defense_aborts_when_conyard_lost() {
+        let mut bot = finished_bot(AiLevel::Weak);
+        let c = bot.on_observation(&base_with_enemy(100, 3000, vec![ev(10, 1, INFANTRY, 16, 10)]));
+        assert!(c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER)));
+        assert!(bot.defense_st.is_some());
+        // 建造厂被打掉/在建：无法继续防御建造 → 必须收敛，不得永久卡死。
+        let o = obs_at(110, vec![ev(10, 1, INFANTRY, 16, 10)], 3000);
+        let _ = bot.on_observation(&o);
+        assert!(bot.defense_st.is_none(), "建造厂丢失后防御阶段必须收敛");
+        // 建造厂恢复后正常建造序可继续（stage 已走完的夹具此处只验证不发防御）。
+        let o = base_with_enemy(500, 3000, vec![conyard_at(0, 0, 10, 10)]);
+        let c = bot.on_observation(&o);
+        assert!(!c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER || item == ANTI_TANK)));
+    }
+
+    #[test]
+    fn threat_defense_timeout_converges_instead_of_stalling() {
+        let mut bot = finished_bot(AiLevel::Weak);
+        let cy = conyard_at(0, 0, 10, 10);
+        let enemy = ev(10, 1, INFANTRY, 16, 10);
+        let c = bot.on_observation(&base_with_enemy(100, 3000, vec![enemy.clone()]));
+        assert!(c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER)));
+        // 之后资金一直不够 / 指令一直被拒：超过 DEFENSE_STAGE_TIMEOUT 后必须放弃防御阶段。
+        let mut cleared_at = None;
+        for tick in 101..=900u64 {
+            let o = base_with_enemy(tick, 0, vec![enemy.clone()]);
+            let _ = bot.on_observation(&o);
+            if bot.defense_st.is_none() && cleared_at.is_none() {
+                cleared_at = Some(tick);
+            }
+            let _ = cy;
+        }
+        let t = cleared_at.expect("无限重试必须超时收敛");
+        assert!(t <= 100 + 600, "应在超时窗口内收敛：{t}");
+        assert!(bot.next_defense > t, "收敛后进入冷却");
+    }
+
+    #[test]
+    fn threat_defense_placement_exhaustion_converges() {
+        let mut bot = finished_bot(AiLevel::Weak);
+        let cy = conyard_at(0, 0, 10, 10);
+        let enemy = ev(10, 1, INFANTRY, 16, 10);
+        let c = bot.on_observation(&base_with_enemy(100, 5000, vec![enemy.clone()]));
+        assert!(c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER)));
+        let mut cancelled = false;
+        let mut cleared = false;
+        for tick in 101..=2500u64 {
+            // pending 永远存在（模拟 Place 一直被引擎拒绝），威胁持续。
+            let mut o = base_with_enemy(tick, 5000, vec![enemy.clone()]);
+            o.pending_placement = vec![BUNKER];
+            let cmds = bot.on_observation(&o);
+            if cmds.iter().any(|x| matches!(x.kind, CommandKind::CancelProduction { .. })) {
+                cancelled = true;
+                assert!(bot.defense_st.is_none(), "Place 耗尽取消后防御阶段必须收敛");
+                cleared = true;
+                break;
+            }
+            let _ = cy;
+        }
+        assert!(cancelled && cleared, "放置耗尽应取消生产并收敛，不得无限重建：{cleared}");
+    }
+
+
+    #[test]
+    fn threat_defense_waits_for_core_order_and_first_miner() {
+        // 核心建造序没走完 + 受威胁：不得插队防御（前期花钱会卡死经济）。
+        let mut developing = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let o = base_with_enemy(100, 3000, vec![ev(10, 1, INFANTRY, 16, 10)]);
+        let c = developing.on_observation(&o);
+        assert!(
+            !c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER || item == ANTI_TANK)),
+            "核心建造序未完成不得造防御：{c:?}"
+        );
+        assert!(developing.defense_st.is_none());
+        assert!(
+            c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == POWER_PLANT)),
+            "应继续正常建造序：{c:?}"
+        );
+        // 核心完成但还没有矿车（经济未建立）：同样先让矿车/经济优先，不造防御。
+        let mut no_miner = finished_bot(AiLevel::Weak);
+        let o = obs_at(
+            100,
+            vec![
+                conyard_at(0, 0, 10, 10),
+                ev(20, 0, WAR_FACTORY, 14, 16),
+                ev(10, 1, INFANTRY, 16, 10),
+            ],
+            3000,
+        );
+        let c = no_miner.on_observation(&o);
+        assert!(
+            !c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER)),
+            "没有矿车时不得把矿车钱花在防御上：{c:?}"
+        );
+        assert!(
+            c.iter().any(|x| matches!(x.kind, CommandKind::Train { item } if item == MINER)),
+            "应先出矿车建立经济：{c:?}"
+        );
+        // 有矿车后同一威胁才发起防御。
+        let o = base_with_enemy(120, 3000, vec![ev(10, 1, INFANTRY, 16, 10)]);
+        let c = no_miner.on_observation(&o);
+        assert!(
+            c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER)),
+            "核心完成 + 已有矿车后应造防御：{c:?}"
+        );
+    }
 }

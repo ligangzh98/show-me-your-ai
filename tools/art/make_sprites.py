@@ -77,6 +77,8 @@ ORDER = [
     "mcv",
     "infantry",
     "tank",
+    "bunker",
+    "anti_tank_turret",
 ]
 
 

@@ -125,11 +125,18 @@ fn draw_icon(
     );
 }
 
-fn category_of(def: &engine::ruleset::ItemDef) -> usize {
+/// 侧栏页签归属：0 建造（核心建筑）/ 1 防御（带武器建筑）/ 2 步兵 / 3 载具。
+pub fn sidebar_tab(def: &engine::ruleset::ItemDef) -> usize {
     match def.category {
-        ItemCategory::Building => 0,
-        ItemCategory::Infantry => 1,
-        ItemCategory::Vehicle => 2,
+        ItemCategory::Building => {
+            if def.is_defense() {
+                1
+            } else {
+                0
+            }
+        }
+        ItemCategory::Infantry => 2,
+        ItemCategory::Vehicle => 3,
     }
 }
 
@@ -237,16 +244,16 @@ pub fn can_enqueue(
     (true, "")
 }
 
-fn progress_for(obs: Option<&Observation>, category: usize) -> Option<(u32, u64, u64)> {
+/// 该页签对应的生产进度：建造页/防御页都来自 Building 队列，按队列条目归属页签匹配。
+fn progress_for(
+    obs: Option<&Observation>,
+    rules: &Ruleset,
+    tab: usize,
+) -> Option<(u32, u64, u64)> {
     let obs = obs?;
-    let want = match category {
-        0 => ProductionCategory::Building,
-        1 => ProductionCategory::Infantry,
-        _ => ProductionCategory::Vehicle,
-    };
     obs.production
         .iter()
-        .find(|q| q.category == want)
+        .find(|q| rules.items.get(&q.item).map(|d| sidebar_tab(d) == tab).unwrap_or(false))
         .map(|q| (q.item, q.progress, q.total))
 }
 
@@ -459,8 +466,13 @@ pub fn draw_sidebar(
 
     // 页签
     let ty = ry + RADAR + 12.0;
-    let tw = (SIDEBAR_W - 16.0) / 3.0;
-    let labels = [l10n::ui(lang, "build"), l10n::ui(lang, "def"), l10n::ui(lang, "unit")];
+    let tw = (SIDEBAR_W - 16.0) / 4.0;
+    let labels = [
+        l10n::ui(lang, "build"),
+        l10n::ui(lang, "def"),
+        l10n::ui(lang, "infantry_tab"),
+        l10n::ui(lang, "vehicle_tab"),
+    ];
     for (i, label) in labels.iter().enumerate() {
         let tx = x + 8.0 + i as f32 * tw;
         let active = i == active_tab;
@@ -476,14 +488,14 @@ pub fn draw_sidebar(
     let gy0 = ty + 32.0;
     let mut idx = 0usize;
     let mut produced: Vec<(u32, u64, u64)> = Vec::new();
-    for cat in 0..3 {
-        if let Some(p) = progress_for(obs, cat) {
+    for cat in 0..4 {
+        if let Some(p) = progress_for(obs, rules, cat) {
             produced.push(p);
         }
     }
     let mut shown = 0usize;
     for (kind, def) in rules.items.iter() {
-        if category_of(def) != active_tab {
+        if sidebar_tab(def) != active_tab {
             continue;
         }
         shown += 1;
@@ -1749,19 +1761,20 @@ pub fn draw_settings_panel(ui: &crate::input::UiState, lang: Lang, font: Option<
 
 // ---- 命中测试（输入层用；与绘制共用同一套布局常量）----------------------
 
-pub fn tab_rects_for(screen: (f32, f32)) -> [(f32, f32, f32, f32); 3] {
+pub fn tab_rects_for(screen: (f32, f32)) -> [(f32, f32, f32, f32); 4] {
     let x = screen.0 - SIDEBAR_W;
     let ty = 12.0 + RADAR + 12.0;
-    let tw = (SIDEBAR_W - 16.0) / 3.0;
+    let tw = (SIDEBAR_W - 16.0) / 4.0;
     [
         (x + 8.0, ty, tw - 2.0, 24.0),
         (x + 8.0 + tw, ty, tw - 2.0, 24.0),
         (x + 8.0 + 2.0 * tw, ty, tw - 2.0, 24.0),
+        (x + 8.0 + 3.0 * tw, ty, tw - 2.0, 24.0),
     ]
 }
 
 #[allow(dead_code)]
-pub fn tab_rects() -> [(f32, f32, f32, f32); 3] {
+pub fn tab_rects() -> [(f32, f32, f32, f32); 4] {
     tab_rects_for((screen_width(), screen_height()))
 }
 
@@ -1785,7 +1798,7 @@ pub fn icon_rects_for(
     let mut out = Vec::new();
     let mut idx = 0usize;
     for (kind, def) in rules.items.iter() {
-        if category_of(def) != active_tab {
+        if sidebar_tab(def) != active_tab {
             continue;
         }
         let col = (idx % 3) as f32;
@@ -1997,6 +2010,14 @@ mod tests {
     const BARRACKS: u32 = 2;
     const POWER: u32 = 3;
     const INFANTRY: u32 = 4;
+    const BUNKER: u32 = 5;
+    const ANTI_TANK: u32 = 6;
+
+    fn defense_def(cost: i64, damage: i64, range: i64, cooldown_ticks: u64) -> ItemDef {
+        let mut d = def((1, 1), ItemCategory::Building, false, None, cost);
+        d.weapon = Some(engine::ruleset::WeaponDef { damage, range, cooldown_ticks });
+        d
+    }
 
     fn rules() -> Ruleset {
         let mut items = std::collections::BTreeMap::new();
@@ -2007,6 +2028,8 @@ mod tests {
         );
         items.insert(POWER, def((2, 2), ItemCategory::Building, false, None, 600));
         items.insert(INFANTRY, def((1, 1), ItemCategory::Infantry, false, None, 200));
+        items.insert(BUNKER, defense_def(500, 14, 5, 10));
+        items.insert(ANTI_TANK, defense_def(900, 60, 6, 40));
         Ruleset { items, ..Ruleset::default() }
     }
 
@@ -2298,5 +2321,36 @@ mod tests {
         );
         o.pending_placement = vec![];
         assert_eq!(can_enqueue(Lang::Zh, Some(&o), &r, 0, POWER), (true, ""));
+    }
+
+    // ---- 防御建筑 4 页签 ----
+
+    #[test]
+    fn test_sidebar_has_four_tabs_and_defense_category() {
+        let r = rules();
+        let tabs = tab_rects_for((1280.0, 720.0));
+        assert_eq!(tabs.len(), 4, "建造/防御/步兵/载具 4 页签");
+        // 不重叠且都在右侧栏内。
+        for i in 0..tabs.len() {
+            assert!(tabs[i].0 >= 1280.0 - SIDEBAR_W - 0.01 && tabs[i].0 + tabs[i].2 <= 1280.0, "页签在侧栏内");
+            for j in (i + 1)..tabs.len() {
+                assert!(tabs[i].0 + tabs[i].2 <= tabs[j].0 + 0.01, "页签 {i}/{j} 不重叠");
+            }
+        }
+        assert_eq!(sidebar_tab(&r.items[&CONYARD]), 0, "建造厂归建造");
+        assert_eq!(sidebar_tab(&r.items[&BUNKER]), 1, "机枪碉堡归防御");
+        assert_eq!(sidebar_tab(&r.items[&ANTI_TANK]), 1, "反坦克炮塔归防御");
+        assert_eq!(sidebar_tab(&r.items[&INFANTRY]), 2, "步兵归步兵页");
+        let tab1: Vec<u32> = icon_rects_for((1280.0, 720.0), &r, 1).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(tab1, vec![BUNKER, ANTI_TANK], "防御页只列防御建筑");
+        let tab0: Vec<u32> = icon_rects_for((1280.0, 720.0), &r, 0).into_iter().map(|(k, _)| k).collect();
+        assert!(!tab0.contains(&BUNKER) && !tab0.contains(&ANTI_TANK), "防御建筑不混入建造页");
+        // 有建造厂时防御建筑可下单；建筑槽忙时置灰（沿用既有规则）。
+        let o = obs(vec![conyard(None)]);
+        assert_eq!(can_enqueue(Lang::Zh, Some(&o), &r, 0, BUNKER), (true, ""));
+        assert_eq!(can_enqueue(Lang::Zh, Some(&o), &r, 0, ANTI_TANK), (true, ""));
+        let mut pending = o.clone();
+        pending.pending_placement = vec![BUNKER];
+        assert_eq!(can_enqueue(Lang::Zh, Some(&pending), &r, 0, ANTI_TANK), (false, "已在建造"));
     }
 }

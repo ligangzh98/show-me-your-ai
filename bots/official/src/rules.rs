@@ -74,6 +74,9 @@ impl BotRules {
             // R3：载具 hp 300 → 550（first.toml 同步）。
             item(INFANTRY, 200, (1, 1), 0, ProductionCategory::Infantry, 125, 15, 4, 24),
             item(VEHICLE, 700, (1, 1), 0, ProductionCategory::Vehicle, 550, 30, 5, 30),
+            // 防御建筑：机枪碉堡（不耗电）、反坦克炮塔（耗电 40）。
+            item(10, 500, (1, 1), 0, ProductionCategory::Building, 650, 14, 5, 10),
+            item(11, 900, (1, 1), -40, ProductionCategory::Building, 750, 60, 6, 40),
         ];
         BotRules {
             items: entries.into_iter().collect(),

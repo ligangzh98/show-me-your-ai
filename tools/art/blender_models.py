@@ -718,6 +718,60 @@ def war_factory() -> Model:
     return m
 
 
+
+
+def bunker() -> Model:
+    """机枪碉堡（1×1）：低矮混凝土掩体 + 射击孔 + 沙袋 + 屋顶机枪。"""
+    m = Model()
+    base = rect(0.10, 0.10, 0.90, 0.90)
+    plinth(m, base, 0.05, 0.04)
+    m.taper(base, 0.05, 0.42, 0.09, "conc")
+    trim(m, base, 0.32, 0.06, 0.02, "faction")
+    slab = roof_slab(m, base, 0.42, 0.05, 0.085, "conc_l")
+    parapet(m, slab, 0.47, 0.07, 0.045, "conc")
+    # 射击孔：正面 (+y) 与 侧面 (+x)
+    m.box([0.26, 0.885, 0.20], [0.74, 0.915, 0.31], "black")
+    m.box([0.885, 0.30, 0.20], [0.915, 0.70, 0.31], "black")
+    m.box([0.24, 0.89, 0.31], [0.76, 0.92, 0.35], "steel_d")
+    m.box([0.89, 0.28, 0.31], [0.92, 0.72, 0.35], "steel_d")
+    # 沙袋工事
+    sandbag_wall(m, 0.14, 0.08, 0.86, 0.0, 2)
+    # 屋顶机枪（枪口朝 +x，与等轴镜头可见面一致）
+    m.cyl(0.44, 0.50, 0.11, 0.47, 0.55, "steel_d", 10)
+    m.box([0.38, 0.34, 0.55], [0.54, 0.62, 0.63], "steel")
+    m.box([0.60, 0.45, 0.56], [0.90, 0.49, 0.60], "steel_d")
+    m.box([0.88, 0.435, 0.55], [0.96, 0.505, 0.61], "black")
+    rivets(m, shrink(base, 0.02), 0.30)
+    grime(m, 0.20, 0.90, 0.05, 0.22, 0.10)
+    hazard(m, 0.60, 0.915, 0.84, 0.935, 0.10, 0.15, 4)
+    return m
+
+
+def anti_tank_turret() -> Model:
+    """反坦克炮塔（1×1）：八角混凝土炮座 + 旋转炮塔 + 长炮管（+x 朝向）。"""
+    m = Model()
+    base = rect(0.12, 0.16, 0.88, 0.84)
+    plinth(m, base, 0.05, 0.06)
+    m.taper(base, 0.05, 0.30, 0.10, "conc")
+    trim(m, base, 0.22, 0.05, 0.02, "faction")
+    # 旋转座 + 炮塔
+    m.prism(ngon(0.50, 0.50, 0.30, 8), 0.30, 0.36, "steel_d")
+    m.prism(ngon(0.50, 0.50, 0.25, 8), 0.36, 0.48, "roof")
+    m.prism(ngon(0.50, 0.50, 0.19, 8), 0.48, 0.54, "steel")
+    m.prism(ngon(0.50, 0.50, 0.15, 8), 0.54, 0.57, "faction")
+    # 防盾 + 长炮管（保持在 1×1 占地内）
+    m.box([0.40, 0.28, 0.36], [0.66, 0.315, 0.52], "steel_d")
+    m.box([0.40, 0.685, 0.36], [0.66, 0.72, 0.52], "steel_d")
+    m.box([0.62, 0.455, 0.38], [0.86, 0.545, 0.46], "steel")
+    m.box([0.84, 0.44, 0.37], [0.95, 0.56, 0.47], "steel_b")
+    m.box([0.93, 0.46, 0.39], [1.00, 0.54, 0.45], "black")
+    # 弹药箱 / 沙袋
+    crate(m, 0.14, 0.74, 0.0, 0.12)
+    sandbag_wall(m, 0.10, 0.10, 0.42, 0.0, 2)
+    rivets(m, shrink(base, 0.025), 0.20)
+    grime(m, 0.28, 0.84, 0.05, 0.20, 0.10)
+    return m
+
 # ---------------------------------------------------------------- 单位
 
 def tracks(m: Model, x0, x1, y_out, frame: int, w=0.12, mat="steel_d"):
@@ -869,6 +923,8 @@ ITEMS = OrderedDict([
     ("miner",       (miner,       "unit",     (1, 1), 4, 1.3, 1.00)),
     ("mcv",         (mcv,         "unit",     (2, 2), 4, 1.3, 1.00)),
     ("infantry",    (infantry,    "unit",     (1, 1), 4, 1.42, 1.06)),
+    ("bunker",            (bunker,            "building", (1, 1), 1, 1.5, 1.08)),
+    ("anti_tank_turret",  (anti_tank_turret,  "building", (1, 1), 1, 1.5, 1.08)),
 ])
 # 坦克不在本脚本里重建：沿用 out/blender_sample_v2 的既有烘焙（车体/炮塔分层）。
 LEGACY = {"tank", "power_plant"}

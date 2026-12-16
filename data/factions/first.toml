@@ -170,3 +170,33 @@ can_deploy = false
 produces_conyard = false
 is_conyard = false
 weapon = { damage = 30, range = 5, cooldown_ticks = 30 }
+
+[[items]]
+id = 10
+name = "bunker"
+build_time = 1
+speed = 0
+footprint = [1, 1]
+hp = 650
+cost = 500
+power = 0
+category = "building"
+can_deploy = false
+produces_conyard = false
+is_conyard = false
+weapon = { damage = 14, range = 5, cooldown_ticks = 10 }
+
+[[items]]
+id = 11
+name = "anti_tank_turret"
+build_time = 1
+speed = 0
+footprint = [1, 1]
+hp = 750
+cost = 900
+power = -40
+category = "building"
+can_deploy = false
+produces_conyard = false
+is_conyard = false
+weapon = { damage = 60, range = 6, cooldown_ticks = 40 }

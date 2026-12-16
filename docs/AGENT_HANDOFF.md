@@ -927,3 +927,65 @@ data/maps/*
 - 修复：新增 `connect_retry_wait`（Timeout = 正常等待结束，仅 Cancelled 返回错误）并替换该处；
   回归单测 `test_connect_retry_wait_timeout_is_not_fatal`。`cargo test -p client` 155 passed；
   release 客户端已重建。
+
+---
+
+## 21. 2026-12-16 防御建筑（机枪碉堡 / 反坦克炮塔）+ 威胁触发守家 AI
+
+**设计/计划**：`docs/superpowers/specs/2026-12-16-defensive-buildings-design.md`、
+`docs/superpowers/plans/2026-12-16-defensive-buildings.md`。
+**状态**：实现完成（分支 `defensive-buildings`，按项目规则**未 commit**）。
+
+**规则数据（`data/factions/first.toml`）**：engine **0.34.0**（protocol / `LOG_FORMAT` /
+世界哈希域 / `MAPGEN_VERSION` 不变；ruleset hash 变化）。
+- id 10 `bunker` 机枪碉堡：1×1，HP 650，造价 500，**耗电 0（用户指定不耗电）**，武器 14/5/10。
+- id 11 `anti_tank_turret` 反坦克炮塔：1×1，HP 750，造价 900，**耗电 -40**，武器 60/6/40。
+- 分类口径（`engine::ruleset::ItemDef`）：`is_defense()` = Building 且有 weapon；
+  `is_anti_tank_turret()` = 防御建筑且 weapon.cooldown_ticks > 20，否则为机枪碉堡。
+- 引擎战斗本来支持带武器建筑自动索敌、原地开火、不追击（新增 `unit_combat` 回归测试锁住）。
+
+**客户端**：
+- 右侧栏改 4 页签：建造 / 防御 / 步兵 / 载具（`ui::sidebar_tab`、`tab_rects_for` 返回 4 矩形；
+  `progress_for` 按队列条目归属页签显示建筑进度）；`l10n` 新增 `infantry_tab`/`vehicle_tab`
+  与两防御建筑名；`render::sprite_key` 映射 `bunker` / `anti_tank_turret`，缺精灵时回退通用建筑盒。
+- 精灵：`tools/art/blender_models.py` 新增 `bunker()` / `anti_tank_turret()` 与 ITEMS 条目；
+  `make_sprites.py` ORDER 追加两 key；已烘焙 `assets/sprites/{bunker,anti_tank_turret}/f0..f7.png`
+  并重新生成 `sprites_meta.rs`（全 8 阵营）。
+
+**官方 Bot（AI 守家）**：
+- 纯函数 `defense_threat(obs, rules, player)`：敌方带武器**单位**（无武器/建筑/友军不计）进入
+  己方任意建筑边到边切比雪夫 ≤ `DEFENSE_THREAT_RADIUS = 10` 格 → 按步兵/载具计数并给出相对
+  建造厂的方向；`DEFENSE_HOLD = 200` tick 迟滞（看到敌人或最近 200 tick 建筑掉血即延续）。
+- `pick_defense_item`：载具 > 步兵 → 反坦克炮塔，否则机枪碉堡；首选已建则补另一种；
+  上限 `AiLevel::defense_cap`：新手/弱 1 座，中/大师 2 座（每种各 1）。
+- `tick_build` 中独立防御阶段（与低电应急同级）：仅建筑槽空闲、威胁保持期内、距上次发起
+  ≥ `DEFENSE_COOLDOWN = 300` tick、且 `available_funds ≥ 造价` 时发起；**不推进正常建造游标**；
+  建造槽忙时让位；防御建造绕过「保底矿车」预留（免被扣住不出手）。放置候选在合法格内按
+  「靠近建造厂 + 偏向来袭方向」排序（`candidate_at` 防御分支）。
+- `BotRules::first_faction_default` 同步两条目（`main.rs` 转换自动覆盖，默认表一致性测试通过）。
+
+**测试/验证**：
+- `cargo test --workspace` 全绿；`cargo build --release --workspace` 通过。
+- `golden_hash` 4 个 Bot 场景期望摘要已更新（本批次 AI 会造防御建筑 → 世界演进有意变化；
+  synthetic 场景未变）。
+- `scripts/run_multi_matches.py --seeds 1 --speed 20`：正常终局（4757 tick，seat1 胜）；
+  对局日志（`out/analysis/batch_1/match.ndjson`）可见 seat 发起 2 次 bunker Build 并放置。
+- 客户端 `--demo --shot-dir out/shots/def` 冒烟通过，截图确认 4 页签显示正常。
+
+**最终审查修复（TDD）**：
+- 防御建造阶段收敛：威胁过期（按需发 `CancelProduction` 退款）、建造厂丢失/在建、阶段超时
+  `DEFENSE_STAGE_TIMEOUT = 600` tick、放置耗尽（`BuildStage.failed`）都会清空 `defense_st`
+  并进入冷却，不再无限重试卡住正常建造序；补 4 个回归测试。
+- 仅「基地掉血」（无敌方单位可见）现在也会直接开启/延续威胁窗口并触发守家防御；
+  `refresh_defense_threat` 去掉对旧威胁窗口的依赖；补 `threat_damage_alone_triggers_defense`。
+- 规格口径对齐：载具数 > 步兵数 → 反坦克炮塔，平手先机枪碉堡（计划与实现一致，已改设计文档措辞）。
+- 受影响 4 个 Bot golden hash 摘要再次更新；全量测试通过。
+
+**守家触发前置（避免前期卡资金，用户明确诉求）**：
+- 防御建造仅在 **核心建造序完成（`stage == build_order.len()`）且至少已有 1 台矿车**
+  后触发；前期即使受威胁也先走正常发展与出矿车，避免 500 元防御费把矿车/电厂资金卡死
+  （压测发现：无此门前，weak/medium 开局被袭会先造碉堡，funds 卡在 600 永久停摆 →
+  24000 tick 超时平局）。
+- 补回归测试 `threat_defense_waits_for_core_order_and_first_miner`；重录 golden hash后
+  `run_multi_matches` 冒烟：weak vs weak seed1 4506 tick 正常击溃（双方均造过碉堡），
+  medium vs weak 4804 tick 正常击溃。

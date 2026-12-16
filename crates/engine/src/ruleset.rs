@@ -136,6 +136,23 @@ pub struct ItemDef {
 }
 
 impl ItemDef {
+    /// 防御建筑：类别为 Building 且带武器（自动索敌原地开火）。
+    /// UI 侧栏分类与 AI 防御逻辑共用此口径。
+    pub fn is_defense(&self) -> bool {
+        self.category == ItemCategory::Building && self.weapon.is_some()
+    }
+
+    /// 反坦克炮塔：防御建筑中慢速高伤者（冷却 > 20 tick）；
+    /// 其余防御建筑（冷却 ≤ 20 tick）为机枪碉堡。
+    pub fn is_anti_tank_turret(&self) -> bool {
+        self.is_defense()
+            && self
+                .weapon
+                .as_ref()
+                .map(|w| w.cooldown_ticks > 20)
+                .unwrap_or(false)
+    }
+
     /// 建造手段类别（[`BuildMethod`]）；非建造手段返回 `None`。
     pub fn build_method(&self) -> Option<BuildMethod> {
         if self.is_conyard {

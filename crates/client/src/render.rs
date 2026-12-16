@@ -796,6 +796,10 @@ fn sprite_key(def: Option<&engine::ruleset::ItemDef>, is_unit: bool) -> Option<&
         Some("war_factory")
     } else if d.power > 0 {
         Some("power_plant")
+    } else if d.is_anti_tank_turret() {
+        Some("anti_tank_turret")
+    } else if d.is_defense() {
+        Some("bunker")
     } else {
         None
     }
@@ -1298,6 +1302,29 @@ mod tests {
             (8, 33, 31, 61)
         );
     }
+
+    #[test]
+    fn sprite_key_maps_defense_buildings() {
+        let base = engine::ruleset::ItemDef {
+            footprint: (1, 1),
+            hp: 650,
+            cost: 500,
+            power: 0,
+            can_deploy: false,
+            produces_conyard: false,
+            is_conyard: false,
+            category: engine::ruleset::ItemCategory::Building,
+            produces: None,
+            build_time: 1,
+            speed: 0,
+            weapon: Some(engine::ruleset::WeaponDef { damage: 14, range: 5, cooldown_ticks: 10 }),
+            armor_permille: 1000,
+            is_refinery: false,
+            mine_ore: None,
+        };
+        assert_eq!(super::sprite_key_for_icon(Some(&base)), Some("bunker"));
+        let mut at = base.clone();
+        at.weapon = Some(engine::ruleset::WeaponDef { damage: 60, range: 6, cooldown_ticks: 40 });
+        assert_eq!(super::sprite_key_for_icon(Some(&at)), Some("anti_tank_turret"));
+    }
 }
-
-

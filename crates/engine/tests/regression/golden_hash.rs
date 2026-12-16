@@ -20,7 +20,7 @@ const INFANTRY: ItemId = 8;
 const GOLDEN: &[(&str, &str)] = &[
     ("duel_64_official_weak_vs_weak_seed1_3000", "3253f1b9d1e724378ebc364e2da732ffe8f6173e9300530d5e68a5989602b493"),
     ("duel_64_official_master_vs_weak_seed2_3000", "f4aeedcd7bedf1e218a9466023245e5eb68409d9a32dc18fabc35b346461bd18"),
-    ("field_96_official_medium_vs_medium_seed3_3000", "2539d3b9c4caaea3e798afb82a2f5a24966761c7c5db00e7a592c49dbe7e5d61"),
+    ("field_96_official_medium_vs_medium_seed3_3000", "668fa9b5260a5247781cfdc899a280ddc0a4988d792fe3ff9854c016fee8e66d"),
     ("arena_128_5p_official_ffa_seed4_2000", "21fb1fb9a72b4462b592b4ee5fc6e1afd72224b8a9d868b84b26137bdb2833f6"),
     ("synthetic_250_units_5_seats_1000", "f41c8d8308fa9760f92278ab8fa7890cd3310ed7e80b9c9cb78611ddde416318"),
 ];

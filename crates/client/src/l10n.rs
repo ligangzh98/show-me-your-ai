@@ -172,6 +172,10 @@ pub fn item_name(lang: Lang, def: &ItemDef) -> &'static str {
         if zh { "战车工厂" } else { "War Factory" }
     } else if def.power > 0 {
         if zh { "电厂" } else { "Power Plant" }
+    } else if def.is_anti_tank_turret() {
+        if zh { "反坦克炮塔" } else { "Anti-Tank Turret" }
+    } else if def.is_defense() {
+        if zh { "机枪碉堡" } else { "Machine Gun Bunker" }
     } else if def.category == ItemCategory::Infantry {
         if zh { "步兵" } else { "Infantry" }
     } else if def.category == ItemCategory::Vehicle {
@@ -198,6 +202,10 @@ pub fn item_short(lang: Lang, def: &ItemDef) -> &'static str {
         if zh { "车厂" } else { "FAC" }
     } else if def.power > 0 {
         if zh { "电厂" } else { "PWR" }
+    } else if def.is_anti_tank_turret() {
+        if zh { "炮塔" } else { "AT" }
+    } else if def.is_defense() {
+        if zh { "碉堡" } else { "BKR" }
     } else if def.category == ItemCategory::Infantry {
         if zh { "步兵" } else { "INF" }
     } else if def.category == ItemCategory::Vehicle {
@@ -214,6 +222,8 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("build", "建造", "BUILD"),
     ("def", "防御", "DEF"),
     ("unit", "单位", "UNIT"),
+    ("infantry_tab", "步兵", "INF"),
+    ("vehicle_tab", "载具", "VEH"),
     ("power", "电力", "POWER"),
     ("credits", "资金", "CREDITS"),
     ("hp", "生命", "HP"),

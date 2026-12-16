@@ -29,6 +29,8 @@ pub const SPRITES: &[Meta] = &[
     Meta { key: "mcv", cell: (122.0, 109.0), origin: (61.0, 87.0), dirs: 8, frames: 4, turret: false },
     Meta { key: "infantry", cell: (28.0, 44.0), origin: (14.0, 40.0), dirs: 8, frames: 4, turret: false },
     Meta { key: "tank", cell: (102.0, 61.0), origin: (51.0, 50.0), dirs: 8, frames: 4, turret: true },
+    Meta { key: "bunker", cell: (62.0, 56.0), origin: (31.0, 45.0), dirs: 1, frames: 1, turret: false },
+    Meta { key: "anti_tank_turret", cell: (58.0, 51.0), origin: (29.0, 40.0), dirs: 1, frames: 1, turret: false },
 ];
 
 /// 按 key 查规格（找不到 = 未烘焙）。

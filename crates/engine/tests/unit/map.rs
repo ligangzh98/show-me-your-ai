@@ -425,12 +425,41 @@ fn test_map_initial_entities_carry_capability_invariants() {
 // 数据表加载：data/factions/first.toml、data/maps/duel_64.toml
 // ===========================================================================
 
-/// 阵营表可加载：9 个条目齐全、建造手段锚点正确、换算常量取协议常量。
+/// 防御建筑条目：机枪碉堡（不耗电、速射）与反坦克炮塔（耗电、慢速高伤）。
+#[test]
+fn test_ruleset_has_defense_buildings() {
+    let r = rules();
+    assert_eq!(r.items.len(), 11, "在 9 个基础条目外加 bunker + anti_tank_turret");
+    let bunker = r.items.get(&10).expect("bunker 条目应存在");
+    assert_eq!(bunker.category, engine::ItemCategory::Building);
+    assert_eq!(bunker.footprint, (1, 1));
+    assert_eq!((bunker.hp, bunker.cost, bunker.power), (650, 500, 0), "碉堡不耗电");
+    assert!(bunker.is_defense());
+    assert!(!bunker.is_anti_tank_turret(), "碉堡冷却 10 ≤ 20 → 不属于反坦克炮塔");
+    let bw = bunker.weapon.as_ref().expect("碉堡带武器");
+    assert_eq!((bw.damage, bw.range, bw.cooldown_ticks), (14, 5, 10));
+
+    let at = r.items.get(&11).expect("anti_tank_turret 条目应存在");
+    assert_eq!(at.category, engine::ItemCategory::Building);
+    assert_eq!(at.footprint, (1, 1));
+    assert_eq!((at.hp, at.cost, at.power), (750, 900, -40), "炮塔耗电 40");
+    assert!(at.is_defense());
+    assert!(at.is_anti_tank_turret(), "冷却 40 > 20 → 反坦克炮塔");
+    let aw = at.weapon.as_ref().expect("炮塔带武器");
+    assert_eq!((aw.damage, aw.range, aw.cooldown_ticks), (60, 6, 40));
+
+    // 既有条目不得被误判为防御建筑。
+    for id in 1..=9 {
+        assert!(!r.items[&id].is_defense(), "条目 {id} 不是防御建筑");
+    }
+}
+
+/// 阵营表可加载：11 个条目齐全、建造手段锚点正确、换算常量取协议常量。
 #[test]
 fn test_ruleset_loads_first_faction_toml() {
     let r = rules();
-    assert_eq!(r.items.len(), 9, "第一版条目 MCV/建造厂/电厂/精炼/矿车/兵营/车厂/步兵/载具");
-    for id in 1..=9 {
+    assert_eq!(r.items.len(), 11, "条目：9 基础 + 机枪碉堡 + 反坦克炮塔");
+    for id in 1..=11 {
         assert!(r.items.contains_key(&id), "缺条目 {id}");
     }
     // 换算常量口径 = 协议常量（ruleset_hash 计入它们）。

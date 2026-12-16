@@ -99,6 +99,18 @@ power = 0
 category = "vehicle"
 speed = 0
 weapon = { damage = 1000, range = 5, cooldown_ticks = 1 }
+
+[[items]]
+id = 6
+name = "bunker"
+build_time = 1
+footprint = [1, 1]
+hp = 650
+cost = 500
+power = 0
+category = "building"
+speed = 0
+weapon = { damage = 14, range = 5, cooldown_ticks = 10 }
 "#;
 
 const GUNNER: ItemId = 1;
@@ -106,6 +118,7 @@ const DUCK: ItemId = 2;
 const BARRACKS: ItemId = 3;
 const INFANTRY: ItemId = 4;
 const KILLER: ItemId = 5;
+const ARMED_BUNKER: ItemId = 6;
 
 fn rules() -> Ruleset {
     Ruleset::from_toml(RULES_TOML).expect("战斗夹具规则表应可加载")
@@ -180,6 +193,31 @@ fn test_cooldown_fires_every_n_ticks() {
     assert_eq!(w.entities[&2].hp, 250, "冷却 1 = 每 tick 一发，首 tick 即开火");
     tick_combat(&mut w, &r);
     assert!(!w.entities.contains_key(&2), "第二发致死（hp ≤ 0 → 移除）");
+}
+
+/// 防御建筑：带武器的 building 自动索敌并在射程内原地开火；不追击射程外敌人。
+#[test]
+fn test_armed_building_fires_in_place_and_does_not_chase() {
+    let r = rules();
+    // 碉堡 (5,5) 射程 5；敌方步兵在 (8,5) 格距 3，自动索敌后开火。
+    let mut w = world(vec![
+        ent(1, 0, ARMED_BUNKER, 5, 5, 650),
+        ent(2, 1, INFANTRY, 8, 5, 200),
+    ]);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&2].hp, 186, "首 tick 自动开火：14 伤害 → 200-14");
+    assert!(w.entities[&1].attack_target == Some(2), "建筑自动锁定射程内敌人");
+    assert_eq!((w.entities[&1].pos_x, w.entities[&1].pos_y), (Fixed(5 * COORD_SCALE), Fixed(5 * COORD_SCALE)), "建筑不移动");
+
+    // 敌方在射程外：建筑不索敌、不造成伤害、不移动。
+    let mut w = world(vec![
+        ent(1, 0, ARMED_BUNKER, 1, 1, 650),
+        ent(2, 1, INFANTRY, 7, 7, 200),
+    ]);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&2].hp, 200, "射程外不受击");
+    assert_eq!(w.entities[&1].attack_target, None, "不锁定射程外目标");
+    assert_eq!((w.entities[&1].pos_x, w.entities[&1].pos_y), (Fixed(COORD_SCALE), Fixed(COORD_SCALE)), "建筑不追击");
 }
 
 /// 规约（决议 ④，确定性红线）：目标死亡/丢失 → 死亡实体的 `attack_target`
