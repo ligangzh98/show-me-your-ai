@@ -111,6 +111,30 @@ power = 0
 category = "building"
 speed = 0
 weapon = { damage = 14, range = 5, cooldown_ticks = 10 }
+
+[[items]]
+id = 7
+name = "sniper_tower"
+build_time = 1
+footprint = [1, 1]
+hp = 500
+cost = 0
+power = 0
+category = "building"
+speed = 0
+weapon = { damage = 1, range = 6, cooldown_ticks = 5 }
+
+[[items]]
+id = 8
+name = "short_turret"
+build_time = 1
+footprint = [1, 1]
+hp = 500
+cost = 0
+power = 0
+category = "building"
+speed = 0
+weapon = { damage = 3, range = 2, cooldown_ticks = 3 }
 "#;
 
 const GUNNER: ItemId = 1;
@@ -119,6 +143,8 @@ const BARRACKS: ItemId = 3;
 const INFANTRY: ItemId = 4;
 const KILLER: ItemId = 5;
 const ARMED_BUNKER: ItemId = 6;
+const SNIPER_TOWER: ItemId = 7;
+const SHORT_TURRET: ItemId = 8;
 
 fn rules() -> Ruleset {
     Ruleset::from_toml(RULES_TOML).expect("战斗夹具规则表应可加载")
@@ -733,6 +759,146 @@ fn test_observation_reports_attack_cooldown_after_fire() {
     let obs = build_observation(&w, &r, 0, Role::Player, &VisionState::all_visible());
     let gunner = obs.entities.iter().find(|e| e.id == 1).expect("gunner 在观察面里");
     assert_eq!(gunner.attack_cooldown, 2, "交战中冷却逐 tick 递减");
+}
+
+/// 被攻击的机动武装单位（速度 > 0）：即便攻击者在自身射程外，也会锁定攻击者并
+/// 主动靠近反击；无武器/不可移动的守备单位不追。
+#[test]
+fn test_hit_mobile_unit_chases_out_of_range_attacker() {
+    let r = rules();
+    // 狙击塔(range 6) 在 (5,0) 射击枪手(range 2, speed 1024) 在 (0,0)：距离 5 在枪手射程外。
+    let mut w = world(vec![
+        ent(1, 0, GUNNER, 0, 0, 100),
+        ent(2, 1, SNIPER_TOWER, 5, 0, 500),
+    ]);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&1].hp, 99, "枪手被狙击塔击中（1 伤害）");
+    assert_eq!(
+        w.entities[&1].attack_target,
+        Some(2),
+        "被射程外敌人攻击后应锁定攻击者准备反击"
+    );
+    assert!(!w.entities[&1].auto_attack, "反击追击按有序攻击处理（可移动靠近）");
+
+    // 下一 tick 追击会设置 move_target 朝攻击者槽位靠近，最终进入射程开火。
+    tick_combat(&mut w, &r);
+    assert!(w.entities[&1].move_target.is_some(), "主动靠近攻击者");
+    let start_x = w.entities[&1].pos_x;
+    let r2 = r.clone();
+    let map2 = map();
+    let mut e = Engine::new_with_world(EngineConfig::default(), w, map2, r2).expect("应有可运行世界");
+    let mut fired = false;
+    for _ in 0..12 {
+        e.step();
+        if e.world().entities.get(&2).map(|t| t.hp < 500).unwrap_or(false) {
+            fired = true;
+            break;
+        }
+    }
+    let u = &e.world().entities[&1];
+    assert!(u.pos_x.0 > start_x.0, "枪手应向攻击者移动靠近");
+    assert!(fired, "靠近进入射程后应反击开火");
+}
+
+/// 不可移动的短程炮台被射程外敌人攻击：不锁定、不追击（只有机动单位能靠近反击）。
+#[test]
+fn test_hit_immobile_turret_does_not_chase() {
+    let r = rules();
+    let mut w = world(vec![
+        ent(1, 0, SHORT_TURRET, 0, 0, 500),
+        ent(2, 1, SNIPER_TOWER, 5, 0, 500),
+    ]);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&1].hp, 499, "短程炮台被击中");
+    assert_eq!(w.entities[&1].attack_target, None, "不可移动炮台不追击射程外攻击者");
+    assert_eq!(w.entities[&1].move_target, None);
+}
+
+/// 移动途中被射程外敌人攻击：不放弃原移动指令（不自动转向追击）。
+#[test]
+fn test_hit_moving_unit_keeps_move_order() {
+    let r = rules();
+    let mut w = world(vec![
+        ent(1, 0, GUNNER, 0, 0, 100),
+        ent(2, 1, SNIPER_TOWER, 5, 5, 500),
+    ]);
+    let order = GridPos { x: 0, y: 7 };
+    w.entities.get_mut(&1).unwrap().move_target = Some(order.clone());
+    tick_combat(&mut w, &r);
+    let u = &w.entities[&1];
+    assert_eq!(u.hp, 99, "移动中的枪手被射程外敌人击中");
+    assert_eq!(u.attack_target, None, "移动中不转去追击射程外攻击者");
+    assert_eq!(u.move_target, Some(order), "原移动指令必须保留");
+}
+
+/// 显式 Stop（原地待命）的机动单位被射程外敌人攻击：不自动追出去。
+#[test]
+fn test_hit_stopped_unit_does_not_chase() {
+    use engine::OrderSummary;
+    let r = rules();
+    let mut w = world(vec![
+        ent(1, 0, GUNNER, 0, 0, 100),
+        ent(2, 1, SNIPER_TOWER, 5, 0, 500),
+    ]);
+    w.entities.get_mut(&1).unwrap().order = Some(OrderSummary::Stop);
+    tick_combat(&mut w, &r);
+    let u = &w.entities[&1];
+    assert_eq!(u.attack_target, None, "Stop 指令优先，不自动追击");
+    assert_eq!(u.move_target, None);
+}
+
+/// 显式 Attack 指令优先于自动反击：被射程外另一名敌人击中不换目标。
+#[test]
+fn test_hit_unit_with_explicit_attack_keeps_target() {
+    let r = rules();
+    let mut w = world(vec![
+        ent(1, 0, GUNNER, 0, 0, 100),
+        ent(2, 1, SNIPER_TOWER, 5, 0, 500),
+        ent(3, 1, DUCK, 0, 1, 1000),
+    ]);
+    // 玩家已下令攻击 duck(3)。
+    w.entities.get_mut(&1).unwrap().attack_target = Some(3);
+    w.entities.get_mut(&1).unwrap().order =
+        Some(engine::OrderSummary::Attack { target: 3 });
+    tick_combat(&mut w, &r);
+    let u = &w.entities[&1];
+    assert_eq!(u.hp, 99, "被狙击塔击中");
+    assert_eq!(u.attack_target, Some(3), "显式攻击指令目标保持，不被自动反击改指");
+}
+
+/// 玩家后续发出的 Attack 指令覆盖先前的自动反击目标（玩家/AI 接管玩家指令优先级最高）。
+#[test]
+fn test_player_attack_order_overrides_auto_retaliation() {
+    use engine::OrderSummary;
+    let r = rules();
+    // 空闲枪手被狙击塔(2)从射程外击中 → 自动反击锁定 2；另有敌方 duck(3)。
+    let mut w = world(vec![
+        ent(1, 0, GUNNER, 0, 0, 100),
+        ent(2, 1, SNIPER_TOWER, 5, 0, 500),
+        ent(3, 1, DUCK, 0, 4, 1000),
+    ]);
+    tick_combat(&mut w, &r);
+    assert_eq!(w.entities[&1].attack_target, Some(2), "先自动反击锁定攻击者");
+    // 真人玩家席位发出显式 Attack duck(3) → 最高优先级，直接改指 3。
+    let mut e = Engine::new_with_world(EngineConfig::default(), w, map(), r)
+        .expect("预置世界应可开局");
+    let seat = Session::human_player(0);
+    e.attach_session(seat.clone());
+    e.submit(
+        &seat,
+        PlayerCommand {
+            player: 0,
+            seq: 1,
+            tick: 0,
+            kind: CommandKind::Attack { units: vec![1], target: 3 },
+        },
+    )
+    .expect("应入队");
+    e.step();
+    let u = &e.world().entities[&1];
+    assert_eq!(u.attack_target, Some(3), "玩家 Attack 指令覆盖自动反击目标");
+    assert_eq!(u.auto_attack, false);
+    assert_eq!(u.order, Some(OrderSummary::Attack { target: 3 }));
 }
 
 // ---- 多席位：队友不自动索敌 / 攻击指令打队友无效 ----

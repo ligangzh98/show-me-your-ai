@@ -1039,3 +1039,24 @@ bunker `67×50`（origin 34,38）、anti_tank_turret `54×62`（origin 27,52）�
 **炮塔朝向规则补充（2026-12-16）**：无攻击目标时，移动中的单位炮塔跟随移动方向（`Facings::observe_motion`
 返回本帧是否移动）；移动中有攻击目标时优先朝攻击目标；静止且未攻击保持上一次朝向。新增
 `obs_cache::test_turret_follows_movement_and_attack_overrides`；client 159 tests 通过，release 已重建。
+
+**受击反击追击（2026-12-16，engine 0.38.0）**：
+- `combat.rs::tick_combat_with_teams`：射击记录携带攻击者 id；统一扣血后，若被击中的实体
+  ① 有武器 ② `speed > 0`（有移动能力）③ 当前 `attack_target` 为 None ④ 攻击者仍是敌方且存活
+  → 设置 `attack_target = 攻击者`、`auto_attack = false`（按有序攻击追击），清原 `move_target`；
+  后续 `engage` 射程外会 `chase` 靠近，进入射程后 `hold` 站桩开火。
+- 静止的建筑/速度 0 守备（机枪碉堡/反坦克炮塔等）不追；已有攻击目标的单位不被换目标；
+  移动中被射程外敌人击中也会放弃原移动令转为反击（射程内还击仍按原「自动索敌不打断移动」逻辑）。
+- 测试：`test_hit_mobile_unit_chases_out_of_range_attacker`（命中→锁定→靠近→反击开火）、
+  `test_hit_immobile_turret_does_not_chase`、`test_hit_moving_unit_diverts_to_attacker`；
+  golden hash 重录；`cargo test --workspace` 全绿。
+
+**受击反击细则（2026-12-16，engine 0.39.0）**：
+- 移动中的单位被射程外敌人击中**不放弃原移动指令**（有 `move_target` 不触发反击追击）；
+  显式 `Stop`（OrderSummary::Stop）也不自动追出去；空闲无指令的机动武装单位才自动靠近反击。
+- 玩家（真人或本地 AI 接管的真人席位，均走同一 PlayerCommand）指令优先级最高：
+  显式 Attack 目标不被自动反击替换；后续玩家 Attack 指令覆盖先前自动反击目标（真实 Engine
+  + `Session::human_player` 提交测试锁住）。移动/攻击指令存续期间自动索敌与反击不改其目标/移动。
+- 测试：`test_hit_moving_unit_keeps_move_order`、`test_hit_stopped_unit_does_not_chase`、
+  `test_hit_unit_with_explicit_attack_keeps_target`、`test_player_attack_order_overrides_auto_retaliation`；
+  golden hash 更新；`cargo test --workspace` 全绿。

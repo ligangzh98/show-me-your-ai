@@ -131,6 +131,7 @@ pub struct Facings {
 
 impl Facings {
     /// 返回该实体的 8 方向下标（0=e, 1=se, 2=s, 3=sw, 4=w, 5=nw, 6=n, 7=ne）。
+    #[allow(dead_code)]
     pub fn update(&mut self, id: EntityId, x: i64, y: i64) -> u8 {
         let prev = self.last.insert(id, (x, y));
         if let Some((px, py)) = prev {

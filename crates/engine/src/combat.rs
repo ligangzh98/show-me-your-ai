@@ -181,17 +181,51 @@ pub fn tick_combat_with_teams(
         .collect();
     // 先按 EntityId 升序收集全部射击（规划阶段），再统一扣血——同时结算，
     // 先被击毁的单位本 tick 的还击仍然生效（不产生席位/ id 先手优势）。
-    let mut shots: Vec<(EntityId, i64)> = Vec::new();
+    let mut shots: Vec<(EntityId, EntityId, i64)> = Vec::new();
     for id in ids {
         let old_mt = world.entities.get(&id).and_then(|e| e.move_target);
         if let Some((target, dmg)) = engage(world, rules, id, teams, &slot_index, &target_index) {
-            shots.push((target, dmg));
+            shots.push((id, target, dmg));
         }
         let new_mt = world.entities.get(&id).and_then(|e| e.move_target);
         slot_index.update_claim(id, old_mt, new_mt);
     }
-    for (target, dmg) in shots {
+    for &(_attacker, target, dmg) in &shots {
         apply_damage(world, rules, target, dmg);
+    }
+    // 反击：有武器且能移动的单位被**射程外**敌人击中、且当前无反擊目标时，
+    // 锁定攻击者并主动靠近（按有序攻击追击；到达射程后原地开火）。
+    // 静止不可移动的守备（建筑/速度 0）与本来已有目标的单位不改变目标。
+    let mut retaliate: Vec<(EntityId, EntityId)> = Vec::new();
+    for &(attacker, target, dmg) in &shots {
+        if dmg <= 0 || retaliate.iter().any(|(v, _)| *v == target) {
+            continue;
+        }
+        let (Some(v), Some(a)) = (world.entities.get(&target), world.entities.get(&attacker)) else {
+            continue; // 目标已被击毁 / 攻击者同 tick 被击毁
+        };
+        if teams.same_team(v.owner, a.owner)
+            || v.attack_target.is_some()
+            // 玩家指令优先：移动中（有 move_target）不放弃原移动指令；
+            // 显式 Stop（原地待命）也不自动追出去。
+            || v.move_target.is_some()
+            || matches!(v.order, Some(crate::state::OrderSummary::Stop))
+        {
+            continue;
+        }
+        let Some(def) = rules.items.get(&v.kind) else { continue };
+        if def.weapon.is_some() && def.speed > 0 {
+            retaliate.push((target, attacker));
+        }
+    }
+    for (victim, attacker) in retaliate {
+        if let Some(v) = world.entities.get_mut(&victim) {
+            if v.attack_target.is_none() && v.move_target.is_none() {
+                v.attack_target = Some(attacker);
+                v.auto_attack = false;
+                v.move_int.path_param = 0;
+            }
+        }
     }
 }
 

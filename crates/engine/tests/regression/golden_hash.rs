@@ -19,9 +19,9 @@ const INFANTRY: ItemId = 8;
 /// (场景名, 期望摘要 hex)。首次录制：先把期望值写成 "", 跑测试打印实际值，人工确认后回填。
 const GOLDEN: &[(&str, &str)] = &[
     ("duel_64_official_weak_vs_weak_seed1_3000", "e54f6bf80d4b6bc95da56d9894a7dc909211de0c7ae70cfda5613375282ced9e"),
-    ("duel_64_official_master_vs_weak_seed2_3000", "da8de066858e2a86fe2427ec8b03de0ed751d6b27bdeccc2496629197e8ba5f1"),
-    ("field_96_official_medium_vs_medium_seed3_3000", "d71adc60e30970917f04058d64b292fd8f58d14ac92d250c0352d39a232d3be0"),
-    ("arena_128_5p_official_ffa_seed4_2000", "48604b373c826b0d0af041602833fc73d209b2c9ee2b58ed4ba86367375919bf"),
+    ("duel_64_official_master_vs_weak_seed2_3000", "d556c8c247195f9725cd24f9e349066efb4aa8d8f358828af86dd1999cd9a7b9"),
+    ("field_96_official_medium_vs_medium_seed3_3000", "e42da5d921900cc1f5ab82d3eb8b9e08336e84d83cb8be6fa28a760154671899"),
+    ("arena_128_5p_official_ffa_seed4_2000", "50958c0ae2b327592f845506b784892695b3288fc1374ce9023eb1d6733f4869"),
     ("synthetic_250_units_5_seats_1000", "71d92757fb5507bae1351bd8407fc4476f48aa77f87ceb1f3bb5250a6ed138d3"),
 ];
 
