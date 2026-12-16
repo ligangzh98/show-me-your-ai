@@ -20,7 +20,7 @@ use protocol::{Handshake, PlayerCommand, Role, COORD_SCALE, HP_SCALE, MONEY_SCAL
 
 use official::{AiLevel, AiLevelsConfig, BotItem, BotRules, OfficialBot};
 
-/// 默认节奏配置文件（相对工作目录；启动器/脚本约定在仓库根目录运行）。
+/// 默认建造速度配置文件（相对工作目录；启动器/脚本约定在仓库根目录运行）。
 const DEFAULT_AI_CONFIG_PATH: &str = "data/ai/levels.toml";
 
 fn usage() -> &'static str {
@@ -68,7 +68,7 @@ fn main() -> ExitCode {
         Ok(t) => t,
         Err(e) => {
             return fail(&format!(
-                "读取 AI 节奏配置失败 {}: {e}（可用 --ai-config 指定路径）",
+                "读取 AI 建造速度配置失败 {}: {e}（可用 --ai-config 指定路径）",
                 ai_config_path.display()
             ))
         }
@@ -77,7 +77,7 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&format!("{}: {e}", ai_config_path.display())),
     };
-    let rhythm = ai_levels.get(level);
+    let build_speed = ai_levels.get(level);
 
     // 握手元数据取自同一份数据表（换算常量随协议契约；哈希随内容）——
     // 与宿主不一致会被 verify_handshake 拒连，这是预期行为。
@@ -119,16 +119,15 @@ fn main() -> ExitCode {
 
     eprintln!("[official] 难度 {}", level.id());
     eprintln!(
-        "[official] 节奏配置 {}: 工作 {} tick / 休息 {} tick",
+        "[official] 建造速度配置 {}: build_speed_permille = {}（1000=满速）",
         ai_config_path.display(),
-        rhythm.work_ticks,
-        rhythm.rest_ticks
+        build_speed
     );
     let bot_rules = bot_rules_from_engine(&rules);
     let map_w = map.w;
     let map_h = map.h;
     let mut bot = OfficialBot::with_level_map_and_rules(slot, level, map_w, map_h, bot_rules)
-        .with_rhythm(rhythm)
+        .with_build_speed(build_speed)
         .with_map_layers(map.walk, map.build);
     loop {
         match conn.recv_obs() {

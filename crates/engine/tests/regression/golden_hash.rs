@@ -18,9 +18,9 @@ const INFANTRY: ItemId = 8;
 
 /// (场景名, 期望摘要 hex)。首次录制：先把期望值写成 "", 跑测试打印实际值，人工确认后回填。
 const GOLDEN: &[(&str, &str)] = &[
-    // 2026-12-16：弱档默认启用短周期工作/休息节奏（150/50 tick），Bot 指令时序有意变化。
-    ("duel_64_official_weak_vs_weak_seed1_3000", "94090cd6fc18148f223b7176b1b7832d09c1b963e45c82c5675a71596269ae8e"),
-    ("duel_64_official_master_vs_weak_seed2_3000", "a2b33f98dafecf02d881725a50c014b1e28cbdd95b0671b589a6ad78b2d4acdc"),
+    // 2026-12-16：工作/休息窗口改为平滑 build_speed_permille（弱档默认 600‰）。
+    ("duel_64_official_weak_vs_weak_seed1_3000", "0ae73cea04edb589f951721aaf844c1b97753fc5d7d01f224f8cdc3447c90e2f"),
+    ("duel_64_official_master_vs_weak_seed2_3000", "c3149cb9b7ad7039022f7d0690d5f3396608344d6a0bd54a5c544767c7e8d3bd"),
     ("field_96_official_medium_vs_medium_seed3_3000", "e42da5d921900cc1f5ab82d3eb8b9e08336e84d83cb8be6fa28a760154671899"),
     ("arena_128_5p_official_ffa_seed4_2000", "50958c0ae2b327592f845506b784892695b3288fc1374ce9023eb1d6733f4869"),
     ("synthetic_250_units_5_seats_1000", "71d92757fb5507bae1351bd8407fc4476f48aa77f87ceb1f3bb5250a6ed138d3"),

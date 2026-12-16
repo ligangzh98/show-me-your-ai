@@ -1,30 +1,32 @@
-# 官方 AI 工作/休息节奏配置（仅影响 bots/official，不改引擎/规则/哈希）。
+# 官方 AI 建造速度配置（仅影响 bots/official，不改引擎/规则/哈希）。
 #
-# 每个难度档位在连续工作 work_ticks 后进入 rest_ticks 休息：
-#   - 休息期间 Bot 不发送任何指令（部署/建造/训练/进攻全部暂停，seq 不推进）；
-#   - 引擎内已入队的生产、矿车采矿与已下达的移动/攻击指令照常推进；
-#   - 休息结束后自动恢复，按同一周期循环（从首次收到观察的 tick 起算）。
+# 每个难度档位配置 build_speed_permille：
+#   1000 = 100% 正常建造速度（禁用节流）
+#    800 = 0.8×（下一条建造/出兵订单的间隔变为 1 / 0.8 = 1.25 倍）
+#    400 = 0.4×（耗时变为 2.5 倍）
 #
-# 取值约束：work_ticks 与 rest_ticks 必须同时为 0（禁用休息周期，全速工作）
-# 或同时大于 0（启用工作/休息周期）。文件缺字段、未知字段或单边为 0 会在启动时报错。
+# 实现方式（官方 Bot 侧平滑节流，不是冻住全部动作）：
+#   - 每次发出 Build / Train 后，按该条目的引擎生产耗时折算下一次同类订单最早可发时间：
+#     interval = ceil(base_ticks * 1000 / build_speed_permille)
+#   - 只延迟下一单下单，不暂停其它指令；已完成的建筑/单位立刻放置，采矿/移动/攻击全速。
+#   - 四个生产队列分别计时：Building / Defense / Infantry / Vehicle 互不阻塞。
 #
-# 20 Hz 换算：20 tick = 1 秒。当前默认（短周期，保持活跃占比但避免长时间冻住后爆发）：
-#   rookie  工作 5s / 休息 7.5s（约 40% 活跃，新手最慢）
-#   weak    工作 7.5s / 休息 2.5s（约 75% 活跃）
-#   medium / master 不休息（全速）
+# 取值约束：必须是 1..=1000 的整数；0、>1000、浮点数、缺字段或未知字段启动时报错。
+#
+# 默认值按“比旧版休息节奏更弱”校准（旧版休息窗口本身已把菜鸟产能压低）：
+#   rookie  300  （旧版 100/150 约 0.4× 步兵 / 0.7× 载具；新值全面更慢且平滑）
+#   weak    600  （比旧版 150/50 更慢）
+#   medium  1000 （满速，与旧版无休息一致）
+#   master  1000 （满速，与旧版无休息一致）
 
 [rookie]
-work_ticks = 100
-rest_ticks = 150
+build_speed_permille = 300
 
 [weak]
-work_ticks = 150
-rest_ticks = 50
+build_speed_permille = 600
 
 [medium]
-work_ticks = 0
-rest_ticks = 0
+build_speed_permille = 1000
 
 [master]
-work_ticks = 0
-rest_ticks = 0
+build_speed_permille = 1000

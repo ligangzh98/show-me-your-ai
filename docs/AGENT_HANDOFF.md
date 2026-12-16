@@ -1077,7 +1077,7 @@ bunker `67×50`（origin 34,38）、anti_tank_turret `54×62`（origin 27,52）�
 
 ---
 
-## 22. 2026-12-16 官方 AI 休息节奏 + 新手档改全军出击
+## 22. 2026-12-16 官方 AI 休息节奏 + 新手档改全军出击（工作/休息窗口已由 §23 取代）
 
 **设计/计划**：`docs/superpowers/specs/2026-12-16-ai-rest-rhythm-design.md`、
 `docs/superpowers/plans/2026-12-16-ai-rest-rhythm.md`。
@@ -1136,3 +1136,44 @@ engine 仍 **0.40.0** / protocol 仍 0.14.0 / 世界哈希/规则哈希均未变
 全绿（`out/ws_test.log`）。冒烟 `out/analysis/rest_short/`：rookie vs weak 双向各 2 局弱档全胜
 （3570/3570、4820/4821 tick），weak 镜像 2 局正常终局（6298/5798 tick），无超时；
 `rw_1` 新手首条命令 250 tick（12.5s），最大纯休息间隔 7.5s，不再出现 45s 冻结。未动逻辑与版本。
+
+## 23. 2026-12-16 官方 AI 改用平滑建造速度配置（移除工作/休息窗口）
+
+**设计/计划**：`docs/superpowers/specs/2026-12-16-ai-build-speed-design.md`、
+`docs/superpowers/plans/2026-12-16-ai-build-speed.md`。
+**状态**：实现完成（按项目规则**未 commit**）；仅 `bots/official` + `data/ai/levels.toml` + 金标准/文档；
+engine **0.40.0** / protocol / 哈希 / 规则表未变。
+
+**背景**：短周期休息虽消除了长冻结，但仍是全局停发指令且用户仍觉新手强度高；
+方案对比后用户选「只慢建造、不慢其它」的彻底方案：删 `work_ticks/rest_ticks` 窗口，
+每档只配 `build_speed_permille`（1..=1000 整数，1000 满速）。
+
+**实现**：
+- `AiLevelsConfig {rookie, weak, medium, master}: u64` 解析 `[<level>] build_speed_permille`
+  （raw serde `deny_unknown_fields`；缺字段/未知字段/0/>1000/浮点报错；`official` 启动失败退出）。
+- `OfficialBot` 删 `rhythm/cycle_start`（`on_observation` 不再有休息 early-return）；
+  新增 `build_speed_permille`、`next_order: [u64; 4]`（Building/Defense/Infantry/Vehicle 独立），
+  `with_build_speed` builder。
+- `order_interval_ticks(item) = ceil(base_ticks × 1000 / permille)`，
+  `base_ticks = ceil(cost × 1000 / production_rate_permille)`（与引擎造价耗时同公式）；
+  `permille=1000` 完全跳过节流（medium/master 行为与旧版无休息逐 tick 等价）。
+- 发单点接入：`advance_stage` 的 `Build` 分支（核心/低电/重建/扩建/防御通用）与
+  `tick_train` 的矿车/步兵/载具 `Train`：发前 `order_ready`、发后 `note_order`
+  （矿车与载具共享 Vehicle 队列冷却）。`Place`/Attack/Move/防守/采矿不受节流。
+- 默认值经对局校准：**rookie 300、weak 600、medium/master 1000**。
+  先试 400/700 时弱档胜局用时与原版接近甚至略长（新手不够弱），调至 300/600 后
+  新手/弱产出明显更慢；数值可在 `data/ai/levels.toml` 随时改。
+- 测试：配置解析/默认一致/非法输入；`build_speed_interval_math`（步兵50→125@400、
+  坦克175→438@400、电厂150→300@500）；`build_speed_delays_next_order_per_category`、
+  `build_speed_delays_train_orders_without_blocking_others`（冷却中 Attack 仍发）、
+  `build_speed_full_does_not_delay_orders`；放置扩圈/`rejected_build_still_retries`
+  夹具显式 `.with_build_speed(1000)` 隔离；删除 `AiRhythm` 相关单测。
+- 金标准：medium/ffa 仍是旧版无休息摘要（未变）；weak 两场景重录
+  `duel_64_official_weak_vs_weak_seed1_3000=0ae73cea…0e2f`、
+  `duel_64_official_master_vs_weak_seed2_3000=c3149cb9…d3bd`。
+- 验证：`cargo test --workspace` 全绿（official 65 lib + 3 main + 2 集成）；
+  `cargo build --release --workspace` 成功。
+  冒烟 `out/analysis/build_speed_300_600/`：rookie(seat0) vs weak seeds1/2 弱胜（3608/3608 tick）；
+  weak(seat0) vs rookie seeds3/4 弱胜（4461/4461 tick）；weak 镜像 seeds5/6 正常终局
+  （5275/5270 tick），无超时/异常。新技能日志打印「建造速度配置 … build_speed_permille = N」。
+  400/700（`build_speed/`）、350/650（`build_speed_350_650/`）为调参样本。

@@ -52,7 +52,7 @@ use items::*;
 /// 目标选择 / 出兵节奏**，不碰引擎、不额外读状态——公平性红线不破。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiLevel {
-    /// 新手：更低推线阈值 + 更高工作/休息占比（仍正常造 2 台矿车与步兵/坦克交替）——给真人留出学习空间。
+    /// 新手：更低推线阈值 + 更慢建造速度（仍正常造 2 台矿车与步兵/坦克交替）——给真人留出学习空间。
     Rookie,
     Weak,
     Medium,
@@ -93,7 +93,7 @@ impl AiLevel {
     /// 弱/中/大师共享核心建造序：两座电厂（在车厂耗电落地前补第二座）、精炼、兵营、
     /// 车厂、第三座冗余电厂；**新手**只用两座电厂。难度差异不靠“多盖房子拖死自己”，
     /// 而是：矿车数量（2/2/3/4）、推线阈值（2/3/4/4）、是否优先打敌方作战单位，
-    /// 以及各档可配置的工作/休息节奏（`data/ai/levels.toml`，见 [`AiRhythm`]）。
+    /// 以及各档可配置的建造速度（`data/ai/levels.toml`，见 [`AiLevelsConfig`]）。
     fn build_order(self) -> &'static [(ItemId, u64)] {
         // 新手：两座电厂就够（精炼 60 + 兵营 30 + 车厂 60 = 150 ≤ 200），
         // 不建第三座冗余电厂。
@@ -153,80 +153,71 @@ impl AiLevel {
     }
 }
 
-/// 单档官方 AI 的工作/休息节奏（配置来自 `data/ai/levels.toml`）。
+/// 满速建造（不节流）：`build_speed_permille == 1000`。
+pub const BUILD_SPEED_NORMAL_PERMILLE: u64 = 1000;
+
+/// 四档官方 AI 的建造速度配置（`data/ai/levels.toml` 的解析结果）。
 ///
-/// 周期从 Bot 首次收到观察的 tick 起算：连续工作 `work_ticks` 后进入
-/// `rest_ticks` 休息窗口，窗口内 `on_observation` 不产出任何指令；随后循环。
-/// `work_ticks` 与 `rest_ticks` 同时为 0 表示禁用休息（全速工作）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AiRhythm {
-    /// 连续工作时长（tick；0 与 rest_ticks=0 一起表示禁用）。
-    pub work_ticks: u64,
-    /// 每轮工作后的休息时长（tick；休息期间 Bot 不发任何指令）。
-    pub rest_ticks: u64,
-}
-
-impl AiRhythm {
-    /// 禁用休息：任意 tick 都处于工作状态。
-    pub const fn disabled() -> Self {
-        AiRhythm { work_ticks: 0, rest_ticks: 0 }
-    }
-
-    /// 给定周期起点，`tick` 是否落在休息窗口 `[work, work + rest)` 内。
-    pub fn is_resting(&self, tick: u64, cycle_start: u64) -> bool {
-        if self.work_ticks == 0 || self.rest_ticks == 0 {
-            return false;
-        }
-        let period = self.work_ticks.saturating_add(self.rest_ticks);
-        let pos = tick.saturating_sub(cycle_start) % period;
-        pos >= self.work_ticks
-    }
-}
-
-/// 四档官方 AI 的节奏配置（`data/ai/levels.toml` 的解析结果）。
-///
-/// 默认值与仓库内的 `data/ai/levels.toml` 一致（测试锁住），供测试/引擎内驱动
-/// 不读文件直接构造；`official` 进程入口默认从文件加载并支持 `--ai-config` 覆盖。
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+/// 单位 ‰：`1000` = 满速不节流；`800` = 0.8×（同类下一条 Build/Train 间隔 ×1.25）。
+/// 只影响官方 Bot 的**下单节奏**，不改引擎内单条生产的进度速度，不影响进攻/移动/采矿。
+/// 默认值与仓库内 `data/ai/levels.toml` 一致（测试锁住）；`official` 入口从文件加载
+/// 并支持 `--ai-config` 覆盖。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AiLevelsConfig {
-    pub rookie: AiRhythm,
-    pub weak: AiRhythm,
-    pub medium: AiRhythm,
-    pub master: AiRhythm,
+    pub rookie: u64,
+    pub weak: u64,
+    pub medium: u64,
+    pub master: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLevelSpeed {
+    build_speed_permille: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLevels {
+    rookie: RawLevelSpeed,
+    weak: RawLevelSpeed,
+    medium: RawLevelSpeed,
+    master: RawLevelSpeed,
 }
 
 impl Default for AiLevelsConfig {
     fn default() -> Self {
-        AiLevelsConfig {
-            rookie: AiRhythm { work_ticks: 100, rest_ticks: 150 },
-            weak: AiRhythm { work_ticks: 150, rest_ticks: 50 },
-            medium: AiRhythm::disabled(),
-            master: AiRhythm::disabled(),
-        }
+        // 旧版 100/150 休息窗口已把新手步兵压到约 0.4×、载具约 0.7×；800 会更强，
+        // 故默认按“比旧版更弱”校准：新手 300、弱 600、中/大师 1000。
+        AiLevelsConfig { rookie: 300, weak: 600, medium: 1000, master: 1000 }
     }
 }
 
 impl AiLevelsConfig {
-    /// 解析并校验 TOML 配置：四档必填、拒绝未知字段，且每档
-    /// `work_ticks`/`rest_ticks` 必须同时为 0 或同时 > 0，`work + rest` 不溢出。
+    /// 解析并校验 TOML：四档必填、拒绝未知字段，每档 `build_speed_permille` 必须是
+    /// `1..=1000` 的整数（0、>1000、浮点均报错）。
     pub fn from_toml(text: &str) -> Result<Self, String> {
-        let cfg: AiLevelsConfig =
-            toml::from_str(text).map_err(|e| format!("解析 AI 节奏配置失败: {e}"))?;
-        for (name, r) in [
-            ("rookie", cfg.rookie),
-            ("weak", cfg.weak),
-            ("medium", cfg.medium),
-            ("master", cfg.master),
-        ] {
-            cfg_validate_rhythm(name, r)?;
+        let raw: RawLevels =
+            toml::from_str(text).map_err(|e| format!("解析 AI 建造速度配置失败: {e}"))?;
+        let entries = [
+            ("rookie", raw.rookie.build_speed_permille),
+            ("weak", raw.weak.build_speed_permille),
+            ("medium", raw.medium.build_speed_permille),
+            ("master", raw.master.build_speed_permille),
+        ];
+        for (name, speed) in entries {
+            cfg_validate_build_speed(name, speed)?;
         }
-        Ok(cfg)
+        Ok(AiLevelsConfig {
+            rookie: entries[0].1,
+            weak: entries[1].1,
+            medium: entries[2].1,
+            master: entries[3].1,
+        })
     }
 
-    /// 取指定难度档的节奏配置。
-    pub fn get(&self, level: AiLevel) -> AiRhythm {
+    /// 取指定难度档的 `build_speed_permille`。
+    pub fn get(&self, level: AiLevel) -> u64 {
         match level {
             AiLevel::Rookie => self.rookie,
             AiLevel::Weak => self.weak,
@@ -236,14 +227,11 @@ impl AiLevelsConfig {
     }
 }
 
-fn cfg_validate_rhythm(name: &str, r: AiRhythm) -> Result<(), String> {
-    if (r.work_ticks == 0) != (r.rest_ticks == 0) {
+fn cfg_validate_build_speed(name: &str, speed: u64) -> Result<(), String> {
+    if !(1..=BUILD_SPEED_NORMAL_PERMILLE).contains(&speed) {
         return Err(format!(
-            "AI 节奏配置 [{name}]: work_ticks 与 rest_ticks 必须同时为 0（禁用）或同时大于 0"
+            "AI 建造速度配置 [{name}]: build_speed_permille 必须在 1..=1000 之间（当前 {speed}）"
         ));
-    }
-    if r.work_ticks.checked_add(r.rest_ticks).is_none() {
-        return Err(format!("AI 节奏配置 [{name}]: work_ticks + rest_ticks 溢出 u64"));
     }
     Ok(())
 }
@@ -438,10 +426,10 @@ pub struct OfficialBot {
     /// A2：可走/可建层（main.rs 注入；测试夹具默认 None）。
     walk_mask: Option<Vec<u8>>,
     build_mask: Option<Vec<u8>>,
-    /// 工作/休息节奏：休息窗口内停发全部指令。
-    rhythm: AiRhythm,
-    /// 节奏周期起点（首次收到观察的 tick；保证开局立即正常工作）。
-    cycle_start: Option<u64>,
+    /// 建造速度倍率（‰，1000=满速不节流；只限制 Build/Train 下单节奏）。
+    build_speed_permille: u64,
+    /// 四个生产类别（Building/Defense/Infantry/Vehicle）各自下一次允许下单的 tick。
+    next_order: [u64; 4],
     /// 最后一次见到的敌方格位（无敌可见时的推进退路；第一版全图可见少走）。
     last_enemy: Option<(i32, i32)>,
     /// 主对手顺序（按 slot 轮转的确定性排列；开局构建一次）。
@@ -493,12 +481,12 @@ impl OfficialBot {
         map_h: u32,
         rules: BotRules,
     ) -> OfficialBot {
-        let rhythm = AiLevelsConfig::default().get(level);
+        let build_speed_permille = AiLevelsConfig::default().get(level);
         OfficialBot {
             player,
             level,
-            rhythm,
-            cycle_start: None,
+            build_speed_permille,
+            next_order: [0; 4],
             map_w,
             map_h,
             seq: 0,
@@ -609,22 +597,63 @@ impl OfficialBot {
         self
     }
 
-    /// 注入本档工作/休息节奏（`main.rs` 读 `data/ai/levels.toml` 后传入；测试可自定义）。
-    pub fn with_rhythm(mut self, rhythm: AiRhythm) -> Self {
-        self.rhythm = rhythm;
-        self.cycle_start = None;
+    /// 注入本档建造速度倍率（‰；`main.rs` 读 `data/ai/levels.toml` 后传入；测试可自定义）。
+    pub fn with_build_speed(mut self, permille: u64) -> Self {
+        self.build_speed_permille = permille.max(1).min(BUILD_SPEED_NORMAL_PERMILLE);
+        self.next_order = [0; 4];
         self
+    }
+
+    /// 生产类别 → `next_order` 槽位。
+    fn cat_slot(category: ProductionCategory) -> usize {
+        match category {
+            ProductionCategory::Building => 0,
+            ProductionCategory::Defense => 1,
+            ProductionCategory::Infantry => 2,
+            ProductionCategory::Vehicle => 3,
+        }
+    }
+
+    /// 条目在引擎里的基准生产耗时（tick）= ceil(cost × 1000 / production_rate_permille)。
+    fn item_production_ticks(&self, item: ItemId) -> u64 {
+        let cost = self.rules.cost(item).max(1) as u128;
+        let rate = u128::from(self.rules.production_rate_permille.max(1));
+        let ticks = (cost * 1000 + rate - 1) / rate;
+        ticks.max(1).min(u128::from(u64::MAX)) as u64
+    }
+
+    /// `build_speed_permille < 1000` 时，同类别两次下单的最小间隔（tick）：
+    /// `ceil(base_ticks × 1000 / permille)`；满速不节流。
+    fn order_interval_ticks(&self, item: ItemId) -> u64 {
+        if self.build_speed_permille >= BUILD_SPEED_NORMAL_PERMILLE {
+            return 0;
+        }
+        let base = u128::from(self.item_production_ticks(item));
+        let speed = u128::from(self.build_speed_permille.max(1));
+        let interval = (base * 1000 + speed - 1) / speed;
+        interval.min(u128::from(u64::MAX)) as u64
+    }
+
+    /// 该生产类别当前是否已过下单冷却（满速时恒为 true）。
+    fn order_ready(&self, category: ProductionCategory, tick: u64) -> bool {
+        self.build_speed_permille >= BUILD_SPEED_NORMAL_PERMILLE
+            || tick >= self.next_order[Self::cat_slot(category)]
+    }
+
+    /// 发出 Build/Train 后记录该类别下一次允许下单的 tick。
+    fn note_order(&mut self, category: ProductionCategory, item: ItemId, tick: u64) {
+        if self.build_speed_permille >= BUILD_SPEED_NORMAL_PERMILLE {
+            return;
+        }
+        let interval = self.order_interval_ticks(item);
+        let slot = Self::cat_slot(category);
+        self.next_order[slot] = tick.saturating_add(interval);
     }
 
     /// 收一帧观察，产出本 tick 要发的指令（可多条；`seq` 严格递增）。
     pub fn on_observation(&mut self, obs: &Observation) -> Vec<PlayerCommand> {
         // 已出局（多席位模式）：不再发指令（引擎也会忽略，双保险）。
         if !obs.alive_players.is_empty() && !obs.alive_players.contains(&self.player) {
-            return Vec::new();
-        }
-        // 工作/休息周期：周期从首次收到观察的 tick 起算；休息窗口内完全不发指令。
-        let cycle_start = *self.cycle_start.get_or_insert(obs.tick);
-        if self.rhythm.is_resting(obs.tick, cycle_start) {
             return Vec::new();
         }
         self.record_incoming_damage(obs);
@@ -992,6 +1021,11 @@ impl OfficialBot {
                 .any(|e| e.owner == obs.you && e.kind == CONYARD && e.constructing.is_none());
         // A1：可支配资金 = 余额 − 已入队条目尚未支付部分 − 已发出未确认指令。
         let funds = self.available_funds(obs);
+        let category = self
+            .rules
+            .item(item)
+            .map(|it| it.category)
+            .unwrap_or(ProductionCategory::Building);
         match (st.sent_at, st.confirmed) {
             (None, _) => {
                 // 这笔建筑花完后就不够买保底矿车时，让矿车先下单；
@@ -1003,14 +1037,11 @@ impl OfficialBot {
                     && has_conyard
                     && funds >= cost
                     && !starves_miner
+                    && self.order_ready(category, obs.tick)
                 {
-                    let category = self
-                        .rules
-                        .item(item)
-                        .map(|it| it.category)
-                        .unwrap_or(ProductionCategory::Building);
                     out.push(self.cmd(obs.tick, CommandKind::Build { item }));
                     self.note_spend(obs, counts, item, category, cost);
+                    self.note_order(category, item, obs.tick);
                     st.sent_at = Some(obs.tick);
                     st.next_action = obs.tick + PROBE_EVERY;
                 }
@@ -1113,8 +1144,10 @@ impl OfficialBot {
             && want_miner
             && !vehicle_busy
             && funds >= miner_cost + 200
+            && self.order_ready(ProductionCategory::Vehicle, obs.tick)
         {
             out.push(self.cmd(obs.tick, CommandKind::Train { item: MINER }));
+            self.note_order(ProductionCategory::Vehicle, MINER, obs.tick);
             self.next_train = obs.tick + TRAIN_EVERY;
             return;
         }
@@ -1138,14 +1171,18 @@ impl OfficialBot {
         );
         let (first, second) = if want_infantry { (inf, veh) } else { (veh, inf) };
         for (item, cost, ok) in [first, second] {
-            if ok && funds >= cost + reserve {
-                let category = if item == INFANTRY {
-                    ProductionCategory::Infantry
-                } else {
-                    ProductionCategory::Vehicle
-                };
+            let category = if item == INFANTRY {
+                ProductionCategory::Infantry
+            } else {
+                ProductionCategory::Vehicle
+            };
+            if ok
+                && funds >= cost + reserve
+                && self.order_ready(category, obs.tick)
+            {
                 out.push(self.cmd(obs.tick, CommandKind::Train { item }));
                 self.note_spend(obs, counts, item, category, cost);
+                self.note_order(category, item, obs.tick);
                 self.next_train = obs.tick + TRAIN_EVERY;
                 return;
             }
@@ -1364,7 +1401,7 @@ impl OfficialBot {
     }
 
     /// 推进：攒队后向**观察到的**最近敌方实体 `Attack`（交战系统自行追击开火）；
-    /// 目标死亡/队容变化才重发（刷新间隔兜底）。四档共用（新手靠更高休息占比 /
+    /// 目标死亡/队容变化才重发（刷新间隔兜底）。四档共用（新手靠更慢建造速度 /
     /// 低推线阈值 / 不扩建等变弱，不再囤兵添油）。
     fn tick_push(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
         let army: Vec<EntityId> = obs
@@ -2328,10 +2365,10 @@ mod tests {
         assert_eq!(AiLevel::Rookie.push_min(), 2);
         assert!(!AiLevel::Rookie.prefer_units());
         let cfg = AiLevelsConfig::default();
-        assert_eq!(cfg.get(AiLevel::Rookie), AiRhythm { work_ticks: 100, rest_ticks: 150 });
-        assert_eq!(cfg.get(AiLevel::Weak), AiRhythm { work_ticks: 150, rest_ticks: 50 });
-        assert_eq!(cfg.get(AiLevel::Medium), AiRhythm::disabled());
-        assert_eq!(cfg.get(AiLevel::Master), AiRhythm::disabled());
+        assert_eq!(cfg.get(AiLevel::Rookie), 300);
+        assert_eq!(cfg.get(AiLevel::Weak), 600);
+        assert_eq!(cfg.get(AiLevel::Medium), 1000);
+        assert_eq!(cfg.get(AiLevel::Master), 1000);
     }
 
     #[test]
@@ -2345,71 +2382,112 @@ mod tests {
     fn ai_levels_config_rejects_invalid() {
         assert!(AiLevelsConfig::from_toml("").is_err(), "缺档位应报错");
         let bad_unknown = include_str!("../../../data/ai/levels.toml")
-            .replace("work_ticks = 100", "bogus = 100");
+            .replace("build_speed_permille = 300", "bogus = 300");
         assert!(AiLevelsConfig::from_toml(&bad_unknown).is_err(), "未知字段应报错");
-        let bad_partial = include_str!("../../../data/ai/levels.toml").replace(
-            "work_ticks = 100\nrest_ticks = 150",
-            "work_ticks = 100\nrest_ticks = 0",
-        );
-        assert!(AiLevelsConfig::from_toml(&bad_partial).is_err(), "单边为 0 应报错");
+        for bad in ["0", "1001", "300.5"] {
+            let text = include_str!("../../../data/ai/levels.toml")
+                .replace("build_speed_permille = 300", &format!("build_speed_permille = {bad}"));
+            assert!(
+                AiLevelsConfig::from_toml(&text).is_err(),
+                "build_speed_permille={bad} 应报错"
+            );
+        }
+        let missing = include_str!("../../../data/ai/levels.toml")
+            .replace("build_speed_permille = 300\n", "");
+        assert!(AiLevelsConfig::from_toml(&missing).is_err(), "缺字段应报错");
     }
 
     #[test]
-    fn rhythm_rest_window_boundaries() {
-        let r = AiRhythm { work_ticks: 100, rest_ticks: 50 };
-        assert!(!r.is_resting(1000, 1000));
-        assert!(!r.is_resting(1099, 1000));
-        assert!(r.is_resting(1100, 1000));
-        assert!(r.is_resting(1149, 1000));
-        assert!(!r.is_resting(1150, 1000));
-        assert!(!AiRhythm::disabled().is_resting(1_000_000, 0));
+    fn build_speed_interval_math() {
+        let bot = OfficialBot::with_level(0, AiLevel::Weak).with_build_speed(500);
+        assert_eq!(bot.item_production_ticks(INFANTRY), 50);
+        assert_eq!(bot.item_production_ticks(VEHICLE), 175);
+        assert_eq!(bot.item_production_ticks(POWER_PLANT), 150);
+        assert_eq!(bot.order_interval_ticks(INFANTRY), 100);
+        assert_eq!(bot.order_interval_ticks(VEHICLE), 350);
+        assert_eq!(bot.order_interval_ticks(POWER_PLANT), 300);
+
+        let r400 = OfficialBot::with_level(0, AiLevel::Rookie).with_build_speed(400);
+        assert_eq!(r400.build_speed_permille, 400);
+        assert_eq!(r400.order_interval_ticks(INFANTRY), 125);
+        assert_eq!(r400.order_interval_ticks(VEHICLE), 438, "437.5 向上取整");
+
+        let full = OfficialBot::with_level(0, AiLevel::Weak).with_build_speed(1000);
+        assert_eq!(full.order_interval_ticks(INFANTRY), 0);
+        assert!(full.order_ready(ProductionCategory::Building, 0));
     }
 
     #[test]
-    fn rest_rhythm_suppresses_all_commands_then_resumes() {
+    fn build_speed_delays_next_order_per_category() {
+        let mut bot = OfficialBot::with_level(0, AiLevel::Weak).with_build_speed(500);
+        bot.note_order(ProductionCategory::Infantry, INFANTRY, 1000);
+        assert!(!bot.order_ready(ProductionCategory::Infantry, 1099));
+        assert!(bot.order_ready(ProductionCategory::Infantry, 1100));
+        assert!(bot.order_ready(ProductionCategory::Vehicle, 1000), "不同队列独立");
+        assert!(bot.order_ready(ProductionCategory::Building, 1000), "不同队列独立");
+        bot.note_order(ProductionCategory::Building, POWER_PLANT, 1000);
+        assert!(!bot.order_ready(ProductionCategory::Building, 1299));
+        assert!(bot.order_ready(ProductionCategory::Building, 1300));
+        assert!(bot.order_ready(ProductionCategory::Defense, 1000), "防御队列独立");
+    }
+
+    #[test]
+    fn build_speed_delays_train_orders_without_blocking_others() {
         let entities = vec![
             ev(0, 0, CONYARD, 10, 10),
             ev(1, 0, BARRACKS, 12, 10),
-            ev(2, 0, WAR_FACTORY, 14, 10),
-            ev(3, 0, MINER, 10, 12),
-            ev(4, 0, MINER, 10, 13),
-            ev(10, 0, INFANTRY, 11, 11),
-            ev(11, 0, INFANTRY, 11, 12),
-            ev(12, 0, INFANTRY, 11, 13),
-            ev(99, 1, CONYARD, 30, 30),
+            ev(2, 0, MINER, 10, 12),
+            ev(3, 0, MINER, 10, 13),
         ];
-        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie)
-            .with_rhythm(AiRhythm { work_ticks: 100, rest_ticks: 50 });
+        let mut bot = OfficialBot::with_level(0, AiLevel::Weak).with_build_speed(500);
         bot.stage = bot.level.build_order().len();
-        let cmds = bot.on_observation(&obs_at(10, entities.clone(), 5_000));
-        assert!(cmds.iter().any(|c| matches!(c.kind, CommandKind::Attack { .. })),
-            "工作窗口内应正常发令：{cmds:?}");
-        let seq_before = bot.seq;
-        for tick in [110, 149] {
-            let cmds = bot.on_observation(&obs_at(tick, entities.clone(), 5_000));
-            assert!(cmds.is_empty(), "休息期间不得发任何指令 tick={tick}：{cmds:?}");
-            assert_eq!(bot.seq, seq_before, "休息期间 seq 不得推进");
+
+        let cmds = bot.on_observation(&obs_at(1000, entities.clone(), 5_000));
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == INFANTRY)),
+            "首单应正常发 Train：{cmds:?}"
+        );
+        for t in [1020u64, 1099] {
+            let cmds = bot.on_observation(&obs_at(t, entities.clone(), 5_000));
+            assert!(
+                !cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { .. })),
+                "步兵间隔 100 tick，tick={t} 不应再下单：{cmds:?}"
+            );
         }
-        let cmds = bot.on_observation(&obs_at(160, entities.clone(), 5_000));
-        assert!(!cmds.is_empty(), "休息结束应恢复发令：{cmds:?}");
-        let cmds = bot.on_observation(&obs_at(260, entities.clone(), 5_000));
-        assert!(cmds.is_empty(), "下一周期应再次休息：{cmds:?}");
+        let cmds = bot.on_observation(&obs_at(1100, entities.clone(), 5_000));
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == INFANTRY)),
+            "tick=1100 冷却结束应恢复下单：{cmds:?}"
+        );
+
+        // 冷却不冻结推进：新增陆军且出现敌方目标时 Attack 仍立刻发出。
+        let mut with_enemy = entities;
+        with_enemy.extend((0..4).map(|i| ev(10 + i, 0, INFANTRY, (11 + i) as i64, 11)));
+        with_enemy.push(ev(99, 1, CONYARD, 30, 30));
+        let cmds = bot.on_observation(&obs_at(1120, with_enemy, 5_000));
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Attack { .. })),
+            "建造冷却期间 Attack 不应被冻结：{cmds:?}"
+        );
     }
 
     #[test]
-    fn rhythm_disabled_never_rests() {
+    fn build_speed_full_does_not_delay_orders() {
         let entities = vec![
             ev(0, 0, CONYARD, 10, 10),
-            ev(10, 0, INFANTRY, 11, 11),
-            ev(11, 0, INFANTRY, 11, 12),
-            ev(12, 0, INFANTRY, 11, 13),
-            ev(99, 1, CONYARD, 30, 30),
+            ev(1, 0, BARRACKS, 12, 10),
+            ev(2, 0, MINER, 10, 12),
+            ev(3, 0, MINER, 10, 13),
         ];
-        let mut bot = OfficialBot::with_level(0, AiLevel::Weak).with_rhythm(AiRhythm::disabled());
+        let mut bot = OfficialBot::with_level(0, AiLevel::Weak).with_build_speed(1000);
         bot.stage = bot.level.build_order().len();
-        let cmds = bot.on_observation(&obs_at(1_000_000, entities, 5_000));
-        assert!(cmds.iter().any(|c| matches!(c.kind, CommandKind::Attack { .. })),
-            "禁用休息时任意 tick 都应正常发令：{cmds:?}");
+        let cmds = bot.on_observation(&obs_at(1000, entities.clone(), 5_000));
+        assert!(cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { .. })));
+        let cmds = bot.on_observation(&obs_at(1020, entities, 5_000));
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { .. })),
+            "满速不禁用 TRAIN_EVERY 节拍之后的下一单：{cmds:?}"
+        );
     }
 
     #[test]
@@ -2739,7 +2817,9 @@ mod tests {
             o.pending_placement = pending;
             o
         };
-        let mut a = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        // 放置游标语义与建造节流无关：用满速隔离下单冷却。
+        let mut a = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64)
+            .with_build_speed(1000);
         let _ = a.on_observation(&make(0, vec![], false));
         let _ = a.on_observation(&make(1, vec![], true));
         for k in 0..5u64 {
@@ -2747,7 +2827,8 @@ mod tests {
         }
         a.stage = 1;
         a.st = BuildStage::fresh();
-        let mut b = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let mut b = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64)
+            .with_build_speed(1000);
         let _ = b.on_observation(&make(0, vec![], false));
         let _ = b.on_observation(&make(1, vec![], true));
         b.stage = 1;
@@ -2819,9 +2900,9 @@ mod tests {
     }
 
     fn pending_refinery_bot() -> (OfficialBot, Observation) {
-        // 放置重试/扩圈语义与工作休息节奏无关：夹具禁用节奏，避免休息窗口吞掉循环里的 tick。
+        // 放置重试/扩圈语义与建造节流无关：夹具用满速，避免下单冷却影响循环计数。
         let mut bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64)
-            .with_rhythm(AiRhythm::disabled());
+            .with_build_speed(1000);
         bot.stage = 1;
         bot.st = BuildStage {
             sent_at: Some(0),
@@ -2895,7 +2976,8 @@ mod tests {
 
     #[test]
     fn rejected_build_still_retries() {
-        let mut bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        let mut bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64)
+            .with_build_speed(1000);
         let mut build_ticks = Vec::new();
         for t in 0..=40u64 {
             let obs = obs_at(t, vec![conyard_at(0, 0, 10, 10)], 5000);
