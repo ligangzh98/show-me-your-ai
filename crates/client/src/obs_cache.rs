@@ -232,15 +232,18 @@ impl ObsCache {
         self.turrets.retain(&alive);
         self.seen.retain(|id| alive.contains(id));
 
-        // 朝向 / 炮塔（渲染用缓存）。
-        // 炮塔优先由当前攻击目标实时推导（目标移动即转）；无目标才沿用观察面/上次朝向。
+        // 朝向 / 炮塔（渲染用缓存）：
+        // - 有攻击目标 → 炮塔朝目标（即使正在移动，攻击优先）；
+        // - 无攻击目标但本帧在移动 → 炮塔朝移动方向；
+        // - 静止且未攻击 → 保持上一次炮塔朝向。
         for e in &obs.entities {
-            self.facings.observe(e.id, e.pos_x, e.pos_y);
+            let (body_dir, moved) = self.facings.observe_motion(e.id, e.pos_x, e.pos_y);
             let aim = e
                 .attack_target
                 .and_then(|tid| obs.entities.iter().find(|t| t.id == tid))
                 .map(|t| protocol::facing8(t.pos_x - e.pos_x, t.pos_y - e.pos_y))
-                .or(e.turret);
+                .or(e.turret)
+                .or_else(|| if moved { Some(body_dir) } else { None });
             self.turrets.observe(e.id, aim);
         }
 
@@ -551,6 +554,58 @@ mod tests {
         assert_eq!(cache.turrets.len(), 0, "死实体的炮塔朝向应被清理");
         assert!(!cache.seen.contains(&2), "死实体从 seen 移除");
         assert!(cache.seen.contains(&1));
+    }
+
+    #[test]
+    fn test_turret_follows_movement_and_attack_overrides() {
+        let r = armed_rules(); // kind 3 带武器车辆
+        let m = map4();
+        let mut cache = ObsCache::new(&m);
+        let mut tank = e_at(3, 0, 3, 1.0, 1.0);
+        let enemy = e_at(2, 1, 2, 2.0, 5.0); // 正南方向
+
+        // tick1：静止未攻击 → 默认/保持。
+        let mut o = obs_t(vec![tank.clone(), enemy.clone()]);
+        o.tick = 1;
+        cache.on_new_obs(&o, &r, 0);
+        let d1 = cache.turrets.peek(3);
+
+        // tick2：向东移动且未攻击 → 炮塔朝移动方向（东=0）。
+        tank.pos_x = 2 * COORD_SCALE;
+        let mut o = obs_t(vec![tank.clone(), enemy.clone()]);
+        o.tick = 2;
+        cache.on_new_obs(&o, &r, 0);
+        assert_eq!(cache.turrets.peek(3), 0, "移动且未攻击：炮塔朝移动方向（东）");
+
+        // tick3：向南移动且未攻击 → 炮塔朝南（2）。
+        tank.pos_y = 2 * COORD_SCALE;
+        let mut o = obs_t(vec![tank.clone(), enemy.clone()]);
+        o.tick = 3;
+        cache.on_new_obs(&o, &r, 0);
+        assert_eq!(cache.turrets.peek(3), 2, "移动方向改为南：炮塔跟着朝南");
+
+        // tick4：向东移动过程中攻击（目标在南侧）→ 炮塔朝攻击方向（南），不是移动方向。
+        tank.pos_x = 3 * COORD_SCALE;
+        tank.attack_target = Some(2);
+        let mut o = obs_t(vec![tank.clone(), enemy.clone()]);
+        o.tick = 4;
+        cache.on_new_obs(&o, &r, 0);
+        assert_eq!(cache.turrets.peek(3), 2, "移动中被攻击目标覆盖：炮塔朝目标（南）");
+
+        // tick5：停止攻击、向东移动 → 炮塔回到移动方向（东=0）。
+        tank.attack_target = None;
+        tank.pos_x = 4 * COORD_SCALE;
+        let mut o = obs_t(vec![tank.clone(), enemy.clone()]);
+        o.tick = 5;
+        cache.on_new_obs(&o, &r, 0);
+        assert_eq!(cache.turrets.peek(3), 0, "脱战移动：炮塔回到移动方向（东）");
+
+        // tick6：静止且未攻击 → 保持上次朝向（东=0），不跳回固定值。
+        let mut o = obs_t(vec![tank, enemy]);
+        o.tick = 6;
+        cache.on_new_obs(&o, &r, 0);
+        assert_eq!(cache.turrets.peek(3), 0, "静止未攻击保持上次朝向");
+        assert_eq!(d1, 0, "初始静止默认朝向东");
     }
 
     #[test]

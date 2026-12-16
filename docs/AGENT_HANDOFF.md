@@ -1035,3 +1035,7 @@ bunker `67×50`（origin 34,38）、anti_tank_turret `54×62`（origin 27,52）�
 - 测试：engine 观察面下发 attack_target/attack_cooldown（开火当 tick 重置满冷却、下一 tick 递减）；
   client `test_shot_fx_and_turret_aim_follow_attack_target`（开火事件去重/淡出、目标移动炮塔转向）；
   protocol serde 新字段契约；`cargo test --workspace` 全绿。
+
+**炮塔朝向规则补充（2026-12-16）**：无攻击目标时，移动中的单位炮塔跟随移动方向（`Facings::observe_motion`
+返回本帧是否移动）；移动中有攻击目标时优先朝攻击目标；静止且未攻击保持上一次朝向。新增
+`obs_cache::test_turret_follows_movement_and_attack_overrides`；client 159 tests 通过，release 已重建。

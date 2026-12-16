@@ -147,9 +147,28 @@ impl Facings {
         *self.dir.get(&id).unwrap_or(&0)
     }
 
+    /// 每帧喂一遍位置（实体可能静止 → 保持上次朝向）；同时返回本帧是否真的移动了。
+    pub fn observe_motion(&mut self, id: EntityId, x: i64, y: i64) -> (u8, bool) {
+        let prev = self.last.insert(id, (x, y));
+        let moved = match prev {
+            Some((px, py)) => {
+                let (dx, dy) = (x - px, y - py);
+                if dx != 0 || dy != 0 {
+                    self.dir.insert(id, protocol::facing8(dx, dy));
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        (*self.dir.get(&id).unwrap_or(&0), moved)
+    }
+
     /// 每帧喂一遍位置（实体可能静止 → 保持上次朝向）。
+    #[allow(dead_code)]
     pub fn observe(&mut self, id: EntityId, x: i64, y: i64) -> u8 {
-        self.update(id, x, y)
+        self.observe_motion(id, x, y).0
     }
 
     /// PF10：新观察帧到达时清掉已消失实体，避免缓存无限增长。
