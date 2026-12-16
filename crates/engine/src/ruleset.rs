@@ -133,6 +133,9 @@ pub struct ItemDef {
     pub is_refinery: bool,
     /// 采矿能力（`MineOre`，无则 None）：驱动矿车自动采集（[`crate::economy::mining`]）。
     pub mine_ore: Option<MineOreDef>,
+    /// 前置建筑（ItemId，无则 None）：入队前该席位必须已有**已完成的**前置建筑实体。
+    /// 例：机枪碉堡/反坦克炮塔 `requires = 6`（兵营）。计入 `ruleset_hash`。
+    pub requires: Option<ItemId>,
 }
 
 impl ItemDef {
@@ -323,6 +326,9 @@ struct ItemFile {
     is_refinery: bool,
     #[serde(default)]
     mine_ore: Option<MineOreFile>,
+    /// 前置建筑条目 id（缺省 None = 无前置）；加载期校验目标存在且非自身。
+    #[serde(default)]
+    requires: Option<ItemId>,
 }
 
 #[derive(serde::Deserialize)]
@@ -456,8 +462,19 @@ impl Ruleset {
                         capacity: m.capacity,
                         amount_per_tick: m.amount_per_tick,
                     }),
+                    requires: it.requires,
                 },
             );
+        }
+        for (item, def) in &rules.items {
+            if let Some(req) = def.requires {
+                if req == *item || !rules.items.contains_key(&req) {
+                    return Err(RulesetError::InvalidDef {
+                        item: *item,
+                        reason: "requires 必须指向规则表中另一存在的条目",
+                    });
+                }
+            }
         }
         Ok(rules)
     }
@@ -520,6 +537,13 @@ impl Ruleset {
                     put_u32(&mut out, m.amount_per_tick);
                 }
             }
+            match def.requires {
+                None => put_bool(&mut out, false),
+                Some(id) => {
+                    put_bool(&mut out, true);
+                    put_u32(&mut out, id);
+                }
+            }
         }
         blake3::hash(&out).to_hex().to_string()
     }
@@ -530,8 +554,9 @@ impl Ruleset {
 /// `category`/`produces` 显式类别 → v4；顶层增 `starting_funds` 开局资金 → v5；
 /// 条目增 `build_time` 施工时长 → v6；条目增 `speed` 移动速度 → v7；条目增
 /// `armor_permille` 护甲减伤（战斗，Task 15）→ v8；顶层增 `build_radius` /
-/// `max_queue_per_category` / `production_rate_permille`（P6 R1）→ v9）。
-const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v9";
+/// `max_queue_per_category` / `production_rate_permille`（P6 R1）→ v9；
+/// 条目增 `requires` 前置建筑（防御建筑需兵营）→ v10）。
+const RULESET_DOMAIN: &[u8] = b"ra2-ruleset-v10";
 
 // ---- 规范化编码：定长大端（与 `hash.rs` 同纪律）----
 

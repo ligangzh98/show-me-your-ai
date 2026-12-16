@@ -33,7 +33,8 @@
 | 10 | `bunker`（机枪碉堡） | 1×1 | 650 | 500 | 0 | 14 / 5 / 10 |
 | 11 | `anti_tank_turret`（反坦克炮塔） | 1×1 | 750 | 900 | -40 | 60 / 6 / 40 |
 
-均为 `category = "building"`、`speed = 0`、`build_time = 1`，可由建造厂建造、受建造半径与矿格禁建
+均为 `category = "building"`、`speed = 0`、`build_time = 1`、`requires = 6`（需兵营完成后才能建造；
+规则表新增可选前置建筑字段 `requires: Option<ItemId>`，计入 ruleset_hash）。可由建造厂建造、受建造半径与矿格禁建
 等既有规则约束；建筑单槽/待放置/退款逻辑照旧。engine 版本升 **0.34.0**（ruleset hash 变化）。
 
 ## 客户端

@@ -435,6 +435,7 @@ fn test_ruleset_has_defense_buildings() {
     assert_eq!(bunker.footprint, (1, 1));
     assert_eq!((bunker.hp, bunker.cost, bunker.power), (650, 500, 0), "碉堡不耗电");
     assert!(bunker.is_defense());
+    assert_eq!(bunker.requires, Some(6), "机枪碉堡需兵营完成后可造");
     assert!(!bunker.is_anti_tank_turret(), "碉堡冷却 10 ≤ 20 → 不属于反坦克炮塔");
     let bw = bunker.weapon.as_ref().expect("碉堡带武器");
     assert_eq!((bw.damage, bw.range, bw.cooldown_ticks), (14, 5, 10));
@@ -444,6 +445,7 @@ fn test_ruleset_has_defense_buildings() {
     assert_eq!(at.footprint, (1, 1));
     assert_eq!((at.hp, at.cost, at.power), (750, 900, -40), "炮塔耗电 40");
     assert!(at.is_defense());
+    assert_eq!(at.requires, Some(6), "反坦克炮塔需兵营完成后可造");
     assert!(at.is_anti_tank_turret(), "冷却 40 > 20 → 反坦克炮塔");
     let aw = at.weapon.as_ref().expect("炮塔带武器");
     assert_eq!((aw.damage, aw.range, aw.cooldown_ticks), (60, 6, 40));

@@ -301,6 +301,17 @@ pub fn apply_enqueue(
     if !has_completed_producer(world, rules, player, def.category) {
         return Err(CmdError::NoProductionBuilding { player, item });
     }
+    // 前置建筑（`requires`）：该席位须有**已完成**的前置建筑实体（例：防御建筑需兵营）。
+    if let Some(requires) = def.requires {
+        let ok = world.entities.values().any(|e| {
+            e.owner == player
+                && e.kind == requires
+                && !matches!(e.deploy, Some(DeployState::BuildingUnderConstruction { .. }))
+        });
+        if !ok {
+            return Err(CmdError::MissingPrerequisite { player, item, requires });
+        }
+    }
     let cost = def.cost;
     let category = def.category;
     // **建筑单槽**（用户口径）：一次只能造一栋；单位可排队多条。

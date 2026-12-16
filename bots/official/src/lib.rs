@@ -674,7 +674,19 @@ impl OfficialBot {
             if let Some(threat) = self.defense_seen {
                 if let Some(item) = self.pick_defense_item(counts, &threat) {
                     let cost = self.rules.cost(item);
-                    if cost > 0 && self.available_funds(obs) >= cost {
+                    let req_ok = self
+                        .rules
+                        .item(item)
+                        .and_then(|it| it.requires)
+                        .map(|req| {
+                            obs.entities.iter().any(|e| {
+                                e.owner == self.player
+                                    && e.kind == req
+                                    && e.constructing.is_none()
+                            })
+                        })
+                        .unwrap_or(true);
+                    if cost > 0 && req_ok && self.available_funds(obs) >= cost {
                         self.defense_item = item;
                         self.defense_need = counts.get(item) + 1;
                         self.defense_started = obs.tick;
@@ -3046,6 +3058,7 @@ mod tests {
         // 经济已建立（至少 1 台矿车）：守家防御只在核心建造序完成 + 有矿车后触发。
         let mut ents = vec![
             conyard_at(0, 0, 10, 10),
+            ev(98, 0, BARRACKS, 10, 15),
             ev(99, 0, MINER, 13, 12),
         ];
         ents.extend(enemies);
@@ -3162,6 +3175,7 @@ mod tests {
         // 弱档上限 1：造完碉堡后即使威胁仍在，不再追加第二座。
         let make_obs = |tick: u64, mut entities: Vec<EntityView>, pending: Vec<ItemId>, prod: bool| {
             entities.push(ev(99, 0, MINER, 13, 12));
+            entities.push(ev(98, 0, BARRACKS, 10, 15));
             let mut o = obs_at(tick, entities, 5000);
             o.pending_placement = pending;
             if prod {
@@ -3197,7 +3211,7 @@ mod tests {
     fn master_threat_defense_builds_two_types_up_to_cap() {
         let mut bot = finished_bot(AiLevel::Master);
         let cy = || conyard_at(0, 0, 10, 10);
-        let mixed = || vec![cy(), ev(99, 0, MINER, 13, 12), ev(10, 1, INFANTRY, 16, 10), ev(11, 1, VEHICLE, 15, 10)];
+        let mixed = || vec![cy(), ev(98, 0, BARRACKS, 10, 15), ev(99, 0, MINER, 13, 12), ev(10, 1, INFANTRY, 16, 10), ev(11, 1, VEHICLE, 15, 10)];
         let o = obs_at(100, mixed(), 5000);
         let c = bot.on_observation(&o);
         // 1 步：先造克制最多的一类（1 步 1 载具 → 平手时按规则先碉堡）。
@@ -3253,7 +3267,7 @@ mod tests {
     #[test]
     fn threat_damage_alone_triggers_defense() {
         let mut bot = finished_bot(AiLevel::Weak);
-        let o = obs_at(250, vec![conyard_at(0, 0, 10, 10), ev(99, 0, MINER, 13, 12)], 3000);
+        let o = obs_at(250, vec![conyard_at(0, 0, 10, 10), ev(98, 0, BARRACKS, 10, 15), ev(99, 0, MINER, 13, 12)], 3000);
         // 没有可见敌人，但刚掉血：damage_taken 本身应拉起威胁窗口并造防御。
         bot.damage_taken.insert(1, vec![(250, 50)]);
         let cmds = bot.on_observation(&o);
@@ -3397,5 +3411,37 @@ mod tests {
             c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER)),
             "核心完成 + 已有矿车后应造防御：{c:?}"
         );
+    }
+
+
+    #[test]
+    fn threat_defense_requires_completed_barracks() {
+        let make = |with_barracks: bool, constructing: bool| {
+            let mut ents = vec![
+                conyard_at(0, 0, 10, 10),
+                ev(99, 0, MINER, 13, 12),
+                ev(10, 1, INFANTRY, 16, 10),
+            ];
+            if with_barracks {
+                let mut b = ev(98, 0, BARRACKS, 10, 15);
+                if constructing {
+                    b.constructing = Some(protocol::ConstructionView { progress: 1, total: 2 });
+                }
+                ents.push(b);
+            }
+            obs_at(100, ents, 3000)
+        };
+        // 没有兵营：不得造防御。
+        let mut bot = finished_bot(AiLevel::Weak);
+        let c = bot.on_observation(&make(false, false));
+        assert!(!c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER || item == ANTI_TANK)), "无兵营不得造防御：{c:?}");
+        // 兵营在建：同样不得造防御。
+        let mut bot = finished_bot(AiLevel::Weak);
+        let c = bot.on_observation(&make(true, true));
+        assert!(!c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER || item == ANTI_TANK)), "兵营未完成不得造防御：{c:?}");
+        // 兵营完成：可以造防御。
+        let mut bot = finished_bot(AiLevel::Weak);
+        let c = bot.on_observation(&make(true, false));
+        assert!(c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == BUNKER)), "兵营完成后应可造防御：{c:?}");
     }
 }

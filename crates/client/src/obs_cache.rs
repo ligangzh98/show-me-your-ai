@@ -293,6 +293,7 @@ mod tests {
             armor_permille: 1000,
             is_refinery: false,
             mine_ore: None,
+            requires: None,
         };
         let mut items = BTreeMap::new();
         items.insert(1u32, mk(ItemCategory::Vehicle));

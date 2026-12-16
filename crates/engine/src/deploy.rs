@@ -74,6 +74,8 @@ pub enum CmdError {
     QueueBusy { player: PlayerId, item: ItemId },
     /// 该类别队列为空（取消无对象）。
     QueueEmpty { player: PlayerId },
+    /// 缺少条目 `requires` 指定的已完成前置建筑（例：防御建筑需兵营）。
+    MissingPrerequisite { player: PlayerId, item: ItemId, requires: ItemId },
 }
 
 impl fmt::Display for CmdError {
@@ -101,6 +103,9 @@ impl fmt::Display for CmdError {
                 write!(f, "席位 {player} 建筑队列已占用（单槽），拒绝条目 {item}")
             }
             CmdError::QueueEmpty { player } => write!(f, "席位 {player} 该类别队列为空"),
+            CmdError::MissingPrerequisite { player, item, requires } => {
+                write!(f, "席位 {player} 建造条目 {item} 需要已完成的前置建筑 {requires}")
+            }
             CmdError::NoPendingPlacement { player, item } => {
                 write!(f, "席位 {player} 无完成未放置的条目 {item}")
             }

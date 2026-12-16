@@ -219,6 +219,16 @@ pub fn can_enqueue(
         }
         return (false, l10n::ui(lang, "missing_producer"));
     }
+    // 前置建筑（`requires`）：需要该席位已完成的对应建筑（如兵营）。
+    if let Some(req) = def.requires {
+        let has_req = obs
+            .entities
+            .iter()
+            .any(|e| e.owner == slot && e.kind == req && e.constructing.is_none());
+        if !has_req {
+            return (false, l10n::ui(lang, "missing_required_building"));
+        }
+    }
     // 建筑单槽：已有在建/待放置就不可再下单。
     // P1 E5：**任意待放置建筑**都占用建筑槽（不只同 kind），与引擎一致。
     if def.category == ItemCategory::Building {
@@ -2003,6 +2013,7 @@ mod tests {
             armor_permille: 1000,
             is_refinery: false,
             mine_ore: None,
+            requires: None,
         }
     }
 
@@ -2016,6 +2027,7 @@ mod tests {
     fn defense_def(cost: i64, damage: i64, range: i64, cooldown_ticks: u64) -> ItemDef {
         let mut d = def((1, 1), ItemCategory::Building, false, None, cost);
         d.weapon = Some(engine::ruleset::WeaponDef { damage, range, cooldown_ticks });
+        d.requires = Some(BARRACKS);
         d
     }
 
@@ -2345,10 +2357,26 @@ mod tests {
         assert_eq!(tab1, vec![BUNKER, ANTI_TANK], "防御页只列防御建筑");
         let tab0: Vec<u32> = icon_rects_for((1280.0, 720.0), &r, 0).into_iter().map(|(k, _)| k).collect();
         assert!(!tab0.contains(&BUNKER) && !tab0.contains(&ANTI_TANK), "防御建筑不混入建造页");
-        // 有建造厂时防御建筑可下单；建筑槽忙时置灰（沿用既有规则）。
-        let o = obs(vec![conyard(None)]);
+        // 只有建造厂、没有兵营：防御建筑置灰（需要前置兵营）。
+        let only_cy = obs(vec![conyard(None)]);
+        assert_eq!(
+            can_enqueue(Lang::Zh, Some(&only_cy), &r, 0, BUNKER),
+            (false, "缺少前置建筑（需要兵营）"),
+            "无兵营不得造碉堡"
+        );
+        // 兵营完成后可下单；建筑槽忙时置灰（沿用既有规则）。
+        let o = obs(vec![conyard(None), unit(BARRACKS)]);
         assert_eq!(can_enqueue(Lang::Zh, Some(&o), &r, 0, BUNKER), (true, ""));
         assert_eq!(can_enqueue(Lang::Zh, Some(&o), &r, 0, ANTI_TANK), (true, ""));
+        // 兵营在建（constructing）不算完成。
+        let mut building_barracks = unit(BARRACKS);
+        building_barracks.constructing = Some(protocol::ConstructionView { progress: 1, total: 2 });
+        let o2 = obs(vec![conyard(None), building_barracks]);
+        assert_eq!(
+            can_enqueue(Lang::Zh, Some(&o2), &r, 0, BUNKER),
+            (false, "缺少前置建筑（需要兵营）"),
+            "兵营在建不得造碉堡"
+        );
         let mut pending = o.clone();
         pending.pending_placement = vec![BUNKER];
         assert_eq!(can_enqueue(Lang::Zh, Some(&pending), &r, 0, ANTI_TANK), (false, "已在建造"));

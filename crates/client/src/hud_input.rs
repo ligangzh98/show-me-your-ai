@@ -285,6 +285,7 @@ mod tests {
             armor_permille: 1000,
             is_refinery: false,
             mine_ore: None,
+            requires: None,
         }
     }
 

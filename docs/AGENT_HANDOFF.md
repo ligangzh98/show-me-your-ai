@@ -989,3 +989,13 @@ data/maps/*
 - 补回归测试 `threat_defense_waits_for_core_order_and_first_miner`；重录 golden hash后
   `run_multi_matches` 冒烟：weak vs weak seed1 4506 tick 正常击溃（双方均造过碉堡），
   medium vs weak 4804 tick 正常击溃。
+
+**前置建筑（2026-12-16 追加，用户要求）**：
+- 规则表条目新增可选字段 `requires`（前置建筑 ItemId，计入 `ruleset_hash`，域 v9→**v10**）；
+  `bunker`/`anti_tank_turret` 设 `requires = 6`（兵营）。engine **0.35.0**（protocol 不变）。
+- 引擎 `apply_enqueue`：无已完成前置建筑 → `CmdError::MissingPrerequisite { player, item, requires }`；
+  加载期校验 `requires` 非自身且指向存在的条目。client `can_enqueue` 同口径，缺兵营置灰提示
+  「缺少前置建筑（需要兵营）」；`BotRules::BotItem.requires` 注入，AI 防御触发额外要求兵营已完成。
+- 测试：engine `test_defense_buildings_require_completed_barracks` + ruleset 断言；
+  client 无兵营/兵营在建/兵营完成三态；AI `threat_defense_requires_completed_barracks`；
+  全量 workspace 通过；golden hash 不变。

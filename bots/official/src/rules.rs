@@ -21,6 +21,8 @@ pub struct BotItem {
     pub damage: i64,
     pub range: i64,
     pub cooldown_ticks: u64,
+    /// 前置建筑条目 id（无则 None）；AI 检查该前置有已完成实体才下单。
+    pub requires: Option<ItemId>,
 }
 
 /// 官方 AI 规则子集（数值全部来自规则表，避免与引擎漂移）。
@@ -56,8 +58,27 @@ fn item(
             damage,
             range,
             cooldown_ticks,
+            requires: None,
         },
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn item_req(
+    id: ItemId,
+    cost: i64,
+    footprint: (i32, i32),
+    power: i64,
+    category: ProductionCategory,
+    hp: i64,
+    damage: i64,
+    range: i64,
+    cooldown_ticks: u64,
+    requires: Option<ItemId>,
+) -> (ItemId, BotItem) {
+    let (i, mut it) = item(id, cost, footprint, power, category, hp, damage, range, cooldown_ticks);
+    it.requires = requires;
+    (i, it)
 }
 
 impl BotRules {
@@ -74,9 +95,9 @@ impl BotRules {
             // R3：载具 hp 300 → 550（first.toml 同步）。
             item(INFANTRY, 200, (1, 1), 0, ProductionCategory::Infantry, 125, 15, 4, 24),
             item(VEHICLE, 700, (1, 1), 0, ProductionCategory::Vehicle, 550, 30, 5, 30),
-            // 防御建筑：机枪碉堡（不耗电）、反坦克炮塔（耗电 40）。
-            item(10, 500, (1, 1), 0, ProductionCategory::Building, 650, 14, 5, 10),
-            item(11, 900, (1, 1), -40, ProductionCategory::Building, 750, 60, 6, 40),
+            // 防御建筑：机枪碉堡（不耗电）、反坦克炮塔（耗电 40）；都需兵营（6）完成后可造。
+            item_req(10, 500, (1, 1), 0, ProductionCategory::Building, 650, 14, 5, 10, Some(6)),
+            item_req(11, 900, (1, 1), -40, ProductionCategory::Building, 750, 60, 6, 40, Some(6)),
         ];
         BotRules {
             items: entries.into_iter().collect(),

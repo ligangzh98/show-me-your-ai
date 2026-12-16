@@ -425,6 +425,7 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("waiting_obs", "等待观察", "waiting for observation"),
     ("conyard_under_construction", "建造厂施工中", "construction yard building"),
     ("missing_producer", "缺少生产建筑", "missing producer"),
+    ("missing_required_building", "缺少前置建筑（需要兵营）", "missing required building (Barracks)"),
     ("already_building", "已在建造", "already building"),
     ("queue_full", "队列已满", "queue full"),
     ("ready_to_place", "可放置", "READY"),

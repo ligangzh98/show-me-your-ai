@@ -1365,4 +1365,36 @@ fn test_first_toml_vehicle_stats() {
     let v = r.items.get(&VEHICLE).expect("载具条目");
     assert_eq!(v.hp, 550, "R3：载具 hp 300→550（钉死数据表）");
     assert_eq!(v.cost, 700);
+
+
+/// 防御建筑前置：机枪碉堡/反坦克炮塔须有**已完成的兵营**才能入队。
+#[test]
+fn test_defense_buildings_require_completed_barracks() {
+    let r = rules();
+    const BUNKER: ItemId = 10;
+    const ANTI_TANK: ItemId = 11;
+    const BARRACKS: ItemId = 6;
+    // 有建造厂但没有兵营：两个防御建筑都拒入队（MissingPrerequisite）。
+    for item in [BUNKER, ANTI_TANK] {
+        let mut w = world(10_000, vec![conyard_ent(1, 0, CONYARD, 0, 0)]);
+        assert_eq!(
+            apply_enqueue(&mut w, &r, 0, item),
+            Err(CmdError::MissingPrerequisite { player: 0, item, requires: BARRACKS }),
+            "无兵营不得入队防御建筑 {item}"
+        );
+        assert!(q(&w, 0, ItemCategory::Building).is_empty(), "拒绝不得动队列");
+    }
+    // 兵营完成后可入队（建筑单槽；两次分别测）。
+    for item in [BUNKER, ANTI_TANK] {
+        let mut w = world(
+            10_000,
+            vec![
+                conyard_ent(1, 0, CONYARD, 0, 0),
+                conyard_ent(2, 0, BARRACKS, 10, 10),
+            ],
+        );
+        apply_enqueue(&mut w, &r, 0, item).expect("兵营完成后应可造防御建筑");
+        assert_eq!(q(&w, 0, ItemCategory::Building).len(), 1);
+    }
+}
 }

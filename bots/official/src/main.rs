@@ -157,6 +157,7 @@ fn bot_rules_from_engine(rules: &engine::Ruleset) -> BotRules {
                 damage,
                 range,
                 cooldown_ticks,
+                requires: def.requires,
             },
         );
     }

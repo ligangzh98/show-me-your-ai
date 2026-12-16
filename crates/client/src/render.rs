@@ -1321,6 +1321,7 @@ mod tests {
             armor_permille: 1000,
             is_refinery: false,
             mine_ore: None,
+            requires: None,
         };
         assert_eq!(super::sprite_key_for_icon(Some(&base)), Some("bunker"));
         let mut at = base.clone();
