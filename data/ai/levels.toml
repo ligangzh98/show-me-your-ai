@@ -1,0 +1,30 @@
+# 官方 AI 工作/休息节奏配置（仅影响 bots/official，不改引擎/规则/哈希）。
+#
+# 每个难度档位在连续工作 work_ticks 后进入 rest_ticks 休息：
+#   - 休息期间 Bot 不发送任何指令（部署/建造/训练/进攻全部暂停，seq 不推进）；
+#   - 引擎内已入队的生产、矿车采矿与已下达的移动/攻击指令照常推进；
+#   - 休息结束后自动恢复，按同一周期循环（从首次收到观察的 tick 起算）。
+#
+# 取值约束：work_ticks 与 rest_ticks 必须同时为 0（禁用休息周期，全速工作）
+# 或同时大于 0（启用工作/休息周期）。文件缺字段、未知字段或单边为 0 会在启动时报错。
+#
+# 20 Hz 换算：20 tick = 1 秒。当前默认（短周期，保持活跃占比但避免长时间冻住后爆发）：
+#   rookie  工作 5s / 休息 7.5s（约 40% 活跃，新手最慢）
+#   weak    工作 7.5s / 休息 2.5s（约 75% 活跃）
+#   medium / master 不休息（全速）
+
+[rookie]
+work_ticks = 100
+rest_ticks = 150
+
+[weak]
+work_ticks = 150
+rest_ticks = 50
+
+[medium]
+work_ticks = 0
+rest_ticks = 0
+
+[master]
+work_ticks = 0
+rest_ticks = 0

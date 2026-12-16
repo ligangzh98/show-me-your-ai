@@ -1074,3 +1074,65 @@ bunker `67×50`（origin 34,38）、anti_tank_turret `54×62`（origin 27,52）�
   seat0 寻路/战斗座位偏差（handoff §19）叠加 master 4 矿车/扩张投资在长局中拖累部队；
   属于难度设计 + 已知座位公平性债务，不在 QA 中擅自改平衡。
 - 所有 50 局 status=ok 正常击溃，无超时/崩溃/负资金/越界/矿量回升。
+
+---
+
+## 22. 2026-12-16 官方 AI 休息节奏 + 新手档改全军出击
+
+**设计/计划**：`docs/superpowers/specs/2026-12-16-ai-rest-rhythm-design.md`、
+`docs/superpowers/plans/2026-12-16-ai-rest-rhythm.md`。
+**状态**：实现完成（按项目规则**未 commit**；仅改 `bots/official`、新配置文件、金标准期望与文档；
+engine 仍 **0.40.0** / protocol 仍 0.14.0 / 世界哈希/规则哈希均未变）。
+
+**背景**：用户发现默认「新手」NPC 在家囤兵不出击。对局日志
+`out/matches/1797412106-seed102242.ndjson` 确认：新手 tick 4800 才第一次 Attack 且只派 2 个，
+当时已训练 51 步兵 + 9 坦克（4× 生产远快于每 45 秒 2 个的添油）。根因是 `tick_push_rookie`
+的 4 分钟首波延迟 + 每波 2 个未派出单位；弱/中/大师攒够阈值即全军 Attack，不囤兵。
+
+**改动**：
+- 删除 `tick_push_rookie` / `first_push_tick` / `wave_size` / `wave_interval` / `sent_wave`；
+  新手走通用 `tick_push`：达标（2 个）即**全部陆军**出击，队容变化自动补发含新单位的 Attack。
+- 新增 `AiRhythm { work_ticks, rest_ticks }` 与 `AiLevelsConfig`（`serde` derive + `toml 0.8`
+  依赖，二者 workspace 已有；`Cargo.lock` 仅 official 依赖清单 +2 行）。
+- 新配置 `data/ai/levels.toml`（每档 `work_ticks`/`rest_ticks`）：
+  **rookie 100/150**（工作 5s / 休息 7.5s，约 40% 活跃）、**weak 150/50**（7.5s/2.5s，75% 活跃）、
+  **medium/master 0/0**（禁用休息，全速）。缺字段/未知字段/单边为 0/`work+rest` 溢出报错。
+- 语义：周期从 Bot **首次收到观察的 tick** 起算（开局不睡）；`pos=(tick-cycle_start)%(work+rest)`，
+  `pos>=work` 为休息；休息期间 `on_observation` 直接返回空（不发指令、不推进 `seq`、不处理内部状态）；
+  引擎内已入队生产、采矿与既有移动/攻击照常推进。`work=rest=0` 永不休息。
+- `official` 入口默认读取 `data/ai/levels.toml`，新增 `--ai-config <path>` 覆盖；缺失/非法配置
+  启动失败并打印路径错误；日志新增「节奏配置 …: 工作 X tick / 休息 Y tick」。
+- 内置默认配置与 `data/ai/levels.toml` 由单测 `ai_levels_config_parses_and_default_matches_file` /
+  `ai_levels_config_default_matches_file` 锁住一致；`OfficialBot::with_rhythm` 供测试注入。
+- README §7.4/§7.5 与模块注释同步（新手不再囤兵添油，改为休息节奏降难度）。
+
+**测试/验证**：
+- `cargo test --workspace` 全绿（含 64 个 official lib 单测 + 3 个 main 单测 + 2 个集成）。
+  新增单测：`ai_levels_config_parses_and_default_matches_file`、`ai_levels_config_rejects_invalid`、
+  `rhythm_rest_window_boundaries`、`rest_rhythm_suppresses_all_commands_then_resumes`、
+  `rhythm_disabled_never_rests`、`rookie_pushes_all_army_without_hoarding`；
+  `rookie_level_identity_and_economy` 更新为校验默认节奏值。
+- `golden_hash`：两个含 weak 的场景摘要因弱档默认休息节奏（调优后 150/50）世界演进有意变化，已重录
+  `duel_64_official_weak_vs_weak_seed1_3000=94090cd6…ae8e`、
+  `duel_64_official_master_vs_weak_seed2_3000=a2b33f98…acdc`；medium/ffa/synthetic 未变。
+  放置扩圈/取消单测夹具 `pending_refinery_bot` 显式禁用节奏（语义与节奏无关，避免休息窗口吞 tick）。
+- `cargo build --release --workspace` 成功。
+- `run_multi_matches.py --speed 20 --no-build` 冒烟（`out/analysis/rest_smoke/`）：
+  rookie(seat0) vs weak(seat1) seeds 1/2 均 weak 胜（3917/4314 tick）；
+  weak(seat0) vs rookie(seat1) seeds 3/4 均 weak 胜（5153/5157 tick）；
+  weak 镜像 seeds 5/6 正常终局（6925/7252 tick），无超时/异常。解析 `rw_1/match.ndjson`：
+  新手共 12 次 Attack，首条 `Attack { units: [19, 22] }` 后随新兵增加
+  `[19, 22, 24]`、`[19, 22, 24, 26]`…（全军推进，不再留家）。
+- 缺失配置冒烟：`official --ai-config /nonexistent/levels.toml` 退出码 1 并打印清晰错误。
+- 注意：休息期间 `record_incoming_damage` / 守家威胁刷新也暂停，醒来后按当前观察重新评估
+  （掉血对比上次观察，仍能触发守家防御）。
+
+**观感调优（2026-12-16 晚）**：用户对局 `out/matches/1797425862-seed224195.ndjson` 反馈
+前期慢、1–2 分钟后突然很快。日志确认长周期（新手 600/900）导致：253 tick 开造精炼厂后
+进入 600–1500 休息，pending 拖到 1500 才放置；1502 起集中下兵营/连出步兵/发 Attack，
+车厂又在 2100–3000 休息后 3000 才放置 → 长停顿 + 醒来爆发。已改为同活跃占比的短周期：
+新手 100/150（5s/7.5s）、弱 150/50（7.5s/2.5s），改 `data/ai/levels.toml` 与默认值/单测
+（`pending_refinery_bot` 夹具禁用节奏）；弱档 golden hash 再次重录，`cargo test --workspace`
+全绿（`out/ws_test.log`）。冒烟 `out/analysis/rest_short/`：rookie vs weak 双向各 2 局弱档全胜
+（3570/3570、4820/4821 tick），weak 镜像 2 局正常终局（6298/5798 tick），无超时；
+`rw_1` 新手首条命令 250 tick（12.5s），最大纯休息间隔 7.5s，不再出现 45s 冻结。未动逻辑与版本。

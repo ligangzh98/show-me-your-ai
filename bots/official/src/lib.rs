@@ -52,7 +52,7 @@ use items::*;
 /// 目标选择 / 出兵节奏**，不碰引擎、不额外读状态——公平性红线不破。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiLevel {
-    /// 新手：更晚出兵、添油进攻（仍正常造 2 台矿车与步兵/坦克交替）——给真人留出学习空间。
+    /// 新手：更低推线阈值 + 更高工作/休息占比（仍正常造 2 台矿车与步兵/坦克交替）——给真人留出学习空间。
     Rookie,
     Weak,
     Medium,
@@ -93,7 +93,7 @@ impl AiLevel {
     /// 弱/中/大师共享核心建造序：两座电厂（在车厂耗电落地前补第二座）、精炼、兵营、
     /// 车厂、第三座冗余电厂；**新手**只用两座电厂。难度差异不靠“多盖房子拖死自己”，
     /// 而是：矿车数量（2/2/3/4）、推线阈值（2/3/4/4）、是否优先打敌方作战单位，
-    /// 以及新手的 4 分钟首波延迟 + 每波最多 2 个添油。
+    /// 以及各档可配置的工作/休息节奏（`data/ai/levels.toml`，见 [`AiRhythm`]）。
     fn build_order(self) -> &'static [(ItemId, u64)] {
         // 新手：两座电厂就够（精炼 60 + 兵营 30 + 车厂 60 = 150 ≤ 200），
         // 不建第三座冗余电厂。
@@ -144,22 +144,6 @@ impl AiLevel {
         matches!(self, AiLevel::Medium | AiLevel::Master)
     }
 
-    /// 新手：首波延迟 tick（4 分钟），之前只在家防守。
-    fn first_push_tick(self) -> u64 {
-        match self {
-            AiLevel::Rookie => 4_800,
-            _ => 0,
-        }
-    }
-
-    /// 新手：每波最多派几个单位（添油）；其它档不限。
-    fn wave_size(self) -> usize {
-        match self {
-            AiLevel::Rookie => 2,
-            _ => usize::MAX,
-        }
-    }
-
     /// 守家防御建筑上限：新手/弱 1 座，中/大师 2 座（每种各 1）。
     fn defense_cap(self) -> u64 {
         match self {
@@ -167,14 +151,101 @@ impl AiLevel {
             AiLevel::Medium | AiLevel::Master => 2,
         }
     }
+}
 
-    /// 新手：两波之间的间隔 tick（45 秒）；其它档 0。
-    fn wave_interval(self) -> u64 {
-        match self {
-            AiLevel::Rookie => 900,
-            _ => 0,
+/// 单档官方 AI 的工作/休息节奏（配置来自 `data/ai/levels.toml`）。
+///
+/// 周期从 Bot 首次收到观察的 tick 起算：连续工作 `work_ticks` 后进入
+/// `rest_ticks` 休息窗口，窗口内 `on_observation` 不产出任何指令；随后循环。
+/// `work_ticks` 与 `rest_ticks` 同时为 0 表示禁用休息（全速工作）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiRhythm {
+    /// 连续工作时长（tick；0 与 rest_ticks=0 一起表示禁用）。
+    pub work_ticks: u64,
+    /// 每轮工作后的休息时长（tick；休息期间 Bot 不发任何指令）。
+    pub rest_ticks: u64,
+}
+
+impl AiRhythm {
+    /// 禁用休息：任意 tick 都处于工作状态。
+    pub const fn disabled() -> Self {
+        AiRhythm { work_ticks: 0, rest_ticks: 0 }
+    }
+
+    /// 给定周期起点，`tick` 是否落在休息窗口 `[work, work + rest)` 内。
+    pub fn is_resting(&self, tick: u64, cycle_start: u64) -> bool {
+        if self.work_ticks == 0 || self.rest_ticks == 0 {
+            return false;
+        }
+        let period = self.work_ticks.saturating_add(self.rest_ticks);
+        let pos = tick.saturating_sub(cycle_start) % period;
+        pos >= self.work_ticks
+    }
+}
+
+/// 四档官方 AI 的节奏配置（`data/ai/levels.toml` 的解析结果）。
+///
+/// 默认值与仓库内的 `data/ai/levels.toml` 一致（测试锁住），供测试/引擎内驱动
+/// 不读文件直接构造；`official` 进程入口默认从文件加载并支持 `--ai-config` 覆盖。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiLevelsConfig {
+    pub rookie: AiRhythm,
+    pub weak: AiRhythm,
+    pub medium: AiRhythm,
+    pub master: AiRhythm,
+}
+
+impl Default for AiLevelsConfig {
+    fn default() -> Self {
+        AiLevelsConfig {
+            rookie: AiRhythm { work_ticks: 100, rest_ticks: 150 },
+            weak: AiRhythm { work_ticks: 150, rest_ticks: 50 },
+            medium: AiRhythm::disabled(),
+            master: AiRhythm::disabled(),
         }
     }
+}
+
+impl AiLevelsConfig {
+    /// 解析并校验 TOML 配置：四档必填、拒绝未知字段，且每档
+    /// `work_ticks`/`rest_ticks` 必须同时为 0 或同时 > 0，`work + rest` 不溢出。
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        let cfg: AiLevelsConfig =
+            toml::from_str(text).map_err(|e| format!("解析 AI 节奏配置失败: {e}"))?;
+        for (name, r) in [
+            ("rookie", cfg.rookie),
+            ("weak", cfg.weak),
+            ("medium", cfg.medium),
+            ("master", cfg.master),
+        ] {
+            cfg_validate_rhythm(name, r)?;
+        }
+        Ok(cfg)
+    }
+
+    /// 取指定难度档的节奏配置。
+    pub fn get(&self, level: AiLevel) -> AiRhythm {
+        match level {
+            AiLevel::Rookie => self.rookie,
+            AiLevel::Weak => self.weak,
+            AiLevel::Medium => self.medium,
+            AiLevel::Master => self.master,
+        }
+    }
+}
+
+fn cfg_validate_rhythm(name: &str, r: AiRhythm) -> Result<(), String> {
+    if (r.work_ticks == 0) != (r.rest_ticks == 0) {
+        return Err(format!(
+            "AI 节奏配置 [{name}]: work_ticks 与 rest_ticks 必须同时为 0（禁用）或同时大于 0"
+        ));
+    }
+    if r.work_ticks.checked_add(r.rest_ticks).is_none() {
+        return Err(format!("AI 节奏配置 [{name}]: work_ticks + rest_ticks 溢出 u64"));
+    }
+    Ok(())
 }
 
 /// `Build` 探测间隔（tick）：发令后资金未按价扣除（前置未就绪/资金不足被拒）
@@ -367,8 +438,10 @@ pub struct OfficialBot {
     /// A2：可走/可建层（main.rs 注入；测试夹具默认 None）。
     walk_mask: Option<Vec<u8>>,
     build_mask: Option<Vec<u8>>,
-    /// 新手添油：已经派出去过的陆军单位 id（同一单位不重复派）。
-    sent_wave: std::collections::BTreeSet<EntityId>,
+    /// 工作/休息节奏：休息窗口内停发全部指令。
+    rhythm: AiRhythm,
+    /// 节奏周期起点（首次收到观察的 tick；保证开局立即正常工作）。
+    cycle_start: Option<u64>,
     /// 最后一次见到的敌方格位（无敌可见时的推进退路；第一版全图可见少走）。
     last_enemy: Option<(i32, i32)>,
     /// 主对手顺序（按 slot 轮转的确定性排列；开局构建一次）。
@@ -420,9 +493,12 @@ impl OfficialBot {
         map_h: u32,
         rules: BotRules,
     ) -> OfficialBot {
+        let rhythm = AiLevelsConfig::default().get(level);
         OfficialBot {
             player,
             level,
+            rhythm,
+            cycle_start: None,
             map_w,
             map_h,
             seq: 0,
@@ -449,7 +525,6 @@ impl OfficialBot {
             push_army_len: 0,
             walk_mask: None,
             build_mask: None,
-            sent_wave: std::collections::BTreeSet::new(),
             last_enemy: None,
             primary_order: Vec::new(),
             primary: None,
@@ -534,10 +609,22 @@ impl OfficialBot {
         self
     }
 
+    /// 注入本档工作/休息节奏（`main.rs` 读 `data/ai/levels.toml` 后传入；测试可自定义）。
+    pub fn with_rhythm(mut self, rhythm: AiRhythm) -> Self {
+        self.rhythm = rhythm;
+        self.cycle_start = None;
+        self
+    }
+
     /// 收一帧观察，产出本 tick 要发的指令（可多条；`seq` 严格递增）。
     pub fn on_observation(&mut self, obs: &Observation) -> Vec<PlayerCommand> {
         // 已出局（多席位模式）：不再发指令（引擎也会忽略，双保险）。
         if !obs.alive_players.is_empty() && !obs.alive_players.contains(&self.player) {
+            return Vec::new();
+        }
+        // 工作/休息周期：周期从首次收到观察的 tick 起算；休息窗口内完全不发指令。
+        let cycle_start = *self.cycle_start.get_or_insert(obs.tick);
+        if self.rhythm.is_resting(obs.tick, cycle_start) {
             return Vec::new();
         }
         self.record_incoming_damage(obs);
@@ -1277,12 +1364,9 @@ impl OfficialBot {
     }
 
     /// 推进：攒队后向**观察到的**最近敌方实体 `Attack`（交战系统自行追击开火）；
-    /// 目标死亡/队容变化才重发（刷新间隔兜底）。
+    /// 目标死亡/队容变化才重发（刷新间隔兜底）。四档共用（新手靠更高休息占比 /
+    /// 低推线阈值 / 不扩建等变弱，不再囤兵添油）。
     fn tick_push(&mut self, obs: &Observation, counts: &Counts, out: &mut Vec<PlayerCommand>) {
-        if self.level == AiLevel::Rookie {
-            self.tick_push_rookie(obs, out);
-            return;
-        }
         let army: Vec<EntityId> = obs
             .entities
             .iter()
@@ -1364,65 +1448,6 @@ impl OfficialBot {
                 }
             }
         }
-    }
-
-    /// 新手添油：首波延迟 4 分钟；之后每 45 秒派最多 2 个**尚未派出过**的陆军，
-    /// 不再全体压上。目标选择沿用弱版（主对手最近的实体）。
-    fn tick_push_rookie(&mut self, obs: &Observation, out: &mut Vec<PlayerCommand>) {
-        if obs.tick < self.level.first_push_tick() {
-            return;
-        }
-        if obs.tick < self.next_push {
-            return;
-        }
-        // 先推进波次计时：即使本波没兵/没目标，也要等下一个间隔再试。
-        self.next_push = obs.tick + self.level.wave_interval();
-        let mut army: Vec<EntityId> = obs
-            .entities
-            .iter()
-            .filter(|e| e.owner == self.player && (e.kind == INFANTRY || e.kind == VEHICLE))
-            .map(|e| e.id)
-            .collect();
-        army.sort_unstable();
-        if army.len() < self.push_threshold(obs) {
-            return;
-        }
-        let wave: Vec<EntityId> = army
-            .into_iter()
-            .filter(|id| !self.sent_wave.contains(id))
-            .take(self.level.wave_size())
-            .collect();
-        if wave.is_empty() {
-            return;
-        }
-        if self.primary_order.is_empty() {
-            self.primary_order = enemy_primary_order(obs, self.player);
-        }
-        self.refresh_primary(obs);
-        let Some(primary) = self.primary else {
-            return;
-        };
-        let anchor = self.last_enemy.unwrap_or_else(|| self.base_anchor(obs));
-        let target = obs
-            .entities
-            .iter()
-            .filter(|e| e.owner == primary && is_enemy(obs, self.player, e.owner))
-            .min_by_key(|e| {
-                (e.pos_x - i64::from(anchor.0) * COORD_SCALE).abs()
-                    + (e.pos_y - i64::from(anchor.1) * COORD_SCALE).abs()
-            })
-            .map(|e| (e.id, grid_of(e)));
-        let Some((target_id, cell)) = target else {
-            return;
-        };
-        self.last_enemy = Some(cell);
-        for id in &wave {
-            self.sent_wave.insert(*id);
-        }
-        out.push(self.cmd(
-            obs.tick,
-            CommandKind::Attack { units: wave, target: target_id },
-        ));
     }
 
     /// 基地锚点格（己方建造厂；无则首个己方实体）：放置格序列环绕它生成。
@@ -2302,9 +2327,89 @@ mod tests {
         assert_eq!(AiLevel::Rookie.miner_target(), 2);
         assert_eq!(AiLevel::Rookie.push_min(), 2);
         assert!(!AiLevel::Rookie.prefer_units());
-        assert_eq!(AiLevel::Rookie.first_push_tick(), 4_800);
-        assert_eq!(AiLevel::Rookie.wave_size(), 2);
-        assert_eq!(AiLevel::Rookie.wave_interval(), 900);
+        let cfg = AiLevelsConfig::default();
+        assert_eq!(cfg.get(AiLevel::Rookie), AiRhythm { work_ticks: 100, rest_ticks: 150 });
+        assert_eq!(cfg.get(AiLevel::Weak), AiRhythm { work_ticks: 150, rest_ticks: 50 });
+        assert_eq!(cfg.get(AiLevel::Medium), AiRhythm::disabled());
+        assert_eq!(cfg.get(AiLevel::Master), AiRhythm::disabled());
+    }
+
+    #[test]
+    fn ai_levels_config_parses_and_default_matches_file() {
+        let cfg = AiLevelsConfig::from_toml(include_str!("../../../data/ai/levels.toml"))
+            .expect("levels.toml 应可解析");
+        assert_eq!(cfg, AiLevelsConfig::default());
+    }
+
+    #[test]
+    fn ai_levels_config_rejects_invalid() {
+        assert!(AiLevelsConfig::from_toml("").is_err(), "缺档位应报错");
+        let bad_unknown = include_str!("../../../data/ai/levels.toml")
+            .replace("work_ticks = 100", "bogus = 100");
+        assert!(AiLevelsConfig::from_toml(&bad_unknown).is_err(), "未知字段应报错");
+        let bad_partial = include_str!("../../../data/ai/levels.toml").replace(
+            "work_ticks = 100\nrest_ticks = 150",
+            "work_ticks = 100\nrest_ticks = 0",
+        );
+        assert!(AiLevelsConfig::from_toml(&bad_partial).is_err(), "单边为 0 应报错");
+    }
+
+    #[test]
+    fn rhythm_rest_window_boundaries() {
+        let r = AiRhythm { work_ticks: 100, rest_ticks: 50 };
+        assert!(!r.is_resting(1000, 1000));
+        assert!(!r.is_resting(1099, 1000));
+        assert!(r.is_resting(1100, 1000));
+        assert!(r.is_resting(1149, 1000));
+        assert!(!r.is_resting(1150, 1000));
+        assert!(!AiRhythm::disabled().is_resting(1_000_000, 0));
+    }
+
+    #[test]
+    fn rest_rhythm_suppresses_all_commands_then_resumes() {
+        let entities = vec![
+            ev(0, 0, CONYARD, 10, 10),
+            ev(1, 0, BARRACKS, 12, 10),
+            ev(2, 0, WAR_FACTORY, 14, 10),
+            ev(3, 0, MINER, 10, 12),
+            ev(4, 0, MINER, 10, 13),
+            ev(10, 0, INFANTRY, 11, 11),
+            ev(11, 0, INFANTRY, 11, 12),
+            ev(12, 0, INFANTRY, 11, 13),
+            ev(99, 1, CONYARD, 30, 30),
+        ];
+        let mut bot = OfficialBot::with_level(0, AiLevel::Rookie)
+            .with_rhythm(AiRhythm { work_ticks: 100, rest_ticks: 50 });
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs_at(10, entities.clone(), 5_000));
+        assert!(cmds.iter().any(|c| matches!(c.kind, CommandKind::Attack { .. })),
+            "工作窗口内应正常发令：{cmds:?}");
+        let seq_before = bot.seq;
+        for tick in [110, 149] {
+            let cmds = bot.on_observation(&obs_at(tick, entities.clone(), 5_000));
+            assert!(cmds.is_empty(), "休息期间不得发任何指令 tick={tick}：{cmds:?}");
+            assert_eq!(bot.seq, seq_before, "休息期间 seq 不得推进");
+        }
+        let cmds = bot.on_observation(&obs_at(160, entities.clone(), 5_000));
+        assert!(!cmds.is_empty(), "休息结束应恢复发令：{cmds:?}");
+        let cmds = bot.on_observation(&obs_at(260, entities.clone(), 5_000));
+        assert!(cmds.is_empty(), "下一周期应再次休息：{cmds:?}");
+    }
+
+    #[test]
+    fn rhythm_disabled_never_rests() {
+        let entities = vec![
+            ev(0, 0, CONYARD, 10, 10),
+            ev(10, 0, INFANTRY, 11, 11),
+            ev(11, 0, INFANTRY, 11, 12),
+            ev(12, 0, INFANTRY, 11, 13),
+            ev(99, 1, CONYARD, 30, 30),
+        ];
+        let mut bot = OfficialBot::with_level(0, AiLevel::Weak).with_rhythm(AiRhythm::disabled());
+        bot.stage = bot.level.build_order().len();
+        let cmds = bot.on_observation(&obs_at(1_000_000, entities, 5_000));
+        assert!(cmds.iter().any(|c| matches!(c.kind, CommandKind::Attack { .. })),
+            "禁用休息时任意 tick 都应正常发令：{cmds:?}");
     }
 
     #[test]
@@ -2411,10 +2516,10 @@ mod tests {
         );
     }
 
-    /// 新手添油：4 分钟前不主动进攻；之后每 45 秒派最多 2 个**未派出过**的单位。
+    /// 新手不再囤兵：达标即全部陆军出击，新增单位后补发 Attack。
     #[test]
-    fn rookie_waits_then_trickles_two_units_per_wave() {
-        let entities = vec![
+    fn rookie_pushes_all_army_without_hoarding() {
+        let mut entities = vec![
             ev(0, 0, CONYARD, 10, 10),
             ev(1, 0, BARRACKS, 12, 10),
             ev(2, 0, WAR_FACTORY, 14, 10),
@@ -2435,21 +2540,17 @@ mod tests {
         let mut bot = OfficialBot::with_level(0, AiLevel::Rookie);
         bot.stage = bot.level.build_order().len();
 
-        let cmds = bot.on_observation(&obs_at(1000, entities.clone(), 5_000));
-        assert!(attacks(&cmds).is_empty(), "4 分钟前不主动进攻：{cmds:?}");
-
-        let cmds = bot.on_observation(&obs_at(4_800, entities.clone(), 5_000));
+        let cmds = bot.on_observation(&obs_at(0, entities.clone(), 5_000));
         let a = attacks(&cmds);
-        assert_eq!(a.len(), 1, "首波一条 Attack：{cmds:?}");
-        assert_eq!(a[0], (vec![10, 11], 99), "首波派最低 id 的 2 个");
+        assert_eq!(a.len(), 1, "达标首帧即发 Attack：{cmds:?}");
+        assert_eq!(a[0], (vec![10, 11, 12, 13], 99), "应带上全部陆军");
 
-        let cmds = bot.on_observation(&obs_at(4_890, entities.clone(), 5_000));
-        assert!(attacks(&cmds).is_empty(), "波间隔内不重复派：{cmds:?}");
-
-        let cmds = bot.on_observation(&obs_at(5_700, entities.clone(), 5_000));
+        // 新增一个单位 → 队容变化 → 补发 Attack，且包含新单位。
+        entities.push(ev(14, 0, VEHICLE, 11, 15));
+        let cmds = bot.on_observation(&obs_at(20, entities, 5_000));
         let a = attacks(&cmds);
-        assert_eq!(a.len(), 1, "第二波一条 Attack：{cmds:?}");
-        assert_eq!(a[0], (vec![12, 13], 99), "第二波派下一批 2 个，不重复 10/11");
+        assert_eq!(a.len(), 1, "队容变化应补发 Attack：{cmds:?}");
+        assert_eq!(a[0], (vec![10, 11, 12, 13, 14], 99), "新兵也应加入推进");
     }
 
     /// 新手不扩建、低电不自动补电厂。
@@ -2718,7 +2819,9 @@ mod tests {
     }
 
     fn pending_refinery_bot() -> (OfficialBot, Observation) {
-        let mut bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64);
+        // 放置重试/扩圈语义与工作休息节奏无关：夹具禁用节奏，避免休息窗口吞掉循环里的 tick。
+        let mut bot = OfficialBot::with_level_and_map(0, AiLevel::Weak, 64, 64)
+            .with_rhythm(AiRhythm::disabled());
         bot.stage = 1;
         bot.st = BuildStage {
             sent_at: Some(0),

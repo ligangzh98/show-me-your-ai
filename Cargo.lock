@@ -419,7 +419,9 @@ dependencies = [
  "bot_sdk",
  "engine",
  "protocol",
+ "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]

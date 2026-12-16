@@ -1,7 +1,7 @@
 //! 官方 Bot 入口（**进程外、真实 TCP 公开协议**）：连接 → 握手逐字段校验 →
 //! 收 [`Observation`] → [`OfficialBot`] 大脑 → 发 [`PlayerCommand`]。
 //!
-//! 用法：`official --addr <host:port> --slot <u8> --map <map.toml> [--level rookie|weak|medium|master]`
+//! 用法：`official --addr <host:port> --slot <u8> --map <map.toml> [--level rookie|weak|medium|master] [--ai-config data/ai/levels.toml]`
 //!
 //! 公平性红线（设计反目标「官方在引擎内开挂」）：本入口与第三方 Bot 走
 //! **同一条** [`bot_sdk::connect`] 公开协议（NDJSON + 握手），`engine` 只用于
@@ -18,10 +18,13 @@ use bot_sdk::{connect, BotError, Connection};
 use engine::{load_data, ENGINE_VERSION};
 use protocol::{Handshake, PlayerCommand, Role, COORD_SCALE, HP_SCALE, MONEY_SCALE};
 
-use official::{AiLevel, BotItem, BotRules, OfficialBot};
+use official::{AiLevel, AiLevelsConfig, BotItem, BotRules, OfficialBot};
+
+/// 默认节奏配置文件（相对工作目录；启动器/脚本约定在仓库根目录运行）。
+const DEFAULT_AI_CONFIG_PATH: &str = "data/ai/levels.toml";
 
 fn usage() -> &'static str {
-    "用法: official --addr <host:port> --slot <u8> --map <map.toml> [--level rookie|weak|medium|master]"
+    "用法: official --addr <host:port> --slot <u8> --map <map.toml> [--level rookie|weak|medium|master] [--ai-config data/ai/levels.toml]"
 }
 
 fn main() -> ExitCode {
@@ -29,6 +32,7 @@ fn main() -> ExitCode {
     let mut addr: Option<String> = None;
     let mut slot: Option<u8> = None;
     let mut map_path: Option<PathBuf> = None;
+    let mut ai_config_path: Option<PathBuf> = None;
     let mut level = AiLevel::Weak;
     let mut teams_csv: Option<String> = None;
 
@@ -46,6 +50,7 @@ fn main() -> ExitCode {
             }
             ("--map", Some(v)) => map_path = Some(PathBuf::from(v)),
             ("--teams", Some(v)) => teams_csv = Some(v),
+            ("--ai-config", Some(v)) => ai_config_path = Some(PathBuf::from(v)),
             ("--level", Some(v)) => match AiLevel::parse(&v) {
                 Some(l) => level = l,
                 None => return fail(&format!("--level 需要 rookie|weak|medium|master: {v}")),
@@ -57,6 +62,22 @@ fn main() -> ExitCode {
     let (Some(addr), Some(slot), Some(map_path)) = (addr, slot, map_path) else {
         return fail(usage());
     };
+    let ai_config_path =
+        ai_config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_AI_CONFIG_PATH));
+    let ai_text = match std::fs::read_to_string(&ai_config_path) {
+        Ok(t) => t,
+        Err(e) => {
+            return fail(&format!(
+                "读取 AI 节奏配置失败 {}: {e}（可用 --ai-config 指定路径）",
+                ai_config_path.display()
+            ))
+        }
+    };
+    let ai_levels = match AiLevelsConfig::from_toml(&ai_text) {
+        Ok(c) => c,
+        Err(e) => return fail(&format!("{}: {e}", ai_config_path.display())),
+    };
+    let rhythm = ai_levels.get(level);
 
     // 握手元数据取自同一份数据表（换算常量随协议契约；哈希随内容）——
     // 与宿主不一致会被 verify_handshake 拒连，这是预期行为。
@@ -97,10 +118,17 @@ fn main() -> ExitCode {
     eprintln!("[official] 席位 {slot} 已连接 {addr}（握手逐字段校验通过）");
 
     eprintln!("[official] 难度 {}", level.id());
+    eprintln!(
+        "[official] 节奏配置 {}: 工作 {} tick / 休息 {} tick",
+        ai_config_path.display(),
+        rhythm.work_ticks,
+        rhythm.rest_ticks
+    );
     let bot_rules = bot_rules_from_engine(&rules);
     let map_w = map.w;
     let map_h = map.h;
     let mut bot = OfficialBot::with_level_map_and_rules(slot, level, map_w, map_h, bot_rules)
+        .with_rhythm(rhythm)
         .with_map_layers(map.walk, map.build);
     loop {
         match conn.recv_obs() {
@@ -207,6 +235,14 @@ mod tests {
         let text = include_str!("../../../data/factions/first.toml");
         let rules = engine::Ruleset::from_toml(text).expect("first.toml");
         assert_eq!(bot_rules_from_engine(&rules), BotRules::first_faction_default());
+    }
+
+    #[test]
+    fn ai_levels_config_default_matches_file() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/ai/levels.toml");
+        let text = std::fs::read_to_string(path).expect("data/ai/levels.toml 应存在");
+        let cfg = official::AiLevelsConfig::from_toml(&text).expect("levels.toml 应可解析");
+        assert_eq!(cfg, official::AiLevelsConfig::default());
     }
 
     /// A16：3 条同帧指令只触发一次批量写（mock 写端计数）。
