@@ -1060,3 +1060,17 @@ bunker `67×50`（origin 34,38）、anti_tank_turret `54×62`（origin 27,52）�
 - 测试：`test_hit_moving_unit_keeps_move_order`、`test_hit_stopped_unit_does_not_chase`、
   `test_hit_unit_with_explicit_attack_keeps_target`、`test_player_attack_order_overrides_auto_retaliation`；
   golden hash 更新；`cargo test --workspace` 全绿。
+
+**50 轮跨级 AI 对战 QA（2026-12-16，engine 0.40.0）**：
+- 设计：5 组跨级对抗 × 10 seed（每组正反座位各 5 局），产物 `out/analysis/qa50/` 与修复后复跑 `out/analysis/qa50_fix/`。
+- 发现异常 1（已修）：`pick_defense_item` 原先在首选已建后会无脑补另一种防御，导致 medium/master
+  在纯步兵威胁下也浪费 900 造/重建反坦克炮塔，弱档 seat0 反而 5:0 击败 medium seat1。
+  改为**只造当前威胁里实际存在兵种对应的防御**（无载具威胁不造炮塔；无步兵威胁不造碉堡；
+  两者都有才按占优优先补齐上限；仅掉血无构成信息时默认碉堡）。补单测
+  `threat_defense_only_builds_matching_composition`；复跑 medium(seat1) vs weak(seat0) 转为 medium 5:0 胜。
+- 发现异常 2（未改设计，待决策）：master 仍 5:0 负于 weak/medium 的 seat0；复跑 50 局显示
+  seat0 在 weak/medium/master 跨级对局几乎全胜（rookie 仍稳定输）。实验去掉 master 第 4 台矿车
+  目标后 master(seat1) 能胜 weak，但 master 行为与 medium 相同后仍负于 medium(seat0)——即
+  seat0 寻路/战斗座位偏差（handoff §19）叠加 master 4 矿车/扩张投资在长局中拖累部队；
+  属于难度设计 + 已知座位公平性债务，不在 QA 中擅自改平衡。
+- 所有 50 局 status=ok 正常击溃，无超时/崩溃/负资金/越界/矿量回升。

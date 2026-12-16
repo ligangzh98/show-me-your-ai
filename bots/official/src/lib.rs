@@ -600,25 +600,32 @@ impl OfficialBot {
         }
     }
 
-    /// 按来袭兵种选克制防御：载具多于步兵 → 反坦克炮塔，否则机枪碉堡；
-    /// 首选已建则尝试另一种；总数达等级上限 → None（每种最多 1 座）。
+    /// 按来袭兵种选克制防御：只造**当前威胁里实际存在**的兵种对应的防御；
+    /// 无载具威胁不浪费钱造反坦克炮塔，无步兵威胁不造碉堡；两者都有且都未建时
+    /// 先造数量占优的一类（平手先碉堡）。总数达等级上限或对应防御已建 → None。
+    /// 仅收到掉血但看不到来袭单位（构成未知 0/0）时退回机枪碉堡。
     fn pick_defense_item(&self, counts: &Counts, threat: &DefenseThreat) -> Option<ItemId> {
         if counts.get(BUNKER) + counts.get(ANTI_TANK_TURRET) >= self.level.defense_cap() {
             return None;
         }
-        let prefer_at = threat.vehicles > threat.infantry;
-        let (first, second) = if prefer_at {
-            (ANTI_TANK_TURRET, BUNKER)
-        } else {
-            (BUNKER, ANTI_TANK_TURRET)
-        };
-        if counts.get(first) == 0 {
-            Some(first)
-        } else if counts.get(second) == 0 {
-            Some(second)
-        } else {
-            None
+        let want_bunker = threat.infantry > 0;
+        let want_at = threat.vehicles > 0;
+        let has_bunker = counts.get(BUNKER) > 0;
+        let has_at = counts.get(ANTI_TANK_TURRET) > 0;
+        if !want_bunker && !want_at {
+            return if has_bunker { None } else { Some(BUNKER) };
         }
+        let prefer_at = threat.vehicles > threat.infantry;
+        if want_at && !has_at && (prefer_at || !want_bunker) {
+            return Some(ANTI_TANK_TURRET);
+        }
+        if want_bunker && !has_bunker {
+            return Some(BUNKER);
+        }
+        if want_at && !has_at {
+            return Some(ANTI_TANK_TURRET);
+        }
+        None
     }
 
     /// 建造链：探测 `Build`（资金按价扣除确认）→ 到点环绕基地试 `Place`
@@ -3232,6 +3239,30 @@ mod tests {
         // 碉堡被毁后（计数归零）可重建。
         let c = bot.on_observation(&make_obs(800, vec![cy(), ev(11, 1, VEHICLE, 16, 10)], vec![], false));
         assert!(c.iter().any(|x| matches!(x.kind, CommandKind::Build { item } if item == ANTI_TANK)), "被毁后按新威胁重建反坦克炮塔：{c:?}");
+    }
+
+    #[test]
+    fn threat_defense_only_builds_matching_composition() {
+        let bot = finished_bot(AiLevel::Master);
+        let cy = conyard_at(0, 0, 10, 10);
+        // 只有步兵威胁：已有碉堡 → 不浪费钱补反坦克炮塔。
+        let counts = own_counts(
+            &obs_at(0, vec![cy.clone(), ev(20, 0, BUNKER, 14, 10)], 5000),
+            0,
+        );
+        let inf_only = DefenseThreat { infantry: 3, vehicles: 0, dir: (1, 0) };
+        assert_eq!(bot.pick_defense_item(&counts, &inf_only), None, "纯步兵威胁不造反坦克炮塔");
+        // 只有载具威胁且无对应防御 → 造反坦克炮塔。
+        let counts = own_counts(&obs_at(0, vec![cy.clone()], 5000), 0);
+        let veh_only = DefenseThreat { infantry: 0, vehicles: 2, dir: (1, 0) };
+        assert_eq!(bot.pick_defense_item(&counts, &veh_only), Some(ANTI_TANK_TURRET));
+        // 已有炮塔但步兵威胁出现 → 补碉堡；相应防御已建则 None。
+        let counts = own_counts(
+            &obs_at(0, vec![cy, ev(21, 0, ANTI_TANK_TURRET, 14, 10)], 5000),
+            0,
+        );
+        let mixed = DefenseThreat { infantry: 2, vehicles: 2, dir: (1, 0) };
+        assert_eq!(bot.pick_defense_item(&counts, &mixed), Some(BUNKER));
     }
 
     #[test]
