@@ -218,6 +218,21 @@ impl BuildStage {
     }
 }
 
+/// 已发出但尚未在观察面确认的扣款类指令（Build/Train）：
+/// 线上 Bot 可能基于尚未反映该指令的旧观察继续决策；若不做本地记账，
+/// 同一笔钱会被建筑队列与单位队列重复承诺，导致矿车/建筑双双卡在 0 资金。
+#[derive(Debug)]
+struct PendingSpend {
+    item: ItemId,
+    category: ProductionCategory,
+    cost: i64,
+    sent_tick: u64,
+    base_count: u64,
+}
+
+/// 未确认扣款的最长保留 tick（超过视为指令被拒/丢失，释放预留）。
+const SPEND_CONFIRM_TIMEOUT: u64 = 100;
+
 /// 官方 AI 大脑（**零 `engine` 依赖**：只看 [`Observation`]、只发 [`PlayerCommand`]）。
 pub struct OfficialBot {
     player: PlayerId,
@@ -261,6 +276,8 @@ pub struct OfficialBot {
     last_own_hp: std::collections::BTreeMap<EntityId, i64>,
     /// R4：最近 300 tick 内敌方席位造成的伤害（(tick, damage) 列表）。
     damage_taken: std::collections::BTreeMap<PlayerId, Vec<(u64, i64)>>,
+    /// 已发出、尚未在观察面确认的扣款（防同一笔资金重复承诺）。
+    pending_spend: Vec<PendingSpend>,
 }
 
 impl OfficialBot {
@@ -325,7 +342,66 @@ impl OfficialBot {
             rules,
             last_own_hp: std::collections::BTreeMap::new(),
             damage_taken: std::collections::BTreeMap::new(),
+            pending_spend: Vec::new(),
         }
+    }
+
+    /// 观察面确认（或超时释放）已发出的扣款类指令。
+    fn reconcile_spends(&mut self, obs: &Observation, counts: &Counts) {
+        self.pending_spend.retain(|p| {
+            if counts.get(p.item) > p.base_count {
+                return false;
+            }
+            if obs
+                .production
+                .iter()
+                .any(|q| q.item == p.item && q.category == p.category)
+            {
+                return false;
+            }
+            if p.category == ProductionCategory::Building
+                && obs.pending_placement.iter().any(|&i| i == p.item)
+            {
+                return false;
+            }
+            obs.tick <= p.sent_tick.saturating_add(SPEND_CONFIRM_TIMEOUT)
+        });
+    }
+
+    /// 可支配资金（扣除已入队未付款 + 已发出未确认的 Build/Train）。
+    fn available_funds(&self, obs: &Observation) -> i64 {
+        let reserved: i64 = self.pending_spend.iter().map(|p| p.cost).sum();
+        free_funds(obs, |id| self.rules.cost(id)).saturating_sub(reserved)
+    }
+
+    fn note_spend(
+        &mut self,
+        obs: &Observation,
+        counts: &Counts,
+        item: ItemId,
+        category: ProductionCategory,
+        cost: i64,
+    ) {
+        self.pending_spend.push(PendingSpend {
+            item,
+            category,
+            cost,
+            sent_tick: obs.tick,
+            base_count: counts.get(item),
+        });
+    }
+
+    /// 前两台矿车保底：车厂已起、矿车队列空闲且钱够时，先让矿车下单，
+    /// 建筑建造让路一帧（否则同一笔资金被建筑与矿车重复承诺）。
+    fn miner_buyable_now(&self, obs: &Observation, counts: &Counts) -> bool {
+        let target = (self.level.miner_target() as u64).min(2);
+        counts.get(MINER) < target
+            && counts.get(WAR_FACTORY) > 0
+            && !obs
+                .production
+                .iter()
+                .any(|q| q.category == ProductionCategory::Vehicle)
+            && self.available_funds(obs) >= self.rules.cost(MINER) + 200
     }
 
     /// 注入地图 walk/build 两层（A2：放置候选预过滤与集结点最近可走格）。
@@ -355,6 +431,7 @@ impl OfficialBot {
         self.apply_retaliation(obs);
         let mut out = Vec::new();
         let counts = own_counts(obs, self.player);
+        self.reconcile_spends(obs, &counts);
         self.tick_deploy(obs, &counts, &mut out);
         self.tick_build(obs, &counts, &mut out);
         self.tick_train(obs, &counts, &mut out);
@@ -476,7 +553,7 @@ impl OfficialBot {
         if matches!(self.level, AiLevel::Weak | AiLevel::Rookie)
             || low_power
             || building_busy
-            || obs.economy.funds < EXPAND_FUNDS
+            || self.available_funds(obs) < EXPAND_FUNDS
             || !obs.production.iter().any(|q| {
                 q.category == ProductionCategory::Infantry
                     || q.category == ProductionCategory::Vehicle
@@ -542,12 +619,21 @@ impl OfficialBot {
                 .entities
                 .iter()
                 .any(|e| e.owner == obs.you && e.kind == CONYARD && e.constructing.is_none());
-        // A1：可支配资金 = 余额 − 已入队条目尚未支付部分。
-        let funds = free_funds(obs, |id| self.rules.cost(id));
+        // A1：可支配资金 = 余额 − 已入队条目尚未支付部分 − 已发出未确认指令。
+        let funds = self.available_funds(obs);
         match (st.sent_at, st.confirmed) {
             (None, _) => {
-                if obs.tick >= st.next_action && has_conyard && funds >= cost {
+                // 这笔建筑花完后就不够买保底矿车时，让矿车先下单；
+                // 两笔都买得起则正常并行推进（守卫防重复承诺）。
+                let starves_miner = self.miner_buyable_now(obs, counts)
+                    && funds.saturating_sub(cost) < self.rules.cost(MINER) + 200;
+                if obs.tick >= st.next_action
+                    && has_conyard
+                    && funds >= cost
+                    && !starves_miner
+                {
                     out.push(self.cmd(obs.tick, CommandKind::Build { item }));
+                    self.note_spend(obs, counts, item, ProductionCategory::Building, cost);
                     st.sent_at = Some(obs.tick);
                     st.next_action = obs.tick + PROBE_EVERY;
                 }
@@ -622,8 +708,8 @@ impl OfficialBot {
         if obs.tick < self.next_train {
             return;
         }
-        // A1：门槛使用可支配资金（扣除队列中未支付部分），避免同一笔钱重复承诺。
-        let funds = free_funds(obs, |id| self.rules.cost(id));
+        // A1：门槛使用可支配资金（扣除队列中未支付部分与已发未确认指令），避免重复承诺。
+        let funds = self.available_funds(obs);
         // 队列非空时不再下单：渐进扣款下排队条目会持续扣钱，弱 AI 若狂点会把资金
         // 排空（队列停滞），连「先出矿车」都做不到——一次只造一个最稳。
         let infantry_busy =
@@ -672,7 +758,13 @@ impl OfficialBot {
         let (first, second) = if want_infantry { (inf, veh) } else { (veh, inf) };
         for (item, cost, ok) in [first, second] {
             if ok && funds >= cost + reserve {
+                let category = if item == INFANTRY {
+                    ProductionCategory::Infantry
+                } else {
+                    ProductionCategory::Vehicle
+                };
                 out.push(self.cmd(obs.tick, CommandKind::Train { item }));
+                self.note_spend(obs, counts, item, category, cost);
                 self.next_train = obs.tick + TRAIN_EVERY;
                 return;
             }
@@ -2506,6 +2598,51 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c.kind, CommandKind::Attack { .. })),
             "矿车队列付不起余款时应带残军压上: {cmds3:?}"
+        );
+    }
+
+    /// 线上 Bot 基于未反映上一帧指令的旧观察继续决策时，不得把同一笔钱
+    /// 同时承诺给建筑与矿车（否则两个队列都卡在 0 资金，整局没有矿车）。
+    #[test]
+    fn pending_spend_guard_prevents_double_commit() {
+        let make_obs = |tick: u64| {
+            obs_at(
+                tick,
+                vec![
+                    conyard_at(0, 0, 10, 10),
+                    ev(1, 0, POWER_PLANT, 14, 10),
+                    ev(2, 0, POWER_PLANT, 16, 10),
+                    ev(3, 0, REFINERY, 12, 14),
+                    ev(4, 0, BARRACKS, 16, 14),
+                    ev(5, 0, WAR_FACTORY, 10, 18),
+                ],
+                1_700,
+            )
+        };
+        let mut bot = OfficialBot::with_level(0, AiLevel::Master);
+        bot.stage = 4; // 下一步：第三座电厂（600）
+        let obs = make_obs(1500);
+        let cmds = bot.on_observation(&obs);
+        assert!(
+            cmds.iter().any(|c| matches!(c.kind, CommandKind::Train { item } if item == MINER)),
+            "钱只够矿车+少量余量时应先下矿车: {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| matches!(c.kind, CommandKind::Build { .. })),
+            "会挤掉保底矿车的建筑应让路一帧: {cmds:?}"
+        );
+        // 下一帧观察尚未反映矿车已入队（仍是 1700 资金）：守卫预留 1400，
+        // 不得再发 600 的 Build。
+        let cmds2 = bot.on_observation(&make_obs(1501));
+        assert!(
+            !cmds2.iter().any(|c| matches!(c.kind, CommandKind::Build { .. })),
+            "未确认扣款前不得重复承诺建筑: {cmds2:?}"
+        );
+        assert!(
+            !cmds2
+                .iter()
+                .any(|c| matches!(c.kind, CommandKind::Train { .. })),
+            "未确认扣款前不得重复下单: {cmds2:?}"
         );
     }
 
