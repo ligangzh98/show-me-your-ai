@@ -1,6 +1,11 @@
 //! 客户端回放控制器：只驱动引擎 `ReplayPlayer` 的时钟与旁观观察帧。
 
-use engine::{EndState, ReplayError, ReplayMatch, ReplayPlayer};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use engine::{ReplayError, ReplayMatch, ReplayPlayer};
 use macroquad::prelude::*;
 use protocol::Observation;
 
@@ -9,37 +14,6 @@ use crate::l10n::{self, Lang};
 
 /// 回放倍速档位（千分比）。
 pub const REPLAY_SPEEDS: [u64; 5] = [500, 1000, 2000, 4000, 8000];
-
-/// 按实时 `dt` 与倍速累计应推进的 tick 数（余数留在 `acc`；不超过 `remaining`）。
-pub fn ticks_to_advance(
-    acc: &mut f64,
-    dt_secs: f64,
-    speed_permille: u64,
-    tick_hz: u32,
-    remaining: u64,
-    playing: bool,
-) -> u64 {
-    if !playing || remaining == 0 {
-        return 0;
-    }
-    let hz = tick_hz.max(1) as f64;
-    let rate = (speed_permille.max(1) as f64) * hz / 1000.0;
-    *acc += dt_secs.max(0.0) * rate;
-    if *acc < 1.0 {
-        return 0;
-    }
-    let mut n = (*acc + 1e-9).floor() as u64;
-    if n >= remaining {
-        n = remaining;
-        *acc = 0.0;
-    } else {
-        *acc -= n as f64;
-        if *acc < 0.0 {
-            *acc = 0.0;
-        }
-    }
-    n
-}
 
 /// 进度条 x 坐标 → 目标 tick（clamp 到 `0..=total_ticks`）。
 pub fn tick_at_timeline_x(x: f32, timeline: (f32, f32, f32, f32), total_ticks: u64) -> u64 {
@@ -150,48 +124,243 @@ pub fn hit_control(layout: &ControlLayout, mouse: (f32, f32)) -> Option<ReplayCo
     None
 }
 
-/// 回放时钟/控制状态（引擎推进全部委托 `ReplayPlayer`）。
-pub struct ReplayUi {
-    player: ReplayPlayer,
-    playing: bool,
-    speed_idx: usize,
-    acc: f64,
-    initialized: bool,
-    drag_preview: Option<u64>,
+/// 后台线程发布给渲染线程的一帧（旧帧可被新帧覆盖）。
+#[derive(Debug)]
+pub struct ReplayFrame {
+    pub obs: Observation,
+    pub seeked: bool,
 }
 
-#[derive(Debug)]
-pub enum ReplayStep {
-    Unchanged,
-    Frame { obs: Observation, seeked: bool },
+enum WorkerCmd {
+    Step(i64),
+    Seek(u64),
+}
+
+struct SharedState {
+    // 控制面（UI 写、worker 读）
+    playing: bool,
+    speed_permille: u64,
+    commands: VecDeque<WorkerCmd>,
+    stop: bool,
+    // worker 发布给 UI 的状态
+    pos: u64,
+    end_note_key: Option<&'static str>,
+    frame: Option<ReplayFrame>,
+    error: Option<String>,
+}
+
+fn replay_end_note_key(p: &ReplayPlayer) -> Option<&'static str> {
+    if p.pos() < p.total_ticks() || p.end_state().is_some() {
+        return None;
+    }
+    if p.eliminated().is_empty() {
+        Some("replay_interrupted")
+    } else {
+        Some("replay_seat_eliminated")
+    }
+}
+
+fn tick_interval(speed_permille: u64, tick_hz: u32) -> Duration {
+    let denom = (speed_permille.max(1) as f64) * (tick_hz.max(1) as f64);
+    Duration::from_secs_f64(1000.0 / denom)
+}
+
+fn publish_frame(
+    shared: &Arc<(Mutex<SharedState>, Condvar)>,
+    p: &ReplayPlayer,
+    frame: ReplayFrame,
+) {
+    let (lock, _cv) = &**shared;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    g.pos = p.pos();
+    g.end_note_key = replay_end_note_key(p);
+    g.frame = Some(frame);
+}
+
+fn fail_replay(shared: &Arc<(Mutex<SharedState>, Condvar)>, err: String) {
+    let (lock, cv) = &**shared;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    g.error = Some(err);
+    g.playing = false;
+    cv.notify_all();
+}
+
+/// 回放在独立线程按真实时钟推进引擎（与 live 宿主同构），渲染线程只消费观察帧，
+/// 避免单 tick 引擎计算卡住渲染帧。
+fn replay_worker(mut player: ReplayPlayer, shared: Arc<(Mutex<SharedState>, Condvar)>) {
+    enum Action {
+        Stop,
+        Paused,
+        WaitPlaying(Duration),
+        Commands(Vec<WorkerCmd>),
+        Tick,
+    }
+    let (lock, cv) = &*shared;
+    let hz = player.tick_hz();
+    let mut next_deadline = Instant::now();
+    let mut last_speed = 0u64;
+    let mut last_playing = false;
+    loop {
+        let action = {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if g.stop {
+                Action::Stop
+            } else if !g.commands.is_empty() {
+                let cmds: Vec<WorkerCmd> = g.commands.drain(..).collect();
+                g.playing = false;
+                Action::Commands(cmds)
+            } else if !g.playing {
+                last_playing = false;
+                Action::Paused
+            } else {
+                let now = Instant::now();
+                if !last_playing || g.speed_permille != last_speed {
+                    last_playing = true;
+                    last_speed = g.speed_permille;
+                    next_deadline = now + tick_interval(last_speed, hz);
+                }
+                if now >= next_deadline {
+                    Action::Tick
+                } else {
+                    Action::WaitPlaying(next_deadline.saturating_duration_since(now))
+                }
+            }
+        };
+        match action {
+            Action::Stop => break,
+            Action::Paused => {
+                let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.stop && g.commands.is_empty() && !g.playing {
+                    let g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    drop(g);
+                }
+            }
+            Action::WaitPlaying(dur) => {
+                let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.stop && g.commands.is_empty() && g.playing {
+                    let (g, _) = cv.wait_timeout(g, dur).unwrap_or_else(|e| e.into_inner());
+                    drop(g);
+                }
+            }
+            Action::Commands(cmds) => {
+                last_playing = false;
+                for cmd in cmds {
+                    let res = match cmd {
+                        WorkerCmd::Step(delta) => {
+                            let total = player.total_ticks() as i64;
+                            let target = (player.pos() as i64 + delta).clamp(0, total) as u64;
+                            player.seek(target)
+                        }
+                        WorkerCmd::Seek(target) => player.seek(target),
+                    };
+                    match res {
+                        Ok(()) => publish_frame(
+                            &shared,
+                            &player,
+                            ReplayFrame {
+                                obs: player.observation_full_ore(),
+                                seeked: true,
+                            },
+                        ),
+                        Err(e) => {
+                            fail_replay(&shared, e.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            Action::Tick => {
+                match player.step_forward() {
+                    Ok(true) => publish_frame(
+                        &shared,
+                        &player,
+                        ReplayFrame {
+                            obs: player.observation(),
+                            seeked: false,
+                        },
+                    ),
+                    Ok(false) => {
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        g.playing = false;
+                    }
+                    Err(e) => fail_replay(&shared, e.to_string()),
+                }
+                next_deadline += tick_interval(last_speed, hz);
+                let now = Instant::now();
+                if now > next_deadline + Duration::from_millis(500) {
+                    next_deadline = now + tick_interval(last_speed, hz);
+                }
+            }
+        }
+    }
+}
+
+/// 客户端回放控制面：渲染线程只发控制命令/取最新帧，引擎推进在后台线程。
+pub struct ReplayUi {
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    speed_idx: usize,
+    drag_preview: Option<u64>,
+    pending_seek: Option<u64>,
+    total_ticks: u64,
+    tick_hz: u32,
 }
 
 impl ReplayUi {
     pub fn new(m: ReplayMatch) -> Result<ReplayUi, ReplayError> {
+        let player = ReplayPlayer::new(m)?;
+        let total_ticks = player.total_ticks();
+        let tick_hz = player.tick_hz();
+        let initial = ReplayFrame {
+            obs: player.observation_full_ore(),
+            seeked: true,
+        };
+        let initial_note = replay_end_note_key(&player);
+        let shared = Arc::new((
+            Mutex::new(SharedState {
+                playing: true,
+                speed_permille: REPLAY_SPEEDS[1],
+                commands: VecDeque::new(),
+                stop: false,
+                pos: 0,
+                end_note_key: initial_note,
+                frame: Some(initial),
+                error: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = shared.clone();
+        let worker = thread::Builder::new()
+            .name("replay-sim".to_string())
+            .spawn(move || replay_worker(player, worker_shared))
+            .map_err(|e| ReplayError::Format(format!("启动回放线程失败: {e}")))?;
         Ok(ReplayUi {
-            player: ReplayPlayer::new(m)?,
-            playing: true,
+            shared,
+            worker: Some(worker),
             speed_idx: 1,
-            acc: 0.0,
-            initialized: false,
             drag_preview: None,
+            pending_seek: None,
+            total_ticks,
+            tick_hz,
         })
     }
 
     pub fn total_ticks(&self) -> u64 {
-        self.player.total_ticks()
+        self.total_ticks
     }
 
     pub fn pos(&self) -> u64 {
-        self.player.pos()
+        let g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.pos
     }
 
     pub fn tick_hz(&self) -> u32 {
-        self.player.tick_hz()
+        self.tick_hz
     }
 
     pub fn is_playing(&self) -> bool {
-        self.playing
+        let g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.playing
     }
 
     pub fn speed_permille(&self) -> u64 {
@@ -199,95 +368,92 @@ impl ReplayUi {
     }
 
     pub fn toggle_play(&mut self) {
-        self.playing = !self.playing;
+        let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.playing = !g.playing;
+        self.shared.1.notify_all();
     }
 
     pub fn set_playing(&mut self, on: bool) {
-        self.playing = on;
+        let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.playing != on {
+            g.playing = on;
+            self.shared.1.notify_all();
+        }
     }
 
     /// 拖动进度条时的预览 tick（只影响显示，不移动引擎；松手后再 seek）。
     pub fn set_drag_preview(&mut self, tick: Option<u64>) {
-        self.drag_preview = tick.map(|t| t.min(self.player.total_ticks()));
+        self.drag_preview = tick.map(|t| t.min(self.total_ticks));
     }
 
     pub fn display_pos(&self) -> u64 {
-        self.drag_preview.unwrap_or_else(|| self.player.pos())
+        self.drag_preview
+            .or(self.pending_seek)
+            .unwrap_or_else(|| self.pos())
     }
 
     pub fn cycle_speed(&mut self, delta: isize) {
         let last = REPLAY_SPEEDS.len() as isize - 1;
         let idx = (self.speed_idx as isize + delta).clamp(0, last);
         self.speed_idx = idx as usize;
+        let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.speed_permille = REPLAY_SPEEDS[self.speed_idx];
+        self.shared.1.notify_all();
     }
 
-    /// 每帧推进：首次调用返回初始世界帧（seeked=true），之后按播放状态推进。
-    pub fn advance(&mut self, dt_secs: f64) -> Result<ReplayStep, ReplayError> {
-        if !self.initialized {
-            self.initialized = true;
-            return Ok(ReplayStep::Frame {
-                obs: self.player.observation_full_ore(),
-                seeked: true,
-            });
-        }
-        if !self.playing {
-            return Ok(ReplayStep::Unchanged);
-        }
-        let remaining = self.player.total_ticks().saturating_sub(self.player.pos());
-        if remaining == 0 {
-            self.playing = false;
-            return Ok(ReplayStep::Unchanged);
-        }
-        let speed = self.speed_permille();
-        let hz = self.player.tick_hz();
-        let n = ticks_to_advance(&mut self.acc, dt_secs, speed, hz, remaining, true);
-        if n == 0 {
-            return Ok(ReplayStep::Unchanged);
-        }
-        let target = self.player.pos() + n;
-        self.player.seek(target)?;
-        if self.player.pos() >= self.player.total_ticks() {
-            self.playing = false;
-        }
-        Ok(ReplayStep::Frame {
-            obs: self.player.observation(),
-            seeked: false,
-        })
+    /// 单步前进/后退若干 tick（暂停播放；引擎在后台线程执行，立即返回）。
+    pub fn step(&mut self, delta: i64) {
+        self.pending_seek = None;
+        let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.playing = false;
+        g.commands.push_back(WorkerCmd::Step(delta));
+        self.shared.1.notify_all();
     }
 
-    /// 单步前进/后退若干 tick（会暂停播放）。
-    pub fn step(&mut self, delta: i64) -> Result<ReplayStep, ReplayError> {
-        let total = self.player.total_ticks() as i64;
-        let target = (self.player.pos() as i64 + delta).clamp(0, total) as u64;
-        self.seek(target)
+    /// 跳到目标 tick（暂停播放；向后重建由后台线程执行，立即返回）。
+    pub fn seek(&mut self, target: u64) {
+        let target = target.min(self.total_ticks);
+        self.pending_seek = Some(target);
+        let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.playing = false;
+        g.commands.push_back(WorkerCmd::Seek(target));
+        self.shared.1.notify_all();
     }
 
-    /// 跳到目标 tick（暂停播放；向后由引擎重建快进）。
-    pub fn seek(&mut self, target: u64) -> Result<ReplayStep, ReplayError> {
-        self.playing = false;
-        self.acc = 0.0;
-        self.initialized = true;
-        self.drag_preview = None;
-        self.player.seek(target)?;
-        Ok(ReplayStep::Frame {
-            obs: self.player.observation_full_ore(),
-            seeked: true,
-        })
+    /// 取走后台线程最新发布的观察帧（非阻塞；没有新帧返回 `None`）。
+    pub fn take_frame(&mut self) -> Option<ReplayFrame> {
+        let f = {
+            let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            g.frame.take()
+        };
+        if f.as_ref().is_some_and(|x| x.seeked) {
+            self.pending_seek = None;
+        }
+        f
     }
 
-    pub fn end_state(&self) -> Option<&EndState> {
-        self.player.end_state()
+    /// 取走后台线程报告的回放错误（非阻塞）。
+    pub fn take_error(&mut self) -> Option<String> {
+        let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.error.take()
     }
 
     /// 到末尾且无终局时的提示文案 key（有人出局 vs 录制中断）。
     pub fn end_note_key(&self) -> Option<&'static str> {
-        if self.pos() < self.total_ticks() || self.player.end_state().is_some() {
-            return None;
+        let g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.end_note_key
+    }
+}
+
+impl Drop for ReplayUi {
+    fn drop(&mut self) {
+        {
+            let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            g.stop = true;
+            self.shared.1.notify_all();
         }
-        if self.player.eliminated().is_empty() {
-            Some("replay_interrupted")
-        } else {
-            Some("replay_seat_eliminated")
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
         }
     }
 }
@@ -401,40 +567,70 @@ mod tests {
         (m, dir)
     }
 
+    fn wait_frame(ui: &mut ReplayUi, timeout: std::time::Duration) -> ReplayFrame {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(f) = ui.take_frame() {
+                return f;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("等待回放帧超时");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn replay_ui_advances_with_light_observation_and_controls_preview() {
         let (m, dir) = make_test_match();
         let mut ui = ReplayUi::new(m).unwrap();
         assert_eq!(ui.speed_permille(), 1000, "回放默认 1×");
-        let first_tick;
-        match ui.advance(0.0).unwrap() {
-            ReplayStep::Frame { obs, seeked } => {
-                assert!(seeked);
-                assert!(!obs.ore.is_empty(), "首帧应带全量矿量");
-                first_tick = obs.tick;
-            }
-            ReplayStep::Unchanged => panic!("首帧必须有观察"),
-        }
-        match ui.advance(0.05).unwrap() {
-            ReplayStep::Frame { obs, seeked } => {
-                assert!(!seeked);
-                assert!(obs.tick > first_tick, "应推进到后续 tick");
-                assert!(
-                    obs.ore.is_empty(),
-                    "普通推进帧不应每 tick 重发全图矿量（应走 observation()）"
-                );
-            }
-            ReplayStep::Unchanged => panic!("应推进 1 tick"),
-        }
+        let first = ui.take_frame().expect("初始帧应立即可用");
+        assert!(first.seeked);
+        assert!(!first.obs.ore.is_empty(), "首帧应带全量矿量");
+        let first_tick = first.obs.tick;
+
+        ui.cycle_speed(10); // 8×，加快测试等待
+        let second = wait_frame(&mut ui, std::time::Duration::from_secs(2));
+        assert!(!second.seeked);
+        assert!(second.obs.tick > first_tick, "应推进到后续 tick");
+        assert!(
+            second.obs.ore.is_empty(),
+            "普通推进帧不应每 tick 重发全图矿量（应走 observation()）"
+        );
+
+        // 暂停后主线程不再收到新帧。
+        ui.set_playing(false);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        while ui.take_frame().is_some() {}
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(ui.take_frame().is_none(), "暂停后不应继续推进");
 
         let pos_before = ui.pos();
-        assert_eq!(pos_before, 1, "1× 下 0.05s 应推进恰好 1 tick");
-        ui.set_playing(false);
+        assert!(pos_before >= 1);
         ui.set_drag_preview(Some(3));
         assert_eq!(ui.display_pos(), 3);
         assert_eq!(ui.pos(), pos_before, "预览不应真实移动引擎");
         ui.set_drag_preview(None);
         assert_eq!(ui.display_pos(), pos_before);
+
+        // 定位/单步命令必须立即返回（不阻塞渲染线程），结果异步送达。
+        let t0 = std::time::Instant::now();
+        ui.seek(0);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "seek 不应在渲染线程同步执行: {:?}",
+            t0.elapsed()
+        );
+        let f0 = wait_frame(&mut ui, std::time::Duration::from_secs(2));
+        assert!(f0.seeked);
+        assert_eq!(f0.obs.tick, first_tick);
+        assert_eq!(ui.pos(), 0);
+
+        ui.step(1);
+        let f1 = wait_frame(&mut ui, std::time::Duration::from_secs(2));
+        assert!(f1.seeked);
+        assert_eq!(ui.pos(), 1);
 
         // 倍速应夹紧在两端，不循环。
         ui.cycle_speed(10);
@@ -445,26 +641,13 @@ mod tests {
         assert_eq!(ui.speed_permille(), REPLAY_SPEEDS[0]);
         ui.cycle_speed(-1);
         assert_eq!(ui.speed_permille(), REPLAY_SPEEDS[0]);
+
+        drop(ui);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn clock_ticks_to_advance_and_timeline() {
-        let mut acc = 0.0;
-        assert_eq!(ticks_to_advance(&mut acc, 0.5, 1000, 20, 100, false), 0);
-        assert_eq!(ticks_to_advance(&mut acc, 0.1, 1000, 20, 100, true), 2);
-        assert!(acc.abs() < 1e-9);
-        let mut acc2 = 0.0;
-        let mut total = 0;
-        total += ticks_to_advance(&mut acc2, 0.03, 1000, 20, 100, true);
-        total += ticks_to_advance(&mut acc2, 0.03, 1000, 20, 100, true);
-        total += ticks_to_advance(&mut acc2, 0.04, 1000, 20, 100, true);
-        assert_eq!(total, 2, "累计余数跨帧应得到 2 tick");
-        let mut acc3 = 0.0;
-        assert_eq!(ticks_to_advance(&mut acc3, 10.0, 8000, 20, 5, true), 5);
-        let mut acc4 = 0.0;
-        assert_eq!(ticks_to_advance(&mut acc4, 1.0, 0, 0, 3, true), 0);
-
+    fn timeline_mapping_and_time_format() {
         let bar = (100.0, 0.0, 200.0, 10.0);
         assert_eq!(tick_at_timeline_x(100.0, bar, 100), 0);
         assert_eq!(tick_at_timeline_x(200.0, bar, 100), 50);

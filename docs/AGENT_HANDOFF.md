@@ -1262,3 +1262,22 @@ bin CLI/路径/握手字段测试；client picker/replay/clock/layout/菜单/退
   `ReplayUi` 真实对局单测。
 - 验证：`cargo test --workspace` 全绿；`cargo build --release --workspace` 成功；
   新增 example 构建成功；脚本 `--self-check` 通过。
+
+## 27. 2026-12-17 回放偶发卡顿修复：回放引擎移出渲染线程
+
+**现象**：用户回放真实对局整体正常，但偶尔卡顿。
+**根因（实测 `out/matches/1797483052-seed961387.match.json`，field_96，10120 tick）**：
+- `ReplayUi::advance` 在 macroquad 渲染线程同步调用 `ReplayPlayer::seek/step_forward`；
+- 该局 p95 tick 仅 0.11ms，但 **145 个 tick >16ms**：`t3813..3848` 36 tick ~16.7ms，
+  **`t9600..9708` 109 tick 每 tick 26–33ms**（战斗/寻路阶段）；同步执行直接阻塞渲染帧，
+  且旧逻辑按帧 dt 累计推进会在卡顿后追帧放大卡顿；实时对局宿主在独立进程/线程所以不卡。
+**修复**：
+- `crates/client/src/replay.rs` 的 `ReplayUi` 改为控制器 + 后台 `replay-sim` 线程：
+  线程持有 `ReplayPlayer`，按真实时钟 deadline 推进（1× 固定 20Hz，不随帧率抖动/不暴追），
+  只通过 `Mutex<SharedState>` 发布最新 `ReplayFrame` 与状态；渲染线程只发非阻塞命令
+  （播放/暂停/倍速/单步/seek）并 `take_frame`/`take_error`，不在主线程跑引擎。
+- seek/step 在后台执行（不再冻结界面，目标 tick 暂存为进度条预览）；暂停/倍速/命令
+  通过共享状态 + `Condvar` 通知；错误经 `take_error` 回主线程写状态栏并暂停。
+- 测试更新：`ReplayUi` 真实对局单测改为异步帧/非阻塞 seek/暂停/单步/预览/倍速夹紧。
+**验证**：`cargo test -p client` 173 passed；`cargo test --workspace` 全绿；
+`cargo build --release --workspace` 成功；`client --replay` 加载该真实对局包首帧正常。

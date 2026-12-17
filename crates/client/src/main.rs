@@ -1105,15 +1105,16 @@ impl Game {
         if let Some(a) = self.sfx.as_ref() {
             a.set_channels(self.ui.audio_master, self.ui.audio_eva, self.ui.audio_build);
         }
-        // 回放：先处理输入/控制，再按回放时钟推进并注入观察帧。
+        // 回放：引擎在后台线程推进，这里只发控制命令并取最新观察帧（不阻塞渲染）。
         if self.replay.is_some() {
             self.step_replay_input(screen);
-            let res = self
-                .replay
-                .as_mut()
-                .map(|rp| rp.advance(get_frame_time() as f64));
-            if let Some(res) = res {
-                self.apply_replay_step(res);
+            let frame = self.replay.as_mut().and_then(|rp| rp.take_frame());
+            if let Some(frame) = frame {
+                self.apply_replay_frame(frame);
+            }
+            let err = self.replay.as_mut().and_then(|rp| rp.take_error());
+            if let Some(err) = err {
+                self.handle_replay_error(err);
             }
         }
         let replay_skip_audio_frame = std::mem::take(&mut self.replay_skip_audio);
@@ -1340,51 +1341,46 @@ impl Game {
         }
     }
 
-    /// 应用回放引擎返回的一步结果：注入观察帧；seek 时重置缓存/音效避免刷屏。
-    fn apply_replay_step(&mut self, res: Result<replay::ReplayStep, engine::ReplayError>) {
-        match res {
-            Ok(replay::ReplayStep::Frame { obs, seeked }) => {
-                if seeked {
-                    self.cache = obs_cache::ObsCache::new(&self.map);
-                    self.audio = AudioState::new();
-                    self.disp.clear();
-                    self.last_obs = None;
-                    self.replay_skip_audio = true;
-                    let end = self.replay.as_ref().and_then(|r| r.end_state().cloned());
-                    *self.net.end.lock().expect("end 锁") = end;
-                }
-                *self.net.obs.lock().expect("obs 锁") = Some(obs);
-            }
-            Ok(replay::ReplayStep::Unchanged) => {}
-            Err(e) => {
-                if let Some(rp) = self.replay.as_mut() {
-                    rp.set_playing(false);
-                    rp.set_drag_preview(None);
-                }
-                self.replay_drag = None;
-                self.ui.status = l10n::fmt_lang(self.lang, "replay_play_error", &[&e.to_string()]);
-                trace(&format!("回放推进失败: {e}"));
-            }
+    /// 应用后台回放线程发布的观察帧：注入观察；seek 帧重置缓存/音效避免刷屏。
+    fn apply_replay_frame(&mut self, frame: replay::ReplayFrame) {
+        let replay::ReplayFrame { obs, seeked } = frame;
+        if seeked {
+            self.cache = obs_cache::ObsCache::new(&self.map);
+            self.audio = AudioState::new();
+            self.disp.clear();
+            self.last_obs = None;
+            self.replay_skip_audio = true;
+            *self.net.end.lock().expect("end 锁") = None;
         }
+        *self.net.obs.lock().expect("obs 锁") = Some(obs);
     }
 
-    /// 回放模式输入：快捷键、控制条按钮与进度条拖动（暂停/seek/退出）。
+    fn handle_replay_error(&mut self, err: String) {
+        if let Some(rp) = self.replay.as_mut() {
+            rp.set_playing(false);
+            rp.set_drag_preview(None);
+        }
+        self.replay_drag = None;
+        self.ui.status = l10n::fmt_lang(self.lang, "replay_play_error", &[&err]);
+        trace(&format!("回放推进失败: {err}"));
+    }
+
+    /// 回放模式输入：快捷键、控制条按钮与进度条拖动（只发异步控制命令）。
     fn step_replay_input(&mut self, screen: (f32, f32)) {
         if self.ui.settings_open {
             return;
         }
         let mut drag = self.replay_drag;
-        let mut pending: Option<Result<replay::ReplayStep, engine::ReplayError>> = None;
         let mut exit = false;
         if let Some(rp) = self.replay.as_mut() {
             if is_key_pressed(KeyCode::Space) && drag.is_none() {
                 rp.toggle_play();
             }
             if is_key_pressed(KeyCode::Comma) {
-                pending = Some(rp.step(-1));
+                rp.step(-1);
             }
             if is_key_pressed(KeyCode::Period) {
-                pending = Some(rp.step(1));
+                rp.step(1);
             }
             if is_key_pressed(KeyCode::LeftBracket) {
                 rp.cycle_speed(-1);
@@ -1403,8 +1399,8 @@ impl Game {
                         replay::ReplayControl::PlayPause => rp.toggle_play(),
                         replay::ReplayControl::Slower => rp.cycle_speed(-1),
                         replay::ReplayControl::Faster => rp.cycle_speed(1),
-                        replay::ReplayControl::StepBack => pending = Some(rp.step(-1)),
-                        replay::ReplayControl::StepFwd => pending = Some(rp.step(1)),
+                        replay::ReplayControl::StepBack => rp.step(-1),
+                        replay::ReplayControl::StepFwd => rp.step(1),
                         replay::ReplayControl::Exit => exit = true,
                         replay::ReplayControl::Timeline => {
                             rp.set_playing(false);
@@ -1433,16 +1429,13 @@ impl Game {
             if released {
                 if let Some(tick) = drag.take() {
                     rp.set_drag_preview(None);
-                    pending = Some(rp.seek(tick));
+                    rp.seek(tick);
                 }
             }
         }
         self.replay_drag = drag;
         if exit {
             std::process::exit(0);
-        }
-        if let Some(res) = pending {
-            self.apply_replay_step(res);
         }
     }
 
