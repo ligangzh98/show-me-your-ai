@@ -434,7 +434,7 @@ pub fn run_tcp_host_with_human_slots(
         cfg,
         seed,
         ticks,
-        log_path,
+        Some(log_path),
         seats,
         realtime,
         speed,
@@ -443,7 +443,57 @@ pub fn run_tcp_host_with_human_slots(
         teams,
         HostTimeouts::default(),
         human_slots,
+        None,
     )
+}
+
+/// 宿主录制/停止选项：`log_path = None` 表示不录制；`stop_on_seat_leave`
+/// 让指定席位被淘汰/离场后立即停止推进（多席位 FFA/1v4 的退出收尾）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostOptions<'a> {
+    pub log_path: Option<&'a Path>,
+    pub stop_on_seat_leave: Option<PlayerId>,
+}
+
+/// 带完整选项的 TCP 宿主入口（bin 与客户端启动器使用）。
+#[allow(clippy::too_many_arguments)]
+pub fn run_tcp_host_with_options(
+    cfg: EngineConfig,
+    seed: u64,
+    ticks: u64,
+    listen: &str,
+    seats: u8,
+    realtime: bool,
+    speed: f32,
+    map: crate::map::MapData,
+    rules: Ruleset,
+    teams: TeamAssignment,
+    human_slots: &[PlayerId],
+    opts: HostOptions<'_>,
+) -> Result<RunSummary, HostError> {
+    let listener = TcpListener::bind(listen).map_err(HostError::Io)?;
+    run_tcp_host_on(
+        listener,
+        cfg,
+        seed,
+        ticks,
+        opts.log_path,
+        seats,
+        realtime,
+        speed,
+        map,
+        rules,
+        teams,
+        HostTimeouts::default(),
+        human_slots,
+        opts.stop_on_seat_leave,
+    )
+}
+
+/// 主循环停止判定：正常终局，或指定席位已出局（多席位退出/淘汰收尾）。
+fn should_stop(engine: &Engine, stop_on_seat_leave: Option<PlayerId>) -> bool {
+    engine.end_state().is_some()
+        || stop_on_seat_leave.is_some_and(|s| engine.eliminated().contains_key(&s))
 }
 
 /// 宿主核心（内部入口，超时可注入以便单测）：从已绑定的监听器开始跑一局。
@@ -453,7 +503,7 @@ fn run_tcp_host_on(
     cfg: EngineConfig,
     seed: u64,
     ticks: u64,
-    log_path: &Path,
+    log_path: Option<&Path>,
     seats: u8,
     realtime: bool,
     speed: f32,
@@ -462,6 +512,7 @@ fn run_tcp_host_on(
     teams: TeamAssignment,
     timeouts: HostTimeouts,
     human_slots: &[PlayerId],
+    stop_on_seat_leave: Option<PlayerId>,
 ) -> Result<RunSummary, HostError> {
     // PF6：宿主路径不保留整局账本（只留最后一条）。
     let host_cfg = EngineConfig { keep_applied_log: false, ..cfg };
@@ -469,7 +520,10 @@ fn run_tcp_host_on(
         Engine::new_with_teams(host_cfg, seed, map.clone(), rules.clone(), teams.clone())
             .map_err(HostError::Init)?;
     let meta = game_meta(seed, &cfg, &map, &rules, &teams);
-    let mut log = CommandLog::create(log_path, &meta).map_err(HostError::Io)?;
+    let mut log = match log_path {
+        Some(p) => Some(CommandLog::create(p, &meta).map_err(HostError::Io)?),
+        None => None,
+    };
     let initial_ore: u64 = map.ore.iter().map(|&v| u64::from(v)).sum();
 
     // 非阻塞 accept：参赛席位等待有总期限，旁观者可在对局开始后继续接入。
@@ -690,12 +744,15 @@ fn run_tcp_host_on(
         let rec = engine
             .last_tick_record()
             .expect("step() 必归档一条 TickRecord");
-        log.append_tick(rec).map_err(HostError::Io)?;
+        if let Some(log) = log.as_mut() {
+            log.append_tick(rec).map_err(HostError::Io)?;
+            log.flush().map_err(HostError::Io)?;
+        }
         hashes.push(engine.state_hash());
         step_ms.push(tick_start.elapsed().as_secs_f64() * 1000.0);
         ran = t + 1;
 
-        if engine.end_state().is_some() {
+        if should_stop(&engine, stop_on_seat_leave) {
             break;
         }
         if realtime {
@@ -716,7 +773,9 @@ fn run_tcp_host_on(
     }
 
     // PF7：终局/收尾必 flush（即使未满 20 tick 批量窗口）。
-    log.flush().map_err(HostError::Io)?;
+    if let Some(log) = log.as_mut() {
+        log.flush().map_err(HostError::Io)?;
+    }
     // 终局帧：最后一条观察携带 `EndState`，强制入队（淘汰最旧帧，不被背压丢弃）。
     if engine.end_state().is_some() {
         push_final_frames(&engine, seat_v.iter().map(|s| &s.session), &kicked);
@@ -1240,6 +1299,7 @@ mod tests {
     use super::*;
     use crate::host::{m0_map, m0_rules};
     use protocol::{CommandKind, HandshakeError};
+    use std::path::PathBuf;
 
     /// 与宿主权威口径一致的对端握手（合法默认样本；各测试按需篡改）。
     fn valid_handshake(slot: u8) -> Handshake {
@@ -1595,22 +1655,21 @@ mod tests {
         p
     }
 
-    fn spawn_host_on_listener(
+    fn spawn_host_on_listener_opts(
         listener: TcpListener,
         seats: u8,
         ticks: u64,
         realtime: bool,
-        log: &Path,
+        log: Option<PathBuf>,
         timeouts: HostTimeouts,
     ) -> JoinHandle<Result<RunSummary, HostError>> {
-        let log = log.to_path_buf();
         thread::spawn(move || {
             run_tcp_host_on(
                 listener,
                 EngineConfig::default(),
                 7,
                 ticks,
-                &log,
+                log.as_deref(),
                 seats,
                 realtime,
                 1.0,
@@ -1619,8 +1678,20 @@ mod tests {
                 TeamAssignment::default(),
                 timeouts,
                 &[],
+                None,
             )
         })
+    }
+
+    fn spawn_host_on_listener(
+        listener: TcpListener,
+        seats: u8,
+        ticks: u64,
+        realtime: bool,
+        log: &Path,
+        timeouts: HostTimeouts,
+    ) -> JoinHandle<Result<RunSummary, HostError>> {
+        spawn_host_on_listener_opts(listener, seats, ticks, realtime, Some(log.to_path_buf()), timeouts)
     }
 
     /// 真实客户端握手辅助：发本地握手一行、读宿主回执并校验，返回读端。
@@ -1921,6 +1992,156 @@ mod tests {
         let _ = std::fs::remove_file(&log);
         let summary = res.expect("宿主应正常完成");
         assert_eq!(summary.ticks, 10);
+    }
+
+    /// 多席位（3 席 FFA）只淘汰指定席位不会产生 end_state，但该席位离场后
+    /// `should_stop` 必须让宿主收尾（否则客户端退出会一直等 AI 打完）。
+    #[test]
+    fn should_stop_on_seat_leave_without_end_state() {
+        let map_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/maps/arena_128_3p.toml");
+        let (map, rules) = crate::host::load_data(&map_path).expect("load 3p map");
+        let cfg = EngineConfig {
+            tick_hz: rules.tick_hz,
+            keep_applied_log: false,
+            ..Default::default()
+        };
+        let mut engine =
+            Engine::new_with_teams(cfg, 7, map, rules, TeamAssignment::ffa(3)).expect("engine");
+        let s0 = Session::bot_player(0);
+        engine.attach_session(s0.clone());
+        engine
+            .submit(
+                &s0,
+                PlayerCommand {
+                    player: 0,
+                    seq: 1,
+                    tick: 0,
+                    kind: CommandKind::Resign,
+                },
+            )
+            .expect("submit resign");
+        engine.step();
+        assert!(engine.end_state().is_none(), "3 席 FFA 只淘汰一席不应终局");
+        assert!(engine.eliminated().contains_key(&0));
+        assert!(should_stop(&engine, Some(0)));
+        assert!(!should_stop(&engine, None));
+        assert!(!should_stop(&engine, Some(1)));
+    }
+
+    /// `--stop-on-seat-leave` 真正接到宿主主循环：3 席 FFA 手动 Resign 席位 0 后
+    /// 宿主提前退出、无 end_state，不必等满 ticks。
+    #[test]
+    fn stop_on_seat_leave_exits_host_loop_without_end_state() {
+        let map_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/maps/arena_128_3p.toml");
+        let (map, rules) = crate::host::load_data(&map_path).expect("load 3p");
+        let teams = TeamAssignment::ffa(3);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let log = temp_log("stop_on_leave_loop");
+        let cfg = EngineConfig {
+            tick_hz: rules.tick_hz,
+            ..Default::default()
+        };
+        let map_h = map.clone();
+        let rules_h = rules.clone();
+        let teams_h = teams.clone();
+        let log_h = log.clone();
+        let host = thread::spawn(move || {
+            run_tcp_host_on(
+                listener,
+                cfg,
+                7,
+                400,
+                Some(&log_h),
+                3,
+                true,
+                20.0,
+                map_h,
+                rules_h,
+                teams_h,
+                HostTimeouts {
+                    accept: Duration::from_secs(2),
+                    drain: Duration::from_millis(200),
+                    handshake_total: Duration::from_secs(2),
+                },
+                &[],
+                Some(0),
+            )
+        });
+        let mk_hs = |slot: u8| Handshake {
+            engine_version: ENGINE_VERSION.to_string(),
+            ruleset_hash: rules.hash(),
+            map_hash: map.hash(),
+            coord_scale: COORD_SCALE as u32,
+            hp_scale: HP_SCALE as u32,
+            money_scale: MONEY_SCALE as u32,
+            tick_hz: rules.tick_hz,
+            teams: teams.as_slice().to_vec(),
+            slot,
+            role: Role::Player,
+        };
+        let mut r0 = client_handshake(addr, &mk_hs(0), Duration::from_secs(1)).expect("hs0");
+        let _r1 = client_handshake(addr, &mk_hs(1), Duration::from_secs(1)).expect("hs1");
+        let _r2 = client_handshake(addr, &mk_hs(2), Duration::from_secs(1)).expect("hs2");
+        let resign = "{\"player\":0,\"seq\":1,\"tick\":0,\"kind\":\"Resign\"}\n";
+        r0.get_mut().write_all(resign.as_bytes()).expect("write resign");
+        r0.get_mut().flush().expect("flush resign");
+        let summary = host.join().expect("host").expect("ok");
+        assert_eq!(summary.end_state, None, "3 席 FFA 只淘汰一席不产生 end_state");
+        assert!(summary.ticks < 400, "应提前停止，实际 ticks={}", summary.ticks);
+        let opened = CommandLog::open(&log, &summary.meta).expect("open log");
+        assert_eq!(opened.tick_records().len() as u64, summary.ticks);
+        let _ = std::fs::remove_file(&log);
+    }
+
+    /// 无 `--log` 时不创建文件也能跑完；录制开启时日志完整且能通过 open 校验。
+    #[test]
+    fn host_runs_without_log_and_writes_complete_log_when_enabled() {
+        // 1) 不录制
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let host = spawn_host_on_listener_opts(
+            listener,
+            1,
+            2,
+            false,
+            None,
+            HostTimeouts {
+                accept: Duration::from_secs(2),
+                drain: Duration::from_millis(200),
+                handshake_total: Duration::from_secs(2),
+            },
+        );
+        let _r = client_handshake(addr, &valid_handshake(0), Duration::from_secs(1))
+            .expect("handshake");
+        let summary = host.join().expect("host").expect("ok");
+        assert_eq!(summary.ticks, 2);
+        assert_eq!(summary.meta.seed, 7, "无日志路径仍正常产出摘要元数据");
+
+        // 2) 录制
+        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let log = temp_log("flush_complete");
+        let host2 = spawn_host_on_listener_opts(
+            listener2,
+            1,
+            2,
+            false,
+            Some(log.clone()),
+            HostTimeouts {
+                accept: Duration::from_secs(2),
+                drain: Duration::from_millis(200),
+                handshake_total: Duration::from_secs(2),
+            },
+        );
+        let _r2 = client_handshake(addr2, &valid_handshake(0), Duration::from_secs(1))
+            .expect("handshake2");
+        let summary2 = host2.join().expect("host2").expect("ok2");
+        let opened = CommandLog::open(&log, &summary2.meta).expect("open log");
+        assert_eq!(opened.tick_records().len(), 2);
+        let _ = std::fs::remove_file(&log);
     }
 
     /// H3：join_with_timeout 对超时线程限时放弃（不永久阻塞）。

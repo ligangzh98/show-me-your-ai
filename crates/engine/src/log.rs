@@ -230,6 +230,11 @@ impl CommandLog {
     /// 行序连续、残行），**任何不合格直接拒绝**（[`LogError`]），不得跑半截模拟。
     pub fn open(path: &Path, expect: &LogMeta) -> Result<CommandLog, LogError> {
         let content = std::fs::read(path).map_err(LogError::Io)?;
+        Self::parse_bytes(&content, expect)
+    }
+
+    /// 从内存字节解析日志（对局包/旁车加载复用同一严格口径）。
+    pub fn parse_bytes(content: &[u8], expect: &LogMeta) -> Result<CommandLog, LogError> {
         let mut segments = content.split(|b| *b == b'\n').collect::<Vec<&[u8]>>();
         // 文件以 \n 收尾 → split 末段为空；非空末段 = 最后一行没写完（残行/截断）。
         let tail = segments.pop().unwrap_or(&[]);
@@ -260,6 +265,26 @@ impl CommandLog {
     pub fn ticks(&self) -> Vec<Result<TickRecord, LogError>> {
         self.ticks.iter().map(|rec| Ok(rec.clone())).collect()
     }
+
+    /// 逐 tick 账本只读切片（`open`/`parse_bytes` 已全量校验）。
+    pub fn tick_records(&self) -> &[TickRecord] {
+        &self.ticks
+    }
+
+    /// 头部元数据只读访问。
+    pub fn meta(&self) -> &LogMeta {
+        &self.meta
+    }
+}
+
+/// 解析日志首行头部字段（不做与期望值比较，不做截断/逐行校验）。
+/// 供回放加载器先读取头部、再构造期望元数据做严格门禁。
+pub fn read_log_meta(content: &[u8]) -> Result<LogMeta, LogError> {
+    let head = content.split(|b| *b == b'\n').next().unwrap_or(&[]);
+    if head.is_empty() {
+        return Err(LogError::Truncated);
+    }
+    parse_header_fields(head)
 }
 
 impl Drop for CommandLog {
@@ -431,6 +456,14 @@ fn crc_of(bytes: &[u8]) -> u64 {
 /// 比对（不符/类型不符 → [`LogError::VersionMismatch`]）；非 JSON 对象/损坏 →
 /// [`LogError::Truncated`]。多余字段忽略（版本门禁由 `engine_version` 承担）。
 fn parse_header(line: &[u8], expect: &LogMeta) -> Result<LogMeta, LogError> {
+    let meta = parse_header_fields(line)?;
+    if &meta != expect {
+        return Err(LogError::VersionMismatch);
+    }
+    Ok(meta)
+}
+
+fn parse_header_fields(line: &[u8]) -> Result<LogMeta, LogError> {
     let s = std::str::from_utf8(line).map_err(|_| LogError::Truncated)?;
     let v: Value = serde_json::from_str(s).map_err(|_| LogError::Truncated)?;
     let obj = v.as_object().ok_or(LogError::Truncated)?;
@@ -475,9 +508,6 @@ fn parse_header(line: &[u8], expect: &LogMeta) -> Result<LogMeta, LogError> {
         teams,
         log_format,
     };
-    if &meta != expect {
-        return Err(LogError::VersionMismatch);
-    }
     Ok(meta)
 }
 

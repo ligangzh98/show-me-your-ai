@@ -314,6 +314,38 @@ impl PrepareEnv {
     }
 }
 
+/// 等待宿主子进程（`guard.children[0]`）退出，最多 `timeout`；无子进程视为已退出。
+pub fn wait_host_exit(guard: &mut ChildGuard, timeout: Duration) -> bool {
+    if guard.children.is_empty() {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        match guard.children[0].try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 录制开关对应的宿主命令行参数（关闭时不传 `--log`/`--bundle`）。
+fn record_args(record: bool, log_arg: &str) -> Vec<String> {
+    if record {
+        vec![
+            "--log".to_string(),
+            log_arg.to_string(),
+            "--bundle".to_string(),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
 /// 启动器开局（同步版；测试与旧调用用）。
 #[allow(dead_code)]
 pub fn prepare_game(launch: menu::Launch) -> Result<(Cfg, MapData, Ruleset, Net), String> {
@@ -344,11 +376,22 @@ fn prepare_game_impl(
         .to_str()
         .ok_or_else(|| l10n::t("err_map_not_utf8").to_string())?
         .to_string();
-    let log_arg = launch
-        .log_path
+    let meta_path = launch.log_path.with_extension("handshake.json");
+    let meta_arg = meta_path
         .to_str()
-        .ok_or_else(|| l10n::t("err_log_not_utf8").to_string())?
+        .ok_or_else(|| l10n::t("err_meta_not_utf8").to_string())?
         .to_string();
+    let log_arg = if launch.record {
+        Some(
+            launch
+                .log_path
+                .to_str()
+                .ok_or_else(|| l10n::t("err_log_not_utf8").to_string())?
+                .to_string(),
+        )
+    } else {
+        None
+    };
     if let Some(dir) = launch.log_path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| l10n::fmt("err_create_log_dir", &[&e.to_string()]))?;
@@ -422,12 +465,17 @@ fn prepare_game_impl(
             .arg(launch.seed.to_string())
             .arg("--ticks")
             .arg("24000")
-            .arg("--log")
-            .arg(&log_arg)
+            .arg("--meta")
+            .arg(&meta_arg)
+            .arg("--stop-on-seat-leave")
+            .arg(mode.human_slot().to_string())
             .arg("--map")
             .arg(&map_arg)
             .arg("--speed")
             .arg(&speed_arg);
+        for arg in record_args(launch.record, log_arg.as_deref().unwrap_or("")) {
+            host.arg(arg);
+        }
         if !llm_mode {
             host.arg("--human-slot").arg(mode.human_slot().to_string());
         }
@@ -616,6 +664,7 @@ fn prepare_game_impl(
             sprite_sheet: None,
             llm: Some(llm.clone()),
             economy_seat: Some(mode.human_slot()),
+            replay: None,
         };
         return Ok((cfg, map, rules, net));
     }
@@ -646,6 +695,7 @@ fn prepare_game_impl(
         sprite_sheet: None,
         llm: None,
         economy_seat: None,
+        replay: None,
     };
     Ok((cfg, map, rules, net))
 }
@@ -888,6 +938,13 @@ mod tests {
     }
 
     #[test]
+    fn test_record_args_toggle_log_and_bundle() {
+        let on = record_args(true, "/tmp/a.ndjson");
+        assert_eq!(on, vec!["--log", "/tmp/a.ndjson", "--bundle"]);
+        assert!(record_args(false, "/tmp/a.ndjson").is_empty());
+    }
+
+    #[test]
     fn test_prepare_game_error_path_cleans_up() {
         let dir = tempdir();
         let map = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -921,6 +978,7 @@ mod tests {
             mode: menu::GameMode::Duel,
             port: 0,
             log_path: dir.join("match.ndjson"),
+            record: true,
             my_seat: menu::MySeat::Human,
             llm: None,
         };
@@ -1008,5 +1066,38 @@ mod tests {
     fn test_launch_msgs_are_send() {
         fn assert_send<T: Send>() {}
         assert_send::<LaunchMsg>();
+    }
+
+    #[test]
+    fn test_wait_host_exit_no_children_is_true() {
+        let mut guard = ChildGuard::new();
+        assert!(wait_host_exit(&mut guard, Duration::from_millis(50)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wait_host_exit_polls_child_and_times_out() {
+        use std::process::Command;
+        let mut guard = ChildGuard::new();
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 0.05")
+            .spawn()
+            .expect("spawn quick child");
+        guard.push(child);
+        assert!(wait_host_exit(&mut guard, Duration::from_secs(2)));
+        guard.kill_now();
+
+        let mut guard2 = ChildGuard::new();
+        let child2 = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 5")
+            .spawn()
+            .expect("spawn slow child");
+        guard2.push(child2);
+        let t0 = Instant::now();
+        assert!(!wait_host_exit(&mut guard2, Duration::from_millis(80)));
+        assert!(t0.elapsed() >= Duration::from_millis(70));
+        guard2.kill_now();
     }
 }

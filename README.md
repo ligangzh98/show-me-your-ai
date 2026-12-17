@@ -344,7 +344,22 @@ sequenceDiagram
     R-->>L: 终局一致（含 disconnect 等败因）
 ```
 
-> 回放 API 目前由测试驱动（`engine::replay`），暂无独立 CLI。
+**录制与回放（客户端）**
+
+- 开局菜单「录制对局」默认**开**：宿主写 `out/matches/<时间>-seed<种子>.ndjson` 与旁车
+  `*.replay.json`（地图 TOML 快照），正常结束时自动打包成单个 `*.match.json`
+  （日志 + 旁车 + blake3）。关闭后不写日志/旁车/对局包，仅保留 Bot 握手元数据
+  `*.handshake.json`（≤64 KiB，不放地图）。
+- 退出/终局：人类点「退出游戏」先发 `Resign` 并等待宿主完成 flush/打包；多席位
+  FFA/1v4 由宿主 `--stop-on-seat-leave <slot>` 在真人席位出局/离场后停止推进并打包；
+  本地 AI 代打模式终止替身 Bot 触发收尾。
+- 回放：`target/release/client --replay <文件.match.json|.ndjson>`，或菜单「回放对局」选择
+  `out/matches/` 中的文件/粘贴任意路径导入。复用旁观渲染，支持暂停/倍速/单 tick 步进/
+  进度条拖动；无终局录像显示「未终局 / 录制中断 / 席位已出局」。
+- 兼容：`LOG_FORMAT` 仍为 3、engine 0.40.0 / protocol 0.14.0 不变；旧 `.ndjson` 无旁车时
+  按 `map_hash` 扫描 `data/maps/*.toml` 兜底；引擎/规则/地图哈希不符按设计拒绝并提示。
+  日志格式细节见 `crates/engine/src/replay.rs` 与设计文档
+  `docs/superpowers/specs/2026-12-17-match-record-replay-design.md`。
 
 ---
 
@@ -389,6 +404,7 @@ graph TD
 | `observe.rs` | 按席位裁剪观察：实体战况字段 + 己方经济/生产面 + `constructing` 在建进度 / `repairing` 维修中 / `primary` 主生产建筑；旁观上帝视角 |
 | `hash.rs` | 规范编码 + blake3 状态哈希（域 `ra2-world-state-v14`）；改结构必须升域 |
 | `log.rs` | NDJSON 指令日志（头元数据 8 字段 + 逐 tick 账本 + crc）、`replay` 回放与完整性拒绝 |
+| `replay.rs` | 录制旁车 `.replay.json`、单文件对局包 `.match.json`、严格加载与 `ReplayPlayer` 播放器 |
 | `map.rs` | 地图 TOML、`validate_map`、`can_place`（边界/地形/占地）、初始实体 |
 | `ruleset.rs` | 规则表 TOML、类别/造价/电力/武器/采矿参数、`ruleset_hash` |
 | `move_/` | 整数 A*（正交 1024 / 对角 1448，固定邻居序）+ Q10 移动积分（余数结转） |

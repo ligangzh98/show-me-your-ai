@@ -25,6 +25,7 @@ pub mod map;
 pub mod mapgen;
 pub mod move_;
 pub mod observe;
+pub mod replay;
 pub mod rng;
 pub mod ruleset;
 pub mod session;
@@ -57,6 +58,11 @@ pub use host::{
 pub use intake::{DropReason, NoOpRecord, SubmitError};
 pub use lifecycle::remove_entity;
 pub use log::{replay, CommandLog, LogError, LogMeta, Replay, LOG_FORMAT};
+pub use replay::{
+    open_replay, pack_match_file, read_replay_meta, unpack_match_file, write_replay_meta,
+    MatchFile, ReplayError, ReplayMatch, ReplayMeta, ReplayPlayer, MATCH_FILE_FORMAT,
+    MATCH_FILE_VERSION, REPLAY_META_FORMAT, REPLAY_META_VERSION, REPLAY_VIEWER_SLOT,
+};
 pub use map::{
     can_place, can_place_ignoring, placement_check, validate_map, InitialEntity, MapData, MapError,
     PlaceError,
@@ -75,7 +81,9 @@ pub use state::{
     DeployState, Entity, MapState, MinerPhase, MinerState, MoveIntegrator, OrderSummary,
     PlayerState, QueueEntry, WorldState,
 };
-pub use tcp_host::{run_tcp_host, run_tcp_host_with_human_slots};
+pub use tcp_host::{
+    run_tcp_host, run_tcp_host_with_human_slots, run_tcp_host_with_options, HostOptions,
+};
 pub use teams::{TeamAssignment, TeamError};
 pub use verdict::rout::has_build_means;
 pub use verdict::{

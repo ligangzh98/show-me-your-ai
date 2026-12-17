@@ -15,11 +15,15 @@
     python3 scripts/run_multi_matches.py --players 5 --mode ffa --levels rookie,weak,medium,master,weak --seeds 41
     python3 scripts/run_multi_matches.py --seeds 51 --opponent python --speed 20
     python3 scripts/run_multi_matches.py --self-check
+    # 每 2 局录制（seed 偶数）、其中每 4 局额外打包 *.match.json
+    python3 scripts/run_multi_matches.py --seeds 1 2 3 4 --record-every 2 --bundle-every 4
 
 产物（默认 `out/analysis/<tag>_<seed>/`）：
     host.log / official0.log / official1.log / spectate.log
     match.ndjson                 权威指令日志（可回放）
-    match.handshake.json         宿主落盘的握手元数据
+    match.handshake.json         宿主落盘的握手元数据（≤64KiB，不含地图）
+    match.replay.json            录制旁车（地图 TOML 快照；录制开启时）
+    match.match.json             单文件对局包（--bundle-every 选中且录制开启时）
     summary.jsonl                旁观采样（每 --spectator-every tick 一行）
 以及 `out/analysis/<tag>_results.tsv` 汇总表。
 
@@ -195,6 +199,8 @@ def _run_one_inner(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
     d.mkdir(parents=True, exist_ok=True)
     log = d / "match.ndjson"
     meta = d / "match.handshake.json"
+    record = args.record_every > 0 and seed % args.record_every == 0
+    bundle = record and args.bundle_every > 0 and seed % args.bundle_every == 0
     if args.teams:
         teams_csv = args.teams
     elif args.mode == "ffa":
@@ -215,17 +221,20 @@ def _run_one_inner(seed: int, args: argparse.Namespace, map_path: pathlib.Path,
         port = 0
         for attempt in range(3):
             port = free_port()
-            host = spawn_tracked(
-                [
-                    str(BIN / exe("tcp_host")), "--listen", "127.0.0.1:%d" % port,
-                    "--seats", str(args.players), "--teams", teams_csv,
-                    "--seed", str(seed), "--ticks", str(args.ticks),
-                    "--log", str(log), "--map", str(map_path),
-                ]
-                + (["--speed", str(args.speed)] if args.speed > 0 else ["--fast"])
-                + (["--stats"] if args.stats else []),
-                "host.log",
-            )
+            host_cmd = [
+                str(BIN / exe("tcp_host")), "--listen", "127.0.0.1:%d" % port,
+                "--seats", str(args.players), "--teams", teams_csv,
+                "--seed", str(seed), "--ticks", str(args.ticks),
+                "--meta", str(meta), "--map", str(map_path),
+            ]
+            if record:
+                host_cmd += ["--log", str(log)]
+            if bundle:
+                host_cmd += ["--bundle"]
+            host_cmd += (["--speed", str(args.speed)] if args.speed > 0 else ["--fast"])
+            if args.stats:
+                host_cmd += ["--stats"]
+            host = spawn_tracked(host_cmd, "host.log")
             # 宿主先落 meta 再 bind；等两件事都就绪再拉旁观与 Bot。
             deadline = time.time() + 20.0
             while time.time() < deadline:
@@ -455,6 +464,10 @@ def main() -> int:
     ap.add_argument("--out-dir", type=pathlib.Path, default=DEFAULT_OUT,
                     help="输出根目录（默认 out/analysis）")
     ap.add_argument("--stats", action="store_true", help="宿主打印每 tick p50/p95/max 耗时")
+    ap.add_argument("--record-every", type=int, default=1,
+                    help="每 N 局开启录制（seed %% N == 0；默认 1 = 全部；0 = 不录制）")
+    ap.add_argument("--bundle-every", type=int, default=0,
+                    help="已录制局中每 N 局生成单个 *.match.json（seed %% N == 0；默认 0 = 不打包）")
     ap.add_argument("--no-build", action="store_true", help="跳过 cargo build（假定已构建）")
     args = ap.parse_args()
 
@@ -462,6 +475,10 @@ def main() -> int:
         return self_check()
     if not args.seeds:
         ap.error("--seeds is required unless --self-check")
+    if args.record_every < 0 or args.bundle_every < 0:
+        ap.error("--record-every/--bundle-every 不能为负")
+    if args.bundle_every > 0 and args.record_every == 0:
+        ap.error("--bundle-every 需要录制开启（--record-every > 0）")
 
     mode_players = {"1v1": 2, "1v2": 3, "1v3": 4, "1v4": 5}
     if args.mode is None:

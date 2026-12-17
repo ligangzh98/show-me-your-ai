@@ -1197,3 +1197,68 @@ engine **0.40.0** / protocol / 哈希 / 规则表未变。
 - 验证：`cargo test --workspace` 全绿；`cargo build --release --workspace`；
   冒烟 `out/analysis/rookie_tutorial/`（rookie vs weak / weak 镜像）日志确认 Rookie
   整局 0 Attack/Move、spectate 采样单位峰值 ≤3、弱档正常击溃无超时。
+
+---
+
+## 25. 2026-12-17 对局录制、单文件对局包与回放
+
+**设计/计划**：`docs/superpowers/specs/2026-12-17-match-record-replay-design.md`（已批准）、
+`docs/superpowers/plans/2026-12-17-match-record-replay.md`。
+**状态**：实现完成（工作树未提交；engine 仍 **0.40.0** / protocol **0.14.0** / `LOG_FORMAT` 3 /
+世界哈希与 `MAPGEN_VERSION` 未变；`golden_hash` 不变）。
+
+**功能**：
+- 菜单「录制对局 开/关」默认开；关闭时 `tcp_host` 不写 `.ndjson`/`.replay.json`/`.match.json`，
+  仍写握手元数据 `*.handshake.json`（Bot 握手用，字段与大小不变）。
+- 录制开启：旁车 `*.replay.json`（`ReplayMeta`：`format/format_version/created_unix/map_path/map_toml`）
+  单独存放地图快照，**绝不放进 `.handshake.json`**（Python/LLM Bot 会整份回发握手，受 64 KiB
+  单行上限约束）；宿主每 tick flush；正常结束（胜利/平局/认输/断线/超时/tick 上限）后由
+  `--bundle` 自动生成单个 `*.match.json`（`MatchFile`：日志原文 + 旁车 + `log_blake3`）。
+- 宿主新增 `--meta <path>`（缺省由 `--log` 推导）、`--log` 可选、`--bundle`、
+  `--stop-on-seat-leave <slot>`（多席位 FFA/1v4 真人席位被淘汰/离场即停止推进并收尾打包；
+  无 `end_state` 的录像回放标注未终局/席位出局）。库入口 `run_tcp_host_with_options` / `HostOptions`。
+- 客户端退出收尾：人类先发 `Resign` 且**无论是否已看到终局横幅都等待宿主进程退出（上限 5 秒）**
+  再清理子进程；本地 AI 代打模式先终止替身 Bot 触发宿主收尾。
+- 回放：引擎 `engine::replay` 模块提供 `open_replay(path, rules, maps_dir)`（支持对局包、
+  旁车日志、旧日志按 `map_hash` 扫 `data/maps` 兜底；严格校验 engine/rules/map/tick/coord/
+  unit_table/log_format/teams + 完整账本预校验）与 `ReplayPlayer`（step/seek/旁观观察帧，
+  seek 向后重建引擎快进）。客户端 `--replay <file>` 或菜单「回放对局」列表/路径粘贴导入，
+  新模块 `crates/client/src/replay.rs`（`ReplayUi`/`ReplayStep`/控制条）与 `replay_picker.rs`；
+  控制条支持暂停/倍速/单 tick/进度条拖动；seek 重置缓存并抑制音效；全部文案走 `l10n`。
+
+**测试**：`cargo test --workspace` 全绿；新增 engine `replay` 7 个单测、`tcp_host` 停止/无日志测试、
+bin CLI/路径/握手字段测试；client picker/replay/clock/layout/菜单/退出等待/CLI 测试
+（client 170 passed）。`python` 两个 selftest 与 release build 见最终验证。
+
+**已知限制**：跨 engine/规则版本旧录像按严格门禁拒绝；被强杀且未正常结束的录制没有
+`*.match.json`（原始 ndjson + 旁车仍可回放）；本地 AI 替身 Bot 在 `guard.children` 中
+固定为最后压入的子进程；`handshake_meta_path` 在无 `--log` 无 `--meta` 时不写元数据。
+
+**终审 8 条 minor 已处理（2026-12-17）**：
+- `ReplayUi::advance` 普通帧改回 `observation()`（全量矿量只在首帧/seek/step）；回放推进出错
+  暂停并写入状态栏；`ReplayPlayer` 账本不符后 `poisoned` 中止不再重放同一 tick。
+- 加载线程异常退出错误按当前语言格式化 `{0}`（新增 `replay_worker_died`/`replay_play_error`）；
+  进度条拖动时暂停推进并实时预览 tick（`drag_preview`，松手才 seek）；倍速两端夹紧不循环。
+- 控制条窄屏缩放、选择模态按窗口高度动态行数（最多 8 行）；清理未用字段/文案与参数；
+  清空重开模态的路径输入；补 `ReplayUi` 真实对局测试、`--stop-on-seat-leave` 主循环测试。
+- 最终验证：`cargo test --workspace` 621 passed / 0 failed（含 golden_hash）；
+  `cargo build --release --workspace` 无警告；两个 Python selftest OK。
+
+## 26. 2026-12-17 100 局录制/回放 QA（duel_64, --speed 0）
+
+- 工具：`run_multi_matches.py` 新增 `--record-every N` / `--bundle-every N`；
+  `crates/engine/examples/verify_replays.rs` 对 `.ndjson`/`.match.json` 用 `open_replay` +
+  `ReplayPlayer` 逐 tick 回放并检查观察帧（tick 递增、实体 id 唯一、hp≥0、坐标在界内）。
+- 批次：seeds 1..100，8 并发，map=duel_64，speed=0（--fast；按 AGENTS 用于冒烟/数据校验，
+  不用于评估 AI 强弱），weak vs weak，`--record-every 2 --bundle-every 4`：
+  100 局全部 status=ok/host_rc=0；50 局录制（含 `ndjson + replay.json`）、25 局另生成
+  `match.match.json`、50 局确认未生成任何录制文件；50 个握手元数据均 ≤64KiB 且键集不变。
+- 校验：结果 TSV `notes` 全空；host summary/ticks/final_hash/spectate end tick 全一致；
+  summary.jsonl 无 `out_of_bounds`、资金非负、矿量单调不回升、无非法 JSON；
+  75 个录制文件（50 ndjson + 25 bundle）逐 tick 回放 0 失败，steps 全部等于 host ticks；
+  日志无 panic/Traceback/ERROR。10 局 24000 tick 为合法 `timeout score` 终局（--fast 节拍下
+  的 AI 来不及行动，非数据异常；其中 4 局录制、2 局打包并逐 tick 回放通过）。
+- 顺手修复：`ReplayUi` 默认倍速索引修正为 1000‰（1×，原索引 2 误为 2×），并补
+  `ReplayUi` 真实对局单测。
+- 验证：`cargo test --workspace` 全绿；`cargo build --release --workspace` 成功；
+  新增 example 构建成功；脚本 `--self-check` 通过。

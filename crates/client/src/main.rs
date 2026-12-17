@@ -25,6 +25,8 @@ mod menu;
 mod obs_cache;
 mod platform;
 mod render;
+mod replay;
+mod replay_picker;
 mod sprites;
 mod sprites_meta;
 mod terrain;
@@ -86,6 +88,7 @@ fn end_from_wire(wire: &EndStateView) -> EndState {
 }
 
 /// 客户端配置（命令行）。
+#[derive(Clone)]
 pub(crate) struct Cfg {
     /// TCP 宿主地址（`None` = `--embedded` 内嵌宿主）。
     pub(crate) connect_addr: Option<String>,
@@ -121,20 +124,26 @@ pub(crate) struct Cfg {
     pub(crate) llm: Option<menu::LlmLaunch>,
     /// 旁观时侧栏显示哪一席的经济（本地 AI 模式 = AI 席位；`None` = 列表第一席）。
     pub(crate) economy_seat: Option<PlayerId>,
+    /// 回放模式：直接打开的对局文件路径（`--replay <file>` / 菜单选择）。
+    pub(crate) replay: Option<PathBuf>,
 }
 
 fn usage() -> &'static str {
     "用法: client                       # 无参数 = 启动器菜单（选地图/对手/种子/速度，一键开局）\n\
      \tclient [--connect <host:port> | --embedded] [--map <map.toml>] [--slot <u8>]\n\
      \t[--spectate] [--teams 0,1,1,1,1] [--seed <u64>] [--echo-bots <n>] [--demo] [--shot-dir <dir>] [--bench]\n\
-     \t[--sprite-sheet <dir>]\n\
-     \t--connect 走 TCP 连宿主；--embedded 内嵌宿主（调试用）；--quick 跳过菜单直接开局。\n\
+     \t[--sprite-sheet <dir>] [--replay <file.match.json|file.ndjson>]\n\
+     \t--connect 走 TCP 连宿主；--embedded 内嵌宿主（调试用）；--quick 跳过菜单直接开局；--replay 直接打开对局文件回放。\n\
      \t键位: 左键拖拽=框选 左键点地=移动/攻击 右键=取消选中 B=建造菜单 D=部署 Esc=取消/设置 F10=投降\n\
      \t\tCtrl+1..9=设编队 1..9=选编队 方向键=平移 滚轮=缩放 小地图点击=跳转"
 }
 
 fn parse_args() -> Result<Cfg, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(&args)
+}
+
+fn parse_args_from(args: &[String]) -> Result<Cfg, String> {
     let mut cfg = Cfg {
         connect_addr: None,
         embedded: false,
@@ -153,6 +162,7 @@ fn parse_args() -> Result<Cfg, String> {
         sprite_sheet: None,
         llm: None,
         economy_seat: None,
+        replay: None,
     };
     let mut slot_set = false;
     let mut i = 0;
@@ -191,7 +201,7 @@ fn parse_args() -> Result<Cfg, String> {
             }
             // 值旗标：指针前进 2。
             "--connect" | "--map" | "--slot" | "--seed" | "--echo-bots" | "--shot-dir"
-            | "--sprite-sheet" => {
+            | "--sprite-sheet" | "--replay" => {
                 let v = args
                     .get(i + 1)
                     .cloned()
@@ -208,6 +218,7 @@ fn parse_args() -> Result<Cfg, String> {
                     }
                     "--shot-dir" => cfg.shot_dir = Some(PathBuf::from(v)),
                     "--sprite-sheet" => cfg.sprite_sheet = Some(PathBuf::from(v)),
+                    "--replay" => cfg.replay = Some(PathBuf::from(v)),
                     _ => {
                         cfg.echo_bots =
                             v.parse::<u8>().map_err(|_| format!("--echo-bots 需要 u8: {v}"))?
@@ -218,12 +229,19 @@ fn parse_args() -> Result<Cfg, String> {
             other => return Err(format!("未知旗标或缺参数值: {other}")),
         }
     }
+    if cfg.replay.is_some() {
+        cfg.spectator = true;
+    }
     // 旁观缺省席位（避免与参赛席位 0/1 撞号）。
     if cfg.spectator && !slot_set {
         cfg.slot = menu::SPECTATOR_SLOT;
     }
-    // 无参数（既没 --connect 也没 --embedded/--demo）= 启动器菜单。
-    cfg.menu = cfg.connect_addr.is_none() && !cfg.embedded && !cfg.demo && cfg.sprite_sheet.is_none();
+    // 无参数（既没 --connect 也没 --embedded/--demo/--replay）= 启动器菜单。
+    cfg.menu = cfg.connect_addr.is_none()
+        && !cfg.embedded
+        && !cfg.demo
+        && cfg.sprite_sheet.is_none()
+        && cfg.replay.is_none();
     Ok(cfg)
 }
 
@@ -361,27 +379,48 @@ async fn app(mut cfg: Cfg) {
         return;
     }
 
+    if let Some(path) = cfg.replay.clone() {
+        if let Err(e) = run_replay_path(path, &cfg, cjk_font.clone(), lang).await {
+            eprintln!("client: {e}");
+        }
+        return;
+    }
+
     if cfg.menu {
-        // 启动器：菜单 → 拉宿主/对手 → 连接 → 进游戏。启动失败回到菜单（带错误提示）。
+        // 启动器：菜单 → 拉宿主/对手 → 连接 → 进游戏 / 打开回放。失败回到菜单（带错误提示）。
         let mut err: Option<String> = None;
         // `--quick`：先试一次默认配置（失败则回菜单让用户改）。
-        let mut pending: Option<menu::Launch> = cfg.quick.then(menu::default_launch);
+        let mut pending: Option<menu::MenuAction> =
+            cfg.quick.then(|| menu::MenuAction::Play(menu::default_launch()));
         loop {
-            let launch = match pending.take() {
-                Some(l) => l,
+            let action = match pending.take() {
+                Some(a) => a,
                 None => match menu::run(cjk_font.as_ref(), lang, err.take()).await {
-                    Some(l) => l,
+                    Some(a) => a,
                     None => return,
                 },
             };
-            match run_launch_screen(launch, cjk_font.as_ref(), lang).await {
-                Ok((cfg, map, rules, net)) => {
-                    run(cfg, map, rules, net, cjk_font, lang).await;
-                    return;
+            match action {
+                menu::MenuAction::Play(launch) => {
+                    match run_launch_screen(launch, cjk_font.as_ref(), lang).await {
+                        Ok((cfg, map, rules, net)) => {
+                            run(cfg, map, rules, net, cjk_font, lang, None).await;
+                            return;
+                        }
+                        Err(e) => {
+                            eprintln!("client: {e}");
+                            err = Some(e);
+                        }
+                    }
                 }
-                Err(e) => {
-                    eprintln!("client: {e}");
-                    err = Some(e);
+                menu::MenuAction::Replay(path) => {
+                    match run_replay_path(path, &cfg, cjk_font.clone(), lang).await {
+                        Ok(()) => return,
+                        Err(e) => {
+                            eprintln!("client: {e}");
+                            err = Some(e);
+                        }
+                    }
                 }
             }
         }
@@ -446,7 +485,110 @@ async fn app(mut cfg: Cfg) {
         },
     };
 
-    run(cfg, map, rules, net, cjk_font, lang).await;
+    run(cfg, map, rules, net, cjk_font, lang, None).await;
+}
+
+/// 读取当前规则表并打开对局文件（阻塞；在后台线程里跑）。
+fn load_replay_offline(path: &std::path::Path) -> Result<engine::ReplayMatch, String> {
+    let rules_text = std::fs::read_to_string("data/factions/first.toml")
+        .map_err(|e| l10n::fmt("replay_load_failed", &[&e.to_string()]))?;
+    let rules = Ruleset::from_toml(&rules_text)
+        .map_err(|e| l10n::fmt("replay_load_failed", &[&e.to_string()]))?;
+    engine::replay::open_replay(path, &rules, std::path::Path::new("data/maps"))
+        .map_err(|e| l10n::fmt("replay_load_failed", &[&e.to_string()]))
+}
+
+/// 加载后台线程异常退出时的可读错误（按当前语言格式化）。
+fn replay_worker_died_msg(lang: l10n::Lang) -> String {
+    l10n::fmt_lang(
+        lang,
+        "replay_load_failed",
+        &[l10n::ui(lang, "replay_worker_died")],
+    )
+}
+
+/// 回放加载画面（预校验在后台线程；失败返回错误给菜单/CLI）。
+async fn run_replay_load_screen(
+    path: PathBuf,
+    font: Option<&Font>,
+    lang: l10n::Lang,
+) -> Result<engine::ReplayMatch, String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(load_replay_offline(&path));
+    });
+    loop {
+        let (sw, sh) = (screen_width(), screen_height());
+        let pressed = is_mouse_button_pressed(MouseButton::Left);
+        let (mx, my) = mouse_position();
+        clear_background(art::c(0x0b0d10));
+        let label = l10n::ui(lang, "replay_loading");
+        let tw = l10n::measure(font, label, 22.0);
+        l10n::text(font, label, (sw - tw.width) / 2.0, sh / 2.0 - 10.0, 22.0, art::c(0xc8d2dc));
+        let btn = (sw / 2.0 - 70.0, sh / 2.0 + 30.0, 140.0, 38.0);
+        let hover = mx >= btn.0 && mx <= btn.0 + btn.2 && my >= btn.1 && my <= btn.1 + btn.3;
+        draw_rectangle(btn.0, btn.1, btn.2, btn.3, art::c(if hover { 0x2a323c } else { 0x14181c }));
+        draw_rectangle_lines(btn.0, btn.1, btn.2, btn.3, 1.0, art::c(0x46505c));
+        let cancel = l10n::ui(lang, "launch_cancel");
+        let cw = l10n::measure(font, cancel, 16.0);
+        l10n::text(font, cancel, btn.0 + (btn.2 - cw.width) / 2.0, btn.1 + 25.0, 16.0, art::c(0xc8d2dc));
+        if pressed && hover {
+            return Err(l10n::t("launch_cancelled").to_string());
+        }
+        match rx.try_recv() {
+            Ok(res) => return res,
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(replay_worker_died_msg(lang))
+            }
+        }
+        next_frame().await;
+    }
+}
+
+/// 空网络面（回放不启动子进程；Game 只消费我们注入的 obs/end）。
+fn replay_net() -> Net {
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    Net {
+        ai_lines: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        ai_dead: Arc::new(Mutex::new(None)),
+        ai_status: Arc::new(Mutex::new(None)),
+        obs: Arc::new(Mutex::new(None)),
+        end: Arc::new(Mutex::new(None)),
+        closed: Arc::new(AtomicBool::new(false)),
+        cmd_tx,
+        guard: launcher::ChildGuard::new(),
+    }
+}
+
+/// 加载并进入回放模式（菜单/CLI 共用）。
+async fn run_replay_path(
+    path: PathBuf,
+    base_cfg: &Cfg,
+    font: Option<Font>,
+    lang: l10n::Lang,
+) -> Result<(), String> {
+    let loaded = run_replay_load_screen(path.clone(), font.as_ref(), lang).await?;
+    let map = loaded.map.clone();
+    let rules = loaded.rules.clone();
+    let teams = loaded.teams.clone();
+    let ui = replay::ReplayUi::new(loaded)
+        .map_err(|e| l10n::fmt("replay_load_failed", &[&e.to_string()]))?;
+    let mut cfg = base_cfg.clone();
+    cfg.menu = false;
+    cfg.spectator = true;
+    cfg.slot = menu::SPECTATOR_SLOT;
+    cfg.teams = teams;
+    cfg.llm = None;
+    cfg.economy_seat = None;
+    cfg.sprite_sheet = None;
+    cfg.demo = false;
+    cfg.bench = false;
+    cfg.connect_addr = None;
+    cfg.replay = Some(path);
+    let net = replay_net();
+    run(cfg, map, rules, net, font, lang, Some(ui)).await;
+    Ok(())
 }
 
 /// 开局启动画面：后台线程跑启动流程，每帧显示阶段进度与「取消」按钮。
@@ -860,6 +1002,9 @@ struct Game {
     demo_start: Instant,
     demo_next: usize,
     fired: Vec<usize>,
+    replay: Option<replay::ReplayUi>,
+    replay_skip_audio: bool,
+    replay_drag: Option<u64>,
 }
 
 impl Game {
@@ -870,6 +1015,7 @@ impl Game {
         net: Net,
         cjk_font: Option<Font>,
         lang: l10n::Lang,
+        replay: Option<replay::ReplayUi>,
     ) -> Self {
         let mut ui = UiState::new(
             cfg.slot,
@@ -920,6 +1066,9 @@ impl Game {
             demo_start: Instant::now(),
             demo_next: 0,
             fired: Vec::new(),
+            replay,
+            replay_skip_audio: false,
+            replay_drag: None,
         }
     }
 
@@ -956,6 +1105,18 @@ impl Game {
         if let Some(a) = self.sfx.as_ref() {
             a.set_channels(self.ui.audio_master, self.ui.audio_eva, self.ui.audio_build);
         }
+        // 回放：先处理输入/控制，再按回放时钟推进并注入观察帧。
+        if self.replay.is_some() {
+            self.step_replay_input(screen);
+            let res = self
+                .replay
+                .as_mut()
+                .map(|rp| rp.advance(get_frame_time() as f64));
+            if let Some(res) = res {
+                self.apply_replay_step(res);
+            }
+        }
+        let replay_skip_audio_frame = std::mem::take(&mut self.replay_skip_audio);
         // 1. 取最新观察帧（权威状态唯一来源）+ 一次性差分缓存。
         let mut fe: Option<obs_cache::FrameEvents> = None;
         if let Some(o) = self.net.obs.lock().expect("obs 锁").take() {
@@ -974,6 +1135,9 @@ impl Game {
                 o.entities.iter().map(|e| e.id).collect();
             self.disp.retain(|id, _| alive.contains(id));
             self.last_obs = Some(o);
+        }
+        if replay_skip_audio_frame {
+            fe = None;
         }
         if let Some(obs) = &self.last_obs {
             self.ui.sync(obs.tick, &obs.entities, &obs.pending_placement, &self.rules);
@@ -999,32 +1163,34 @@ impl Game {
         }
         // 2. 输入 → HUD 点击 + 世界输入 → 指令。
         self.process_input(screen);
-        // 2.4/2.45 EVA 播报 + 音效（按新观察 tick 差分结果）。
-        if let (Some(fe), Some(obs)) = (fe.as_ref(), self.last_obs.as_ref()) {
-            let end_guard = self.net.end.lock().expect("end 锁");
-            handle_audio_events(
-                self.sfx.as_ref(),
-                &self.ui,
-                &self.rules,
-                obs,
-                fe,
-                &mut self.audio,
-                end_guard.as_ref(),
-                self.cfg.economy_seat,
-            );
-        }
-        // 终局帧即使 tick 未变也要播一次胜负音。
-        if !self.audio.announced_end {
-            if let Some(a) = self.sfx.as_ref() {
+        if !replay_skip_audio_frame {
+            // 2.4/2.45 EVA 播报 + 音效（按新观察 tick 差分结果）。
+            if let (Some(fe), Some(obs)) = (fe.as_ref(), self.last_obs.as_ref()) {
                 let end_guard = self.net.end.lock().expect("end 锁");
-                if let Some(end) = end_guard.as_ref() {
-                    use engine::Verdict;
-                    match ui::end_sound(end, self.ui.slot, self.ui.spectator, self.cfg.economy_seat) {
-                        Some(Verdict::Win) => a.eva(&a.victory),
-                        Some(Verdict::Lose) => a.eva(&a.defeat),
-                        _ => {}
+                handle_audio_events(
+                    self.sfx.as_ref(),
+                    &self.ui,
+                    &self.rules,
+                    obs,
+                    fe,
+                    &mut self.audio,
+                    end_guard.as_ref(),
+                    self.cfg.economy_seat,
+                );
+            }
+            // 终局帧即使 tick 未变也要播一次胜负音。
+            if !self.audio.announced_end {
+                if let Some(a) = self.sfx.as_ref() {
+                    let end_guard = self.net.end.lock().expect("end 锁");
+                    if let Some(end) = end_guard.as_ref() {
+                        use engine::Verdict;
+                        match ui::end_sound(end, self.ui.slot, self.ui.spectator, self.cfg.economy_seat) {
+                            Some(Verdict::Win) => a.eva(&a.victory),
+                            Some(Verdict::Lose) => a.eva(&a.defeat),
+                            _ => {}
+                        }
+                        self.audio.announced_end = true;
                     }
-                    self.audio.announced_end = true;
                 }
             }
         }
@@ -1037,6 +1203,16 @@ impl Game {
     /// HUD 点击 + 世界输入（C1 过滤与 C10 hud_input 归位）。
     fn process_input(&mut self, screen: (f32, f32)) {
         let mut evs = if self.cfg.demo { Vec::new() } else { collect_events() };
+        if self.replay.is_some() && !self.ui.settings_open {
+            let layout = replay::controls_layout(screen);
+            let (bx, by, bw, bh) = layout.bar;
+            let in_bar = |x: f32, y: f32| x >= bx && x <= bx + bw && y >= by && y <= by + bh;
+            evs.retain(|ev| match ev {
+                Ev::Move(x, y) => !in_bar(*x, *y),
+                Ev::Down { x, y, .. } | Ev::Up { x, y, .. } => !in_bar(*x, *y),
+                _ => true,
+            });
+        }
         let mut fired: Vec<usize> = Vec::new();
         while self.cfg.demo && self.demo_next < DEMO_TIMELINE.len() {
             let el = self.demo_start.elapsed().as_millis() as u64;
@@ -1094,8 +1270,7 @@ impl Game {
                         &input,
                     );
                     if res.quit {
-                        trace("退出游戏（用户确认）——收尾：杀掉宿主与 AI 子进程");
-                        self.net.guard.kill_now();
+                        self.quit_gracefully();
                         std::process::exit(0);
                     }
                     if res.click_sfx {
@@ -1163,6 +1338,139 @@ impl Game {
                 trace("指令通道已关闭（宿主收尾）");
             }
         }
+    }
+
+    /// 应用回放引擎返回的一步结果：注入观察帧；seek 时重置缓存/音效避免刷屏。
+    fn apply_replay_step(&mut self, res: Result<replay::ReplayStep, engine::ReplayError>) {
+        match res {
+            Ok(replay::ReplayStep::Frame { obs, seeked }) => {
+                if seeked {
+                    self.cache = obs_cache::ObsCache::new(&self.map);
+                    self.audio = AudioState::new();
+                    self.disp.clear();
+                    self.last_obs = None;
+                    self.replay_skip_audio = true;
+                    let end = self.replay.as_ref().and_then(|r| r.end_state().cloned());
+                    *self.net.end.lock().expect("end 锁") = end;
+                }
+                *self.net.obs.lock().expect("obs 锁") = Some(obs);
+            }
+            Ok(replay::ReplayStep::Unchanged) => {}
+            Err(e) => {
+                if let Some(rp) = self.replay.as_mut() {
+                    rp.set_playing(false);
+                    rp.set_drag_preview(None);
+                }
+                self.replay_drag = None;
+                self.ui.status = l10n::fmt_lang(self.lang, "replay_play_error", &[&e.to_string()]);
+                trace(&format!("回放推进失败: {e}"));
+            }
+        }
+    }
+
+    /// 回放模式输入：快捷键、控制条按钮与进度条拖动（暂停/seek/退出）。
+    fn step_replay_input(&mut self, screen: (f32, f32)) {
+        if self.ui.settings_open {
+            return;
+        }
+        let mut drag = self.replay_drag;
+        let mut pending: Option<Result<replay::ReplayStep, engine::ReplayError>> = None;
+        let mut exit = false;
+        if let Some(rp) = self.replay.as_mut() {
+            if is_key_pressed(KeyCode::Space) && drag.is_none() {
+                rp.toggle_play();
+            }
+            if is_key_pressed(KeyCode::Comma) {
+                pending = Some(rp.step(-1));
+            }
+            if is_key_pressed(KeyCode::Period) {
+                pending = Some(rp.step(1));
+            }
+            if is_key_pressed(KeyCode::LeftBracket) {
+                rp.cycle_speed(-1);
+            }
+            if is_key_pressed(KeyCode::RightBracket) {
+                rp.cycle_speed(1);
+            }
+            let layout = replay::controls_layout(screen);
+            let mouse = mouse_position();
+            let pressed = is_mouse_button_pressed(MouseButton::Left);
+            let down = is_mouse_button_down(MouseButton::Left);
+            let released = is_mouse_button_released(MouseButton::Left);
+            if pressed {
+                if let Some(hit) = replay::hit_control(&layout, mouse) {
+                    match hit {
+                        replay::ReplayControl::PlayPause => rp.toggle_play(),
+                        replay::ReplayControl::Slower => rp.cycle_speed(-1),
+                        replay::ReplayControl::Faster => rp.cycle_speed(1),
+                        replay::ReplayControl::StepBack => pending = Some(rp.step(-1)),
+                        replay::ReplayControl::StepFwd => pending = Some(rp.step(1)),
+                        replay::ReplayControl::Exit => exit = true,
+                        replay::ReplayControl::Timeline => {
+                            rp.set_playing(false);
+                            let tick = replay::tick_at_timeline_x(
+                                mouse.0,
+                                layout.timeline,
+                                rp.total_ticks(),
+                            );
+                            drag = Some(tick);
+                            rp.set_drag_preview(Some(tick));
+                        }
+                    }
+                }
+            }
+            if down {
+                if drag.is_some() {
+                    let tick = replay::tick_at_timeline_x(
+                        mouse.0,
+                        layout.timeline,
+                        rp.total_ticks(),
+                    );
+                    drag = Some(tick);
+                    rp.set_drag_preview(Some(tick));
+                }
+            }
+            if released {
+                if let Some(tick) = drag.take() {
+                    rp.set_drag_preview(None);
+                    pending = Some(rp.seek(tick));
+                }
+            }
+        }
+        self.replay_drag = drag;
+        if exit {
+            std::process::exit(0);
+        }
+        if let Some(res) = pending {
+            self.apply_replay_step(res);
+        }
+    }
+
+    /// 用户确认退出：先让对局以合法方式收尾并等待宿主完成 flush/打包，再清理退出。
+    fn quit_gracefully(&mut self) {
+        let has_children = !self.net.guard.children_mut().is_empty();
+        if self.cfg.llm.is_some() && self.net.guard.children_mut().len() >= 2 {
+            if let Some(bot) = self.net.guard.children_mut().last_mut() {
+                let _ = bot.kill();
+                let _ = bot.wait();
+                trace("退出游戏：已终止本地 AI 替身 Bot，等待宿主收尾");
+            }
+        } else if has_children {
+            let ended = self.net.end.lock().expect("end 锁").is_some();
+            if !ended {
+                if let Some(cmd) = self.ui.resign_cmd() {
+                    let _ = self.net.cmd_tx.send(cmd);
+                    trace("退出游戏：发送 Resign，等待宿主收尾");
+                }
+            }
+        }
+        let exited = launcher::wait_host_exit(&mut self.net.guard, Duration::from_secs(5));
+        trace(if exited {
+            "宿主已收尾退出"
+        } else {
+            "等待宿主退出超时，强制清理子进程"
+        });
+        self.net.guard.kill_now();
     }
 
     /// 相机平移：方向键 + 屏幕边缘滚屏（C5：贴边 1.5 秒无鼠标移动自动停止）。
@@ -1330,6 +1638,12 @@ impl Game {
         ui::draw_message_bar(&self.ui.status, self.lang, self.cjk_font.as_ref());
         ui::draw_settings_button(self.ui.settings_open, self.lang, self.cjk_font.as_ref());
         ui::draw_settings_panel(&self.ui, self.lang, self.cjk_font.as_ref());
+        if let Some(rp) = self.replay.as_ref() {
+            if !self.ui.settings_open {
+                let layout = replay::controls_layout(screen);
+                replay::draw_controls(rp, &layout, self.lang, self.cjk_font.as_ref());
+            }
+        }
         if let Some(result) = self.ui.defeated {
             render::draw_defeat_overlay(result);
         }
@@ -1356,9 +1670,10 @@ async fn run(
     net: Net,
     cjk_font: Option<Font>,
     lang: l10n::Lang,
+    replay: Option<replay::ReplayUi>,
 ) {
     let bench = cfg.bench && cfg.demo;
-    let mut game = Game::new(cfg, map, rules, net, cjk_font, lang).await;
+    let mut game = Game::new(cfg, map, rules, net, cjk_font, lang, replay).await;
     let mut bench_ms: Vec<f64> = Vec::new();
     let mut frames: u64 = 0;
     loop {
@@ -1810,6 +2125,31 @@ fn demo_legal_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_replay_worker_died_msg_is_formatted() {
+        for lang in [l10n::Lang::Zh, l10n::Lang::En] {
+            let msg = replay_worker_died_msg(lang);
+            assert!(!msg.contains("{0}"), "错误模板必须已格式化: {msg}");
+            assert!(
+                msg.contains(l10n::ui(lang, "replay_worker_died")),
+                "应包含可读原因: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_replay_cli_arg_sets_spectator_and_disables_menu() {
+        let args: Vec<String> = ["--replay", "out/matches/a.match.json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let cfg = parse_args_from(&args).expect("parse --replay");
+        assert_eq!(cfg.replay, Some(PathBuf::from("out/matches/a.match.json")));
+        assert!(cfg.spectator);
+        assert!(!cfg.menu);
+        assert_eq!(cfg.slot, menu::SPECTATOR_SLOT);
+    }
 
     #[test]
     fn test_group_key_mapping() {

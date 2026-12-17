@@ -90,6 +90,8 @@ python3 scripts/run_multi_matches.py --seeds 141 142 --speed 0 --jobs 2
 | `--out-dir` | `out/analysis` | 输出根目录 |
 | `--timeout` | `240` | 单局宿主超时秒数 |
 | `--spectator-every` | `50` | 旁观采样间隔 tick |
+| `--record-every` | `1` | 每 N 局开启录制（`seed % N == 0`；`0` = 不录制） |
+| `--bundle-every` | `0` | 已录制局中每 N 局额外生成 `*.match.json`（`seed % N == 0`；`0` = 不打包） |
 | `--no-build` | 关 | 跳过开头的 `cargo build --release --workspace` |
 
 ### 产物
@@ -100,8 +102,10 @@ out/analysis/<tag>_<seed>/
 ├── official0.log            # 席位 0 官方 AI（含「难度 X」）
 ├── official1.log            # 席位 1（装 Python 时为 python1.log）
 ├── spectate.log             # 旁观握手/收帧
-├── match.ndjson             # 权威指令日志（可逐 tick 回放）
-├── match.handshake.json     # 宿主握手元数据
+├── match.ndjson             # 权威指令日志（可逐 tick 回放；录制开启时）
+├── match.replay.json        # 录制旁车（地图 TOML 快照；录制开启时）
+├── match.match.json         # 单文件对局包（--bundle-every 选中时）
+├── match.handshake.json     # 宿主握手元数据（≤64KiB，不含地图）
 └── summary.jsonl            # 旁观采样（资金/电力/建筑/单位/矿量）
 out/analysis/<tag>_results.tsv  # 全部对局汇总（seed/ticks/end_state/final_hash/...）
 ```

@@ -16,6 +16,7 @@ use macroquad::prelude::*;
 use crate::art;
 use crate::l10n::{self, Lang};
 use crate::llm::{validate_name, CheckState, LlmProfile, Os, ProfileStore};
+use crate::replay_picker::{PickerAction, ReplayPicker};
 use engine::TeamAssignment;
 
 const PANEL: u32 = 0x14181c;
@@ -400,6 +401,12 @@ pub fn start_blocked_reason(seat: MySeat, form: &AiForm, check: &CheckState) -> 
     }
 }
 
+/// 菜单动作：开局或回放对局文件。
+pub enum MenuAction {
+    Play(Launch),
+    Replay(PathBuf),
+}
+
 /// 菜单产出的开局参数（全部会变成子进程命令行参数）。
 pub struct Launch {
     pub map: PathBuf,
@@ -411,6 +418,8 @@ pub struct Launch {
     /// `0` = 自动（开局前一刻分配端口；`launcher::prepare_game` 负责）。
     pub port: u16,
     pub log_path: PathBuf,
+    /// 是否录制完整对局（`*.ndjson` + 旁车 + 结束时对局包）；默认开启。
+    pub record: bool,
     /// 我的席位：我自己 / 本地 AI 代打。
     pub my_seat: MySeat,
     /// 本地 AI 模式的本局参数（`None` = 我自己玩）。
@@ -1157,6 +1166,7 @@ pub fn default_launch() -> Launch {
         mode: GameMode::Duel,
         port: 0,
         log_path: log_path_for(seed),
+        record: true,
         my_seat: MySeat::Human,
         llm: None,
     }
@@ -1180,8 +1190,9 @@ struct MenuLayout {
     log_y: f32,
     /// 默认规则 / 错误状态行的文字基线。
     status_y: f32,
-    /// 开始 / 退出按钮矩形。
+    /// 开始 / 回放 / 退出按钮矩形。
     start_r: (f32, f32, f32, f32),
+    replay_r: (f32, f32, f32, f32),
     quit_r: (f32, f32, f32, f32),
 }
 
@@ -1203,8 +1214,9 @@ fn menu_layout() -> MenuLayout {
         port_y,
         log_y,
         status_y,
-        start_r: (px + 120.0, button_y, 280.0, 54.0),
-        quit_r: (px + 420.0, button_y, 160.0, 54.0),
+        start_r: (px + 60.0, button_y, 220.0, 54.0),
+        replay_r: (px + 300.0, button_y, 190.0, 54.0),
+        quit_r: (px + 510.0, button_y, 130.0, 54.0),
     }
 }
 
@@ -1226,10 +1238,11 @@ pub fn start_gate(reason: Option<BlockReason>) -> GateAction {
     }
 }
 
-/// 跑菜单直到用户点「开始游戏」（返回开局参数）或退出（返回 `None`）。
-/// `error` = 上一次启动失败的提示（返回菜单继续改配置）。
-pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Option<Launch> {
+/// 跑菜单直到用户点「开始游戏」/回放对局或退出（返回 `None`）。
+/// `error` = 上一次启动/回放失败的提示（返回菜单继续改配置）。
+pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Option<MenuAction> {
     let zh = lang.zh();
+    let mut picker = ReplayPicker::new();
     let all_maps = scan_maps();
     let mut mode = GameMode::Duel;
     let mut maps = maps_for_mode(all_maps.clone(), mode);
@@ -1245,6 +1258,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
     let mut speed_touched = false;
     let mut ai = AiModalState::load();
     let mut start_now = false;
+    let mut record = true;
     let seed = random_seed();
     let mut speed_idx: usize = 1; // 1×
 
@@ -1284,6 +1298,15 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
             if modal_frame(&mut ai, font, lang) == ModalAction::Close {
                 ai.open = false;
                 ai.confirm_close = false;
+            }
+            next_frame().await;
+            continue;
+        }
+        if picker.open {
+            clear_background(art::c(0x0b0d10));
+            match crate::replay_picker::frame(&mut picker, font, lang) {
+                PickerAction::Open(p) => return Some(MenuAction::Replay(p)),
+                PickerAction::Close | PickerAction::None => {}
             }
             next_frame().await;
             continue;
@@ -1476,11 +1499,24 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
             15.0,
             art::c(TEXT),
         );
-        l10n::text(font, l10n::ui(lang, "menu_log"), lx, layout.log_y + 24.0, 15.0, art::c(TEXT));
+        l10n::text(font, l10n::ui(lang, "menu_record"), lx, layout.log_y + 24.0, 15.0, art::c(TEXT));
+        let rec_label = l10n::ui(lang, if record { "menu_record_on" } else { "menu_record_off" });
+        if button(
+            font,
+            (cx, layout.log_y + 2.0, 96.0, 30.0),
+            rec_label,
+            record,
+            15.0,
+            mx,
+            my,
+            pressed,
+        ) {
+            record = !record;
+        }
         l10n::text(
             font,
-            l10n::ui(lang, "menu_log_placeholder"),
-            cx,
+            l10n::ui(lang, if record { "menu_log_placeholder" } else { "menu_log_off" }),
+            cx + 108.0,
             layout.log_y + 24.0,
             13.0,
             art::c(DIM),
@@ -1493,8 +1529,9 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
         };
         l10n::text(font, &msg, lx, layout.status_y, 13.0, col);
 
-        // 开始 / 退出
+        // 开始 / 回放 / 退出
         let start_r = layout.start_r;
+        let replay_r = layout.replay_r;
         let quit_r = layout.quit_r;
         let start = button(
             font,
@@ -1506,10 +1543,25 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
             my,
             pressed,
         ) || is_key_pressed(KeyCode::Enter);
+        let replay_clicked = button(
+            font,
+            replay_r,
+            l10n::ui(lang, "menu_replay"),
+            false,
+            18.0,
+            mx,
+            my,
+            pressed,
+        );
         if button(font, quit_r, l10n::ui(lang, "menu_quit"), false, 18.0, mx, my, pressed)
             || is_key_pressed(KeyCode::Escape)
         {
             std::process::exit(0);
+        }
+        if replay_clicked {
+            picker.open_refresh(std::path::Path::new("out/matches"));
+            next_frame().await;
+            continue;
         }
 
         let hint = l10n::ui(lang, "menu_bottom_hint");
@@ -1578,7 +1630,7 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
             } else {
                 None
             };
-            return Some(Launch {
+            return Some(MenuAction::Play(Launch {
                 map,
                 seed,
                 speed_permille: crate::ui::SPEED_STEPS[speed_idx],
@@ -1587,9 +1639,10 @@ pub async fn run(font: Option<&Font>, lang: Lang, error: Option<String>) -> Opti
                 mode,
                 port: 0,
                 log_path: log_path_for(seed),
+                record,
                 my_seat,
                 llm,
-            });
+            }));
         }
 
         next_frame().await;
@@ -1616,6 +1669,28 @@ mod tests {
     #[test]
     fn generated_filename_carries_seed() {
         assert_eq!(gen_map_filename(1_700_000_000, 42), "gen_1700000000-seed42.toml");
+    }
+
+    #[test]
+    fn test_default_launch_records_by_default() {
+        assert!(default_launch().record);
+    }
+
+    #[test]
+    fn test_menu_layout_buttons_fit_without_overlap() {
+        let l = menu_layout();
+        let (px, py, pw, ph) = l.panel;
+        for (name, r) in [("start", l.start_r), ("replay", l.replay_r), ("quit", l.quit_r)] {
+            assert!(r.0 >= px && r.1 >= py && r.0 + r.2 <= px + pw && r.1 + r.3 <= py + ph, "{name}");
+            assert!(l.status_y + 4.0 <= r.1, "{name} 不能压住状态行");
+            assert!(r.1 + r.3 <= py + ph, "{name} 在面板内");
+        }
+        let overlap = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| {
+            a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+        };
+        assert!(!overlap(l.start_r, l.replay_r));
+        assert!(!overlap(l.start_r, l.quit_r));
+        assert!(!overlap(l.replay_r, l.quit_r));
     }
 
     #[test]

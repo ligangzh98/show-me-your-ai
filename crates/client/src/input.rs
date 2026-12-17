@@ -765,6 +765,15 @@ impl UiState {
         PlayerCommand { player: self.slot, seq, tick: self.tick, kind }
     }
 
+    /// 主动投降指令（旁观/回放返回 `None`）。
+    pub fn resign_cmd(&mut self) -> Option<PlayerCommand> {
+        if self.spectator {
+            None
+        } else {
+            Some(self.cmd(CommandKind::Resign))
+        }
+    }
+
     /// 处理一个输入事件，返回要发往引擎的指令（可能为空）。
     /// 旁观席位除相机外**永不**产出指令。
     pub fn on_event(&mut self, ev: Ev, view: &View) -> Vec<PlayerCommand> {
@@ -2299,5 +2308,18 @@ mod tests {
             }
         }
         assert!(yes > 0 && no > 0, "用例需同时覆盖可放与不可放（yes={yes}, no={no}）");
+    }
+
+    #[test]
+    fn test_resign_cmd_spectator_none_and_player_increments_seq() {
+        let mut spec = UiState::new(1, true, Camera { x: 0.0, y: 0.0, zoom: 48.0 });
+        assert!(spec.resign_cmd().is_none(), "旁观不产生投降指令");
+        let mut me = UiState::new(1, false, Camera { x: 0.0, y: 0.0, zoom: 48.0 });
+        let a = me.resign_cmd().expect("player resign");
+        assert_eq!(a.player, 1);
+        assert_eq!(a.seq, 1);
+        assert!(matches!(a.kind, CommandKind::Resign));
+        let b = me.resign_cmd().expect("second resign");
+        assert_eq!(b.seq, 2);
     }
 }
